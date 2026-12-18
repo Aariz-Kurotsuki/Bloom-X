@@ -1,0 +1,4 @@
+// assigning through a dot on a map must explain map indexing
+letx m: #{}
+m.counter = 99
+write(m["counter"])

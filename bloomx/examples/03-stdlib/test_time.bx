@@ -1,0 +1,5 @@
+resonate "stdlib/time.bx"
+letx t: now()
+sys.sleep(50)
+write(elapsed(t))
+write(fmt(2340))

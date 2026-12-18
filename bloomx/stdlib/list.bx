@@ -1,0 +1,125 @@
+func sum(lst: list) -> int: [
+    letx acc: 0
+    cycle each x in lst: [
+        acc = acc + x
+    ]
+    <~ acc
+]
+
+func reverse(lst: list) -> list: [
+    letx result: /[]
+    letx i: list.len(lst) - 1
+    cycle while i >= 0: [
+        list.push(result, lst[i])
+        i = i - 1
+    ]
+    <~ result
+]
+
+func range(start: int, stop: int) -> list: [
+    letx result: /[]
+    letx i: start
+    cycle while i <| stop: [
+        list.push(result, i)
+        i = i + 1
+    ]
+    <~ result
+]
+
+// Primary: has(lst, val) - built-in, fast, reference equality
+// Secondary: has_deep(lst, val) - stdlib, value equality, slower
+func has_deep(lst: list, val: any) -> bool: [
+    cycle each item in lst: [
+        if item == val: [ <~ true ]
+    ]
+    <~ false
+]
+
+// map(lst, f) - apply function to each element
+func map(lst: list, f: func) -> list: [
+    letx result: /[]
+    cycle each item in lst: [
+        list.push(result, f(item))
+    ]
+    <~ result
+]
+
+// filter(lst, f) - keep items where f(item) is true
+func filter(lst: list, f: func) -> list: [
+    letx result: /[]
+    cycle each item in lst: [
+        if f(item): [ list.push(result, item) ]
+    ]
+    <~ result
+]
+
+// reduce(lst, f, init) - fold list into single value
+// f(acc, item) -> new_acc
+func reduce(lst: list, f: func, init) -> any: [
+    letx acc: init
+    cycle each item in lst: [
+        acc = f(acc, item)
+    ]
+    <~ acc
+]
+
+// any(lst, f) — true if f(item) is true for at least one item
+func any(lst: list, f: func) -> bool: [
+    cycle each item in lst: [
+        if f(item): [ <~ true ]
+    ]
+    <~ false
+]
+
+// all(lst, f) — true if f(item) is true for every item
+func all(lst: list, f: func) -> bool: [
+    cycle each item in lst: [
+        if not f(item): [ <~ false ]
+    ]
+    <~ true
+]
+
+// min_val(lst) — smallest numeric value in list
+func min_val(lst: list) -> any: [
+    letx m: lst[0]
+    cycle each x in lst: [
+        if x <| m: [ m = x ]
+    ]
+    <~ m
+]
+
+// max_val(lst) — largest numeric value in list
+func max_val(lst: list) -> any: [
+    letx m: lst[0]
+    cycle each x in lst: [
+        if x |> m: [ m = x ]
+    ]
+    <~ m
+]
+
+// zip(a, b) — pair items from two lists into list of 2-item lists
+func zip(a: list, b: list) -> list: [
+    letx result: /[]
+    letx len: list.len(a)
+    if list.len(b) <| len: [ len = list.len(b) ]
+    letx i: 0
+    cycle while i <| len: [
+        letx pair: /[a[i], b[i]]
+        list.push(result, pair)
+        i = i + 1
+    ]
+    <~ result
+]
+
+// flatten(lst) — flatten one level of nested lists
+func flatten(lst: list) -> list: [
+    letx result: /[]
+    cycle each item in lst: [
+        if type(item) == "list": [
+            cycle each x in item: [ list.push(result, x) ]
+        ] else: [
+            list.push(result, item)
+        ]
+    ]
+    <~ result
+]

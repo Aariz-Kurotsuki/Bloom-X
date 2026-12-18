@@ -1,0 +1,21 @@
+// test_json_wrappers.bx — stdlib/json.bx thin wrappers via `resonate json`
+resonate json
+
+assert(json_parse("\"alias\"") == "alias")
+letx alias_v: json_parse_strict("{\"a\":1}")
+assert(alias_v["a"] == 1)
+
+letx strict_caught: false
+try: [ json_parse_strict("{\"a\":1,\"a\":2}") ] catch e: [ strict_caught = true ]
+assert(strict_caught)
+
+assert(json_stringify(#{ "a": 1, "b": /[true, none, 2.0] }) == "{\"a\":1,\"b\":[true,null,2.0]}")
+
+letx rt: json_roundtrip(#{ "x": /[1, 2] })
+assert(rt["x"][1] == 2)
+
+// json.parse / json.stringify also work without resonate.
+assert(json.parse("3") == 3)
+assert(json.stringify(3) == "3")
+
+write("json wrappers ok")

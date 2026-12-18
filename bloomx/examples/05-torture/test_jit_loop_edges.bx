@@ -1,0 +1,135 @@
+// test_jit_loop_edges.bx — B2 loop JIT error/edge behaviour, all catchable:
+// divide/modulo by zero (int and float), INT64_MIN / -1 and % -1, integer
+// overflow, bool in arithmetic, float %, values around 2^53.
+letx i: 0
+
+// int overflow inside a loop: first error wins, loop state written back
+letx ovf: ""
+try: [
+    letx k: 0
+    letx s: 0
+    cycle while k <| 6: [
+        s = s + 9223372036854775807
+        k = k + 1
+    ]
+    write("no")
+] catch e: [
+    ovf = e
+]
+write("overflow", ovf)
+
+// div by zero on iteration 2
+letx d0: ""
+try: [
+    letx j: 0
+    letx v: 1
+    cycle while j <| 5: [
+        if j == 2: [ v = v / 0 ]
+        j = j + 1
+    ]
+] catch e: [
+    d0 = e
+]
+write("div_zero", d0)
+
+// modulo by zero
+letx m0: ""
+try: [
+    letx j: 0
+    cycle while j <| 3: [
+        if j == 1: [ write(str(j % 0)) ]
+        j = j + 1
+    ]
+] catch e: [
+    m0 = e
+]
+write("mod_zero", m0)
+
+// INT64_MIN / -1 and INT64_MIN % -1 inside loops
+letx mn: -9223372036854775807 - 1
+letx mn1: ""
+try: [
+    letx j: 0
+    cycle while j <| 2: [
+        if j == 1: [ write(str(mn / -1)) ]
+        j = j + 1
+    ]
+] catch e: [
+    mn1 = e
+]
+write("int64min_div", mn1)
+letx mn2: ""
+try: [
+    letx j: 0
+    cycle while j <| 2: [
+        if j == 1: [ write(str(mn % -1)) ]
+        j = j + 1
+    ]
+] catch e: [
+    mn2 = e
+]
+write("int64min_mod", mn2)
+
+// float modulo is an error even when caught
+letx fm: ""
+try: [
+    letx j: 0
+    letx f: 1.0
+    cycle while j <| 2: [
+        if j == 1: [ f = f % 2.0 ]
+        j = j + 1
+    ]
+] catch e: [
+    fm = e
+]
+write("float_mod", fm)
+
+// bool in arithmetic is an error
+letx ba: ""
+try: [
+    letx j: 0
+    letx b: true
+    cycle while j <| 2: [
+        if j == 1: [ write(str(b + 1)) ]
+        j = j + 1
+    ]
+] catch e: [
+    ba = e
+]
+write("bool_arith", ba)
+
+// float divide by zero is an error, float divide by -0.0 too
+letx fz: ""
+try: [
+    letx j: 0
+    letx f: 2.0
+    cycle while j <| 2: [
+        if j == 1: [ f = f / -0.0 ]
+        j = j + 1
+    ]
+] catch e: [
+    fz = e
+]
+write("float_div_zero", fz)
+
+// large-literal arithmetic in a loop (int64 wraparound does not happen:
+// overflow is an error, so use a value that stays in range)
+letx big: 1000000000000000000
+letx bk: 0
+cycle while bk <| 4: [
+    big = big - 999999999999999999
+    bk = bk + 1
+]
+write("big_int", type(big), str(big), str(bk))
+
+// 0 var loop body: condition only touches globals; i increments inside if
+letx p: 0
+letx r: 0
+cycle while p <| 5: [
+    if p == 0: [ r = r + 1 ]
+    if p == 4: [
+        if r |> 0: [ r = r + 100 ]
+    ]
+    p = p + 1
+]
+write("if_chain", str(p), str(r))

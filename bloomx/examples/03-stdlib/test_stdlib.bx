@@ -1,0 +1,19 @@
+resonate "stdlib/math.bx"
+resonate "stdlib/list.bx"
+resonate "stdlib/str.bx"
+
+//math//
+write(PI)
+write(degrees(PI))
+write(clamp(15, 0, 10))
+write(max(3, 7))
+write(min(3, 7))
+
+//list//
+letx nums: /[1, 2, 3, 4, 5]
+write(sum(nums))
+write(reverse(nums))
+write(range(0, 5))
+
+//str//
+write(repeat("bx ", 3))

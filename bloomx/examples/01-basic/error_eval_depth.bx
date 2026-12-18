@@ -1,0 +1,6 @@
+// Exceeding the nested eval limit must report a clean E200, not crash.
+func deep(n) -> int: [
+    if n <= 0: [ <~ eval("1") ]
+    <~ eval("deep(" + str(n - 1) + ")")
+]
+deep(300)

@@ -1,0 +1,10 @@
+// counter.bx — continuous +1 loop (runs forever, Ctrl+C to stop) //
+// Compare speed with C++: //
+//   C++:    g++ -O2 -o counter counter.cpp && ./counter //
+//   BloomX: ./bloomx examples/counter.bx //
+
+letx n: 0
+cycle while true: [
+    write(n)
+    n = n + 1
+]

@@ -1,0 +1,47 @@
+// switch_mixed_types.bx — cases of different types never raise a type
+// mismatch; a case of another type simply does not match.
+
+// The example from LANGUAGE.md: case 1 then case "a"
+switch 2: [
+    case 1: [ assert(false) ]
+    case "a": [ assert(false) ]
+    else: [ write("other") ]
+]
+
+switch 1: [
+    case 1: [ write("one") ]
+    case "a": [ assert(false) ]
+]
+
+switch "a": [
+    case 1: [ assert(false) ]
+    case "a": [ write("letter a") ]
+]
+
+// subject type differs from every case type
+letx seen: ""
+switch true: [
+    case 1: [ seen = seen + "int" ]
+    case "true": [ seen = seen + "str" ]
+    case none: [ seen = seen + "none" ]
+    else: [ seen = seen + "else" ]
+]
+assert(seen == "else")
+
+// lists / maps / none compare deeply; differing container type is not equal
+switch /[1, 2]: [
+    case "x": [ assert(false) ]
+    case /[1, 3]: [ assert(false) ]
+    case /[1, 2]: [ write("list match") ]
+]
+
+switch none: [
+    case 0: [ assert(false) ]
+    case "": [ assert(false) ]
+    case none: [ write("none match") ]
+]
+
+// ordinary == still raises on mismatched types
+letx caught: ""
+try: [ write(1 == "1") ] catch e: [ caught = e ]
+assert(str.has(caught, "type mismatch"))

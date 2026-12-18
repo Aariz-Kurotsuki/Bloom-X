@@ -1,0 +1,3 @@
+// Uncaught syntax error inside eval must fail with E100, not silently return none.
+write(eval("1 +"))
+write("unreachable")

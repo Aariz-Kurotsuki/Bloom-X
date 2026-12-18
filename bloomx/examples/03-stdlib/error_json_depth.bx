@@ -1,0 +1,3 @@
+// Uncaught parse error: JSON nested deeper than the 256-level limit.
+letx deep: str.repeat("[", 300) + str.repeat("]", 300)
+write(json.parse(deep))

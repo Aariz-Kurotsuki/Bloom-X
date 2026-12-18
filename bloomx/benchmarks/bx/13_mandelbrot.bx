@@ -1,0 +1,27 @@
+// 13_mandelbrot — 300x200 grid, 100 max iterations; sums iteration counts
+letx w: 300
+letx h: 200
+letx maxit: 100
+letx total: 0
+letx y: 0
+cycle while y <| h: [
+    letx ci: 2.0 * num.float(y) / num.float(h) - 1.0
+    letx x: 0
+    cycle while x <| w: [
+        letx cr: 2.5 * num.float(x) / num.float(w) - 2.0
+        letx zr: 0.0
+        letx zi: 0.0
+        letx k: 0
+        cycle while k <| maxit: [
+            letx tr: zr * zr - zi * zi + cr
+            zi = 2.0 * zr * zi + ci
+            zr = tr
+            if zr * zr + zi * zi |> 4.0: [ break ]
+            k = k + 1
+        ]
+        total = total + k
+        x = x + 1
+    ]
+    y = y + 1
+]
+write(total)

@@ -1,0 +1,29 @@
+// arrays.bx — arrays with list.push and index assignment //
+
+// Literal list //
+letx nums: /[10, 20, 30]
+write(nums[0])        // 10 //
+write(nums[-1])       // 30 //
+
+// Index assignment //
+nums[1] = 99
+write(nums[1])        // 99 //
+
+// list.push() appends in-place //
+list.push(nums, 40)
+list.push(nums, 50)
+write(list.len(nums))      // 5 //
+write(nums[3])             // 40 //
+write(nums[4])             // 50 //
+
+// Build a list dynamically //
+letx squares: /[]
+letx i: 1
+cycle while i <= 5: [
+    list.push(squares, i * i)
+    i = i + 1
+]
+
+cycle each sq in squares: [
+    write(sq)
+]

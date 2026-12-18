@@ -1,0 +1,9 @@
+// error_jit_loop_line.bx — expected-fail: uncaught overflow on line 9 inside
+// a native loop; reported line and message must match the pure VM.
+letx i: 0
+letx s: 0
+cycle while i <| 4: [
+    s = s + 9223372036854775807
+    i = i + 1
+]
+write(str(s))

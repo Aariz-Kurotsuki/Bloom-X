@@ -1,0 +1,112 @@
+// JIT B1 — reusable scope pool.  Everything a loop body scope can do must
+// behave exactly as before: shadowing, closures that capture body variables
+// (so the scope is NOT pooled), undefined-name assignments that must not
+// leak, break/continue, try/catch, nested loops and probe *.
+
+// 1. letx in body shadows an outer name and does not leak
+letx x: 100
+letx i: 0
+letx acc: 0
+cycle while i <| 5: [
+    letx x: i * 2
+    acc = acc + x
+    i = i + 1
+]
+write(str(x))
+write(str(acc))
+letx leaked: false
+try: [ letx q: x ] catch e: [ leaked = true ]
+write(str(leaked))
+
+// 2. closures created per iteration capture that iteration's body variable
+letx fns: /[]
+i = 0
+cycle while i <| 4: [
+    letx v: i * 10
+    func get() -> int: [ <~ v ]
+    list.push(fns, get)
+    i = i + 1
+]
+letx total: 0
+cycle each f in fns: [ total = total + f() ]
+write(str(total))
+
+// 3. a binding created inside the body must not leak out
+i = 0
+cycle while i <| 3: [
+    letx fresh: i
+    i = i + 1
+]
+leaked = false
+try: [ eval("fresh") ] catch e: [ leaked = true ]
+write(str(leaked))
+
+// 4. break / continue from nested ifs with letx shadowing
+letx out: ""
+i = 0
+cycle while true: [
+    i = i + 1
+    letx tag: "v" + str(i)
+    if i == 2: [ continue ]
+    if i == 5: [ break ]
+    out = out + tag
+]
+write(out)
+
+// 5. try/catch inside the body: catch var must not leak out of the loop
+i = 0
+letx caught: 0
+cycle while i <| 3: [
+    try: [ letx z: 10 / (i - 1) ] catch e: [ caught = caught + 1 ]
+    i = i + 1
+]
+write(str(caught))
+leaked = false
+try: [ eval("e") ] catch e2: [ leaked = true ]
+write(str(leaked))
+
+// 6. nested loops, each with its own body scope
+letx sum: 0
+letx a: 0
+cycle while a <| 4: [
+    letx b: 0
+    cycle while b <| 3: [
+        letx prod: a * b
+        sum = sum + prod
+        b = b + 1
+    ]
+    a = a + 1
+]
+write(str(sum))
+
+// 7. cycle N and cycle each with body scopes
+letx t: 0
+cycle 3: [
+    letx k: 2
+    t = t + k
+]
+cycle each item in /[1, 2, 3]: [
+    letx k: item * 3
+    t = t + k
+]
+write(str(t))
+
+// 8. probe * shows the same scope chain as before
+letx pv: 1
+cycle while pv <| 2: [
+    letx pv2: 2
+    probe *
+    pv = pv + 1
+]
+
+// 9. error raised inside the body unwinds pooled scopes cleanly
+letx errs: 0
+try: [
+    letx n: 0
+    cycle while n <| 10: [
+        letx d: n - 3
+        letx r: 100 / d
+        n = n + 1
+    ]
+] catch e: [ errs = errs + 1 ]
+write(str(errs))

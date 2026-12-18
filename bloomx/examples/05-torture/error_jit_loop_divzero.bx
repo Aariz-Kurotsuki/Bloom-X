@@ -1,0 +1,12 @@
+// error_jit_loop_divzero.bx — expected-fail: uncaught division by zero on
+// line 8 inside a loop that runs natively.  The error text and line must be
+// byte-identical to the pure VM.
+letx i: 0
+letx s: 10
+cycle while i <| 5: [
+    if i == 2: [
+        s = s / 0
+    ]
+    i = i + 1
+]
+write(str(s))

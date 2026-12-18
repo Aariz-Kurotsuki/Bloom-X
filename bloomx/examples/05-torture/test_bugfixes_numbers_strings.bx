@@ -1,0 +1,52 @@
+// test_bugfixes_numbers_strings.bx — regressions for int64 overflow guards,
+// string escape handling and stdlib str.count().
+resonate "stdlib/str.bx"
+
+// ── int64 overflow edge cases are catchable errors, not SIGFPE/UB ────────────
+letx mn: -9223372036854775807 - 1
+assert(mn == -9223372036854775808.0)   // LLONG_MIN is exactly -2^63 as a double
+letx caught: ""
+try: [ write(mn / -1) ] catch e: [ caught = e ]
+assert(str.has(caught, "overflow"))
+caught = ""
+try: [ write(mn % -1) ] catch e: [ caught = e ]
+assert(str.has(caught, "overflow"))
+caught = ""
+try: [ write(-mn) ] catch e: [ caught = e ]
+assert(str.has(caught, "overflow"))
+caught = ""
+try: [ write(9223372036854775807 + 1) ] catch e: [ caught = e ]
+assert(str.has(caught, "overflow"))
+caught = ""
+try: [ write(9223372036854775807 * 2) ] catch e: [ caught = e ]
+assert(str.has(caught, "overflow"))
+assert(9223372036854775807 + 0 == 9223372036854775807)
+
+// ── string escapes ───────────────────────────────────────────────────────────
+assert("\x41" == "A")
+assert("\u0041" == "A")
+assert("\u00e9" == "é")
+assert(str.len("\u20ac") == 1)          // characters (UTF-8 code points)
+assert(str.bytes("\u20ac") == 3)        // bytes
+assert(str.len("\uD83D\uDE00") == 1)
+assert(str.bytes("\uD83D\uDE00") == 4)
+assert("\033[2J" == str.char("\033", 0) + "[2J")
+assert(str.len("\033") == 1)
+assert("\r" != "\n")
+assert("a\/b" == "a/b")
+assert("q\'s" == "q's")
+letx fs: </"A\x41\u0042"/>
+assert(fs == "AAB")
+
+// ── stdlib str.count() ───────────────────────────────────────────────────────
+assert(count("ababa", "ba") == 2)
+assert(count("aaaa", "aa") == 2)
+assert(count("hello world", "o") == 2)
+assert(count("abc", "abc") == 1)
+assert(count("abc", "abcd") == 0)
+assert(count("abc", "") == 0)
+assert(count("", "a") == 0)
+assert(count("aabaaab", "aab") == 2)
+assert(count("xyz", "y") == 1)
+
+write("bugfix numbers/strings ok")

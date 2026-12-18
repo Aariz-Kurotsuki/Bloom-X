@@ -1,0 +1,6 @@
+// JIT A5 — float `%`: same error text and line as the VM.
+letx a: 7.5
+letx b: 2.0
+letx x: (a %
+ b)
+write(str(x))

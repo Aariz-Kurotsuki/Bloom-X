@@ -1,0 +1,9 @@
+// 01_loop_sum — 10M iterations of integer arithmetic in a while loop
+letx n: 10000000
+letx i: 0
+letx acc: 0
+cycle while i <| n: [
+    acc = acc + i * 2
+    i = i + 1
+]
+write(acc)

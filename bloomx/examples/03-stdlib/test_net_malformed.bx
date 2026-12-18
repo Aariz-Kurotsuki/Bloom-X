@@ -1,0 +1,129 @@
+// test_net_malformed.bx — hostile / malformed frames from the peer are
+// rejected cleanly (catchable runtime error, no crash, no oversized
+// allocation), and the listener keeps working afterwards.
+//
+// net.test_raw() is a test-only hook that writes a frame header with caller
+// supplied fields: it lets a test pose as a peer sending a lying length, an
+// unknown type, or a truncated body.
+
+letx srv: net.bind("127.0.0.1", 0)
+letx port: net.local_port(srv)
+net.listen(srv, 4)
+
+// helper: open a pair, let the client's CONNECT finish, return [cli, acc]
+// (written out per case — BloomX functions cannot return two values)
+
+// ── 1. length one byte over the 65536 hard ceiling ──
+letx cli: net.connect("127.0.0.1", port)
+net.settimeout(cli, 0.15)
+letx acc: net.accept(srv)
+net.settimeout(acc, 0.15)
+net.flush(cli)
+net.test_legacy(cli, 1)
+net.test_legacy(acc, 1)
+net.test_raw(cli, 5, 2, 3, 65537, "")
+letx caught: ""
+try: [ net.recv(acc, 100) ] catch e: [ caught = e ]
+assert(str.has(caught, "exceeds hard ceiling"))
+net.close(cli)
+net.close(acc)
+
+// ── 2. absurd length (0xFFFFFFFF) ──
+cli = net.connect("127.0.0.1", port)
+net.settimeout(cli, 0.15)
+acc = net.accept(srv)
+net.settimeout(acc, 0.15)
+net.flush(cli)
+net.test_legacy(cli, 1)
+net.test_legacy(acc, 1)
+net.test_raw(cli, 5, 2, 3, 4294967295, "")
+caught = ""
+try: [ net.recv(acc, 100) ] catch e: [ caught = e ]
+assert(str.has(caught, "exceeds hard ceiling"))
+net.close(cli)
+net.close(acc)
+
+// ── 3. legal length (65536) is the exact ceiling and is allowed ──
+cli = net.connect("127.0.0.1", port)
+net.settimeout(cli, 0.2)
+acc = net.accept(srv)
+net.settimeout(acc, 0.2)
+net.flush(cli)
+net.test_legacy(cli, 1)
+net.test_legacy(acc, 1)
+letx payload: str.repeat("A", 65536)
+net.test_raw(cli, 5, 2, 3, 65536, payload)   // DATA carrying the maximum payload
+letx got: net.recv(acc, 70000)
+assert(type(got) == "str")
+assert(str.bytes(got) == 65536)
+net.close(cli)
+net.close(acc)
+
+// ── 4. unknown packet type ──
+cli = net.connect("127.0.0.1", port)
+net.settimeout(cli, 0.15)
+acc = net.accept(srv)
+net.settimeout(acc, 0.15)
+net.flush(cli)
+net.test_legacy(cli, 1)
+net.test_legacy(acc, 1)
+net.test_raw(cli, 99, 2, 3, 0, "")
+caught = ""
+try: [ net.recv(acc, 100) ] catch e: [ caught = e ]
+assert(str.has(caught, "unknown packet type"))
+net.close(cli)
+net.close(acc)
+
+// ── 5. type 0 is not a valid packet type either ──
+cli = net.connect("127.0.0.1", port)
+net.settimeout(cli, 0.15)
+acc = net.accept(srv)
+net.settimeout(acc, 0.15)
+net.flush(cli)
+net.test_legacy(cli, 1)
+net.test_legacy(acc, 1)
+net.test_raw(cli, 0, 2, 3, 0, "")
+caught = ""
+try: [ net.recv(acc, 100) ] catch e: [ caught = e ]
+assert(str.has(caught, "unknown packet type"))
+net.close(cli)
+net.close(acc)
+
+// ── 6. body cut short: header promises 8 bytes, only 4 arrive ──
+cli = net.connect("127.0.0.1", port)
+net.settimeout(cli, 0.15)
+acc = net.accept(srv)
+net.settimeout(acc, 0.1)
+net.flush(cli)
+net.test_legacy(cli, 1)
+net.test_legacy(acc, 1)
+net.test_raw(cli, 5, 2, 3, 8, "abcd")        // 4 payload bytes, 4 missing
+caught = ""
+try: [ net.recv(acc, 100) ] catch e: [ caught = e ]
+assert(str.has(caught, "timed out in the middle of a packet payload"))
+net.close(cli)
+net.close(acc)
+
+// A malformed or unexpected CONNECT needs a peer that speaks raw TCP instead
+// of sending a real CONNECT first; that is covered by tools/test_net_protocol.c
+// (bx_net_accept on crafted input) and by tools/fuzz_net.c.
+
+// ── 7. listener still healthy after all the abuse ──
+cli = net.connect("127.0.0.1", port)
+net.settimeout(cli, 0.2)
+acc = net.accept(srv)
+net.settimeout(acc, 0.2)
+net.flush(cli)
+net.test_legacy(cli, 1)
+net.test_legacy(acc, 1)
+net.send(cli, "ok after malformed")
+assert(net.recv(acc, 100) == "ok after malformed")
+net.flush(cli)
+net.test_legacy(cli, 1)
+net.test_legacy(acc, 1)
+net.close(cli)
+net.recv(acc, 10)
+net.close(acc)
+net.close(srv)
+
+write("net malformed ok")

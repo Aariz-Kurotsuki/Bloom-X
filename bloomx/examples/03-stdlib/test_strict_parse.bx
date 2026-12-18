@@ -1,0 +1,40 @@
+// #14: num.int()/num.float() reject unparseable strings with a runtime error.
+resonate "stdlib/str.bx"
+
+assert(num.int("42") == 42)
+assert(num.int("-42") == -42)
+assert(num.float("3.5") == 3.5)
+assert(num.int(3.9) == 3)
+assert(num.float(7) == 7.0)
+
+letx caught_int: 0
+try: [
+    x = num.int("abc")
+] catch e: [
+    caught_int = 1
+]
+assert(caught_int == 1, "num.int('abc') should raise")
+
+letx caught_partial: 0
+try: [
+    x = num.int("12abc")
+] catch e: [
+    caught_partial = 1
+]
+assert(caught_partial == 1, "num.int('12abc') should raise")
+
+letx caught_float: 0
+try: [
+    x = num.float("3.14xyz")
+] catch e: [
+    caught_float = 1
+]
+assert(caught_float == 1, "num.float('3.14xyz') should raise")
+
+// The none-returning safe wrappers still work.
+assert(parse_int("123") == 123)
+assert(parse_int("nope") == none)
+assert(parse_float("2.5") == 2.5)
+assert(parse_float("nan?") == none)
+
+write("strict num parse ok")

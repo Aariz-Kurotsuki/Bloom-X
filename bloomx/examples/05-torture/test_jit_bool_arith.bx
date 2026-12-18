@@ -1,0 +1,35 @@
+// JIT A4 — bool operands in comparisons, routing by truthiness, and the
+// exact VM errors when a bool is used in arithmetic.
+letx a: 3
+letx b: 4
+
+// bool equality / inequality are valid
+write(str((a <| b) == (b == 4)))
+write(str((a <| b) != (b == 4)))
+write(str((a |> b) == false))
+
+// and/or return the deciding operand; not coerces by truthiness, like the VM
+    // (and/or fall back to the VM bytecode; `not` stays in the JIT)
+letx i: 0
+letx n: 0
+cycle while i <| 100000: [
+    if (i % 3) and (i != 0): [ n = n + 1 ]
+    i = i + 1
+]
+write(str(n))
+write(str(not 0))
+write(str(not 7))
+write(str(2.5 and 1))
+write(str(0.0 or 0.5))
+
+// every bool-in-arithmetic error is raised and catchable, same as the VM
+letx caught: 0
+try: [ letx x: (a <| b) + 1 ] catch e: [ caught = caught + 1 ]
+try: [ letx x: 1 + (a <| b) ] catch e: [ caught = caught + 1 ]
+try: [ letx x: true + false ] catch e: [ caught = caught + 1 ]
+try: [ letx x: true + 1 ] catch e: [ caught = caught + 1 ]
+try: [ letx x: true == 1 ] catch e: [ caught = caught + 1 ]
+try: [ letx x: true <| false ] catch e: [ caught = caught + 1 ]
+try: [ letx x: -true ] catch e: [ caught = caught + 1 ]
+try: [ letx x: (a <| b) * 2.5 ] catch e: [ caught = caught + 1 ]
+write(str(caught))

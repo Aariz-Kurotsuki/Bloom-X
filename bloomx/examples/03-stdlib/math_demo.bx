@@ -1,0 +1,6 @@
+// math_demo.bx //
+write(num.pow(2.0, 10.0))
+write(num.sqrt(144.0))
+write(num.abs(-99))
+write(num.floor(3.7))
+write(num.ceil(3.2))

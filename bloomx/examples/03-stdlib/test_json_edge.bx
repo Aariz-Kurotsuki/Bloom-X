@@ -1,0 +1,120 @@
+// test_json_edge.bx — JSON edge cases: sizes, number limits, nested rejects,
+// control-character boundaries, unicode keys, round-trip stability.
+resonate json
+
+// ── Large but sane payloads (memory growth / linear scans) ──
+letx big: str.repeat("a", 1000000)
+letx bigj: "\"" + big + "\""
+letx bv: json.parse(bigj)
+assert(str.len(bv) == 1000000)
+letx bout: json.stringify(bv)
+assert(str.len(bout) == 1000002)
+assert(json.parse(bout) == big)
+
+letx arr_txt: "[" + str.repeat("1,", 4999) + "1]"
+letx arr: json.parse(arr_txt)
+assert(list.len(arr) == 5000)
+assert(arr[4999] == 1)
+assert(str.len(json.stringify(arr)) == str.len(arr_txt))
+
+// Long object with many keys stays intact.
+letx obj_parts: /[]
+letx i: 0
+cycle while i <| 200: [
+    list.push(obj_parts, "\"k" + str(i) + "\":" + str(i))
+    i = i + 1
+]
+letx obj_txt: "{" + str.join(obj_parts, ",") + "}"
+letx obj: json.parse(obj_txt)
+assert(map.len(obj) == 200)
+assert(obj["k199"] == 199)
+assert(json.stringify(obj) == obj_txt)
+
+// ── Number boundaries ──
+letx vmax: 9223372036854775807
+assert(json.parse("9223372036854775807") == vmax)
+assert(type(json.parse("9223372036854775807")) == "int")
+assert(json.parse("-9223372036854775808") == -9223372036854775807 - 1)
+assert(json.stringify(vmax) == "9223372036854775807")
+assert(json.stringify(-9223372036854775807 - 1) == "-9223372036854775808")
+
+// Integers outside int64 become floats instead of overflowing.
+letx out_hi: json.parse("9223372036854775808")
+assert(type(out_hi) == "float")
+assert(out_hi == 9223372036854775808.0)
+letx out_lo: json.parse("-9223372036854775809")
+assert(type(out_lo) == "float")
+
+// Max finite double round-trips; one notch beyond is a catchable error.
+letx dmax: json.parse("1.7976931348623157e308")
+assert(type(dmax) == "float")
+assert(json.stringify(dmax) == "1.7976931348623157e+308")
+letx overflow: false
+try: [ json.parse("1.7976931348623159e308") ] catch e: [ overflow = true ]
+assert(overflow)
+
+// Negative zero keeps its sign through round-trip.
+assert(json.stringify(json.parse("-0.0")) == "-0.0")
+assert(json.stringify(-0.0) == "-0.0")
+assert(json.stringify(0.0) == "0.0")
+assert(json.stringify(json.parse("0e0")) == "0.0")
+
+// ── String / key edge cases ──
+assert(json.parse("\"\"") == "")
+assert(json.stringify("") == "\"\"")
+assert(json.parse("\"\\u0020\"") == " ")
+assert(json.parse("\"\\u001f\"") == json.parse("\"\\u001F\""))
+assert(str.len(json.parse("\"\\u001f\"")) == 1)
+assert(json.parse("{\"\":1}")[""] == 1)
+assert(json.stringify(json.parse("{\"\":1}")) == "{\"\":1}")
+
+// Unicode keys survive, including escaped and duplicate-tagged ones.
+letx ukey: json.parse("{\"k\\u00e9y\":1,\"\\ud83d\\ude00\":2}")
+assert(ukey["kéy"] == 1)
+assert(ukey["😀"] == 2)
+assert(json.stringify(ukey) == "{\"kéy\":1,\"😀\":2}")
+
+// Escaped slash stays decoded and is not re-escaped.
+assert(json.parse("\"a\\/b\"") == "a/b")
+assert(json.stringify("a/b") == "\"a/b\"")
+
+// All 0x00-0x1F control characters round-trip through stringify->parse
+// (built via \\uXXXX escapes; raw control characters are rejected elsewhere).
+letx ctrl_txt: "\""
+i = 1
+cycle while i <| 32: [
+    letx h: "0123456789abcdef"
+    letx q: num.int(i / 16)
+    letx r: i - q * 16
+    ctrl_txt = ctrl_txt + "\\u00" + str.char(h, q) + str.char(h, r)
+    i = i + 1
+]
+ctrl_txt = ctrl_txt + "\""
+assert(str.len(json.parse(ctrl_txt)) == 31)
+letx ctrl_out: json.stringify(json.parse(ctrl_txt))
+assert(json.parse(ctrl_out) == json.parse(ctrl_txt))
+assert(str.has(ctrl_out, "\\u0001"))
+assert(str.has(ctrl_out, "\\u001f"))
+
+// ── Stringify rejects functions at any depth, catchably ──
+func f() -> int: [ <~ 1 ]
+letx hit1: false
+try: [ json.stringify(/[f]) ] catch e: [ hit1 = true ]
+assert(hit1)
+letx hit2: false
+try: [ json.stringify(#{"k": f}) ] catch e: [ hit2 = true ]
+assert(hit2)
+letx hit3: false
+try: [ json.stringify(#{"a": /[#{"deep": f}]}) ] catch e: [ hit3 = true ]
+assert(hit3)
+// Internal values (return/break markers are never user values) can't be built
+// from script; non-finite floats are rejected:
+letx hit4: false
+try: [ json.stringify(1.0e308 * 10.0) ] catch e: [ hit4 = true ]
+assert(hit4)
+
+// ── post-error state is clean ──
+assert(json.parse("[1,2,3]")[2] == 3)
+assert(json.stringify(#{ "ok": true }) == "{\"ok\":true}")
+
+write("json edge ok")

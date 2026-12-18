@@ -1,0 +1,40 @@
+// 12_matmul — 100x100 matrix multiply with half-integer valued floats
+letx n: 100
+letx A: /[]
+letx B: /[]
+letx i: 0
+cycle while i <| n: [
+    letx ra: /[]
+    letx rb: /[]
+    letx j: 0
+    cycle while j <| n: [
+        list.push(ra, ((i * 7 + j * 3) % 10) * 0.5)
+        list.push(rb, ((i * 5 + j * 2) % 10) * 0.5)
+        j = j + 1
+    ]
+    list.push(A, ra)
+    list.push(B, rb)
+    i = i + 1
+]
+letx C: /[]
+i = 0
+cycle while i <| n: [
+    letx row: /[]
+    letx j: 0
+    cycle while j <| n: [
+        letx s: 0.0
+        letx k: 0
+        cycle while k <| n: [
+            s = s + A[i][k] * B[k][j]
+            k = k + 1
+        ]
+        list.push(row, s)
+        j = j + 1
+    ]
+    list.push(C, row)
+    i = i + 1
+]
+letx c00: C[0][0]
+letx c12: C[1][12]
+letx cl: C[n - 1][n - 1]
+write(num.int(c00 * 2.0), num.int(c12 * 2.0), num.int(cl * 2.0))

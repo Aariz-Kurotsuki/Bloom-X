@@ -1,0 +1,75 @@
+// test_logic_operands.bx — `and`/`or` return the deciding operand (not a bool)
+// and `not` binds looser than comparisons: `not a == b` is `not (a == b)`.
+
+// ── and / or return the deciding operand ────────────────────────────────────
+assert((0 or "x") == "x")
+assert((false or 42) == 42)
+assert((none or "fallback") == "fallback")
+assert((1 and "b") == "b")
+assert((7 and 0) == 0)
+assert((0 and "x") == 0)
+assert((0.0 or 0.5) == 0.5)
+assert((2.5 and 1) == 1)
+assert(type(0 or "x") == "str")
+assert(type(1 and 2) == "int")
+assert(type(true and false) == "bool")
+
+// chained and/or: last evaluated operand decides
+letx a: 0
+letx b: 0
+letx c: 3
+assert((a or b or c) == 3)
+assert((c and a and b) == 0)
+assert((c and 2 or 9) == 2)
+assert((0 and 2 or 9) == 9)
+
+// short-circuit: the right operand is not evaluated when left decides
+letx calls: 0
+func bump(v: int) -> int: [
+    calls = calls + 1
+    <~ v
+]
+letx r1: 0 or bump(5)
+assert(r1 == 5)
+assert(calls == 1)
+letx r2: 0 and bump(6)
+assert(r2 == 0)
+assert(calls == 1)
+letx r3: 7 or bump(8)
+assert(r3 == 7)
+assert(calls == 1)
+letx r4: 7 and bump(9)
+assert(r4 == 9)
+assert(calls == 2)
+
+// decisions by truthiness, not identity
+if 0 or "": [ assert(false) ] else: [ assert(true) ]
+if 1 and "nonempty": [ assert(true) ] else: [ assert(false) ]
+if /[] or 0: [ assert(false) ] else: [ assert(true) ]
+
+// ── not binds looser than comparisons ───────────────────────────────────────
+assert(not 2 == 1)
+assert(not 1 == 2)
+assert(not 2 == 2 == false)
+assert(not 1 != 1)
+assert(not "x" == "y")
+assert(not 1 in /[2, 3])
+assert(not /[1, 2] == /[3])
+assert(not not 1 == 1)
+assert(not 2 <| 1)
+assert(not 3 <= 3 == false)
+assert(not none == 1)
+// still works with and / or and parentheses
+letx p: 0
+letx q: 5
+assert(not p and q == 5)
+assert((not p) and (q == 5))
+assert(not (p == 5))
+assert(not p or p == 0)
+
+// bool result of not on a deciding operand
+assert((not 0) == true)
+assert((not 5) == false)
+assert((not "") == true)
+
+write("logic operands ok")

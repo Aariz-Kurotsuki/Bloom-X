@@ -1,0 +1,124 @@
+// test_jit_loop_letx.bx — JIT loop-body batch, item 4: loop-body `letx`
+// locals inside the native loop body (int / float / bool, shadowing,
+// self-referencing initializer, assignments, branch scopes, failing
+// initializer).  Output must match the pure VM (BLOOMX_JIT_FASTPATH=0) and
+// BLOOMX_JIT_LOOP_STATS=1 must show these loops running natively.  The two
+// loops at the end intentionally fall back to the VM (type-changing local,
+// string local); their output still matches.
+
+// int local declared per iteration
+letx i: 0
+letx s: 0
+cycle while i <| 6: [
+    letx x: i * i
+    s = s + x
+    i = i + 1
+]
+write("int_local", str(s))
+
+// a local shadows the loop counter's name without touching the outer j
+letx j: 0
+letx sh: 0
+cycle while j <| 4: [
+    j = j + 1
+    letx j: 100
+    letx k: j + 1
+    sh = sh + k
+]
+write("shadow", str(sh), str(j))
+
+// self-referencing initializer reads the outer variable (`letx x: x + 1`)
+letx x: 10
+letx n: 0
+letx sr: 0
+cycle while n <| 3: [
+    letx x: x + 1
+    sr = sr + x
+    n = n + 1
+]
+write("selfref", str(sr), str(x))
+
+// float local
+letx fi: 0
+letx fsum: 0.0
+cycle while fi <| 4: [
+    letx d: float(fi) * 1.5
+    fsum = fsum + d
+    fi = fi + 1
+]
+write("float_local", str(fsum))
+
+// bool local, reassigned, then used as a condition
+letx bi: 0
+letx bc: 0
+cycle while bi <| 6: [
+    letx even: bi % 2 == 0
+    if even: [ bc = bc + 1 ]
+    letx flag: true
+    flag = bi |> 2
+    if flag: [ bc = bc + 10 ]
+    bi = bi + 1
+]
+write("bool_local", str(bc))
+
+// repeated assignments to a local
+letx ai: 0
+letx asum: 0
+cycle while ai <| 4: [
+    letx v: ai
+    v = v * v
+    v = v + 1
+    asum = asum + v
+    ai = ai + 1
+]
+write("assign_local", str(asum))
+
+// branch-scoped locals: the two `y`s are separate variables
+letx yi: 0
+letx ysum: 0
+cycle while yi <| 5: [
+    if yi % 2 == 0: [
+        letx y: yi * 10
+        ysum = ysum + y
+    ] else: [
+        letx y: 1
+        ysum = ysum + y
+    ]
+    yi = yi + 1
+]
+write("branch_scope", str(ysum))
+
+// failing initializer raises inside the native loop before the iteration's
+// store (10 / 0 on the third iteration, ei stays 2)
+letx ei: 0
+letx caught: ""
+try: [
+    cycle while ei <| 5: [
+        letx q: 10 / (2 - ei)
+        ei = ei + 1
+    ]
+] catch e: [
+    caught = e
+]
+write("err_init", caught, str(ei))
+
+// type-changing local: declines to the VM (still correct)
+letx ti: 0
+letx tsum: 0
+cycle while ti <| 3: [
+    letx v: ti
+    v = float(ti) + 0.5
+    tsum = tsum + int(v)
+    ti = ti + 1
+]
+write("fallback_typechange", str(tsum))
+
+// string local: declines to the VM (still correct)
+letx si: 0
+letx sacc: ""
+cycle while si <| 3: [
+    letx t: str(si)
+    sacc = sacc + t
+    si = si + 1
+]
+write("fallback_string", sacc)

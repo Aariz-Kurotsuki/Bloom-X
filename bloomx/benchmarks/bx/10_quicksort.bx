@@ -1,0 +1,40 @@
+// 10_quicksort — in-language quicksort (Hoare partition) of 20,000 LCG ints
+letx n: 20000
+letx arr: /[]
+letx x: 42
+letx i: 0
+cycle while i <| n: [
+    x = (x * 48271) % 2147483647
+    list.push(arr, x)
+    i = i + 1
+]
+
+func qsort(lo: int, hi: int) -> void: [
+    if lo >= hi: [ <~ ]
+    letx pivot: arr[(lo + hi) / 2]
+    i = lo
+    letx j: hi
+    cycle while i <= j: [
+        cycle while arr[i] <| pivot: [ i = i + 1 ]
+        cycle while arr[j] |> pivot: [ j = j - 1 ]
+        if i <= j: [
+            letx t: arr[i]
+            arr[i] = arr[j]
+            arr[j] = t
+            i = i + 1
+            j = j - 1
+        ]
+    ]
+    if lo <| j: [ qsort(lo, j) ]
+    if i <| hi: [ qsort(i, hi) ]
+]
+
+qsort(0, n - 1)
+
+letx acc: 0
+i = 0
+cycle while i <| n: [
+    acc = (acc + arr[i] * (i % 7 + 1)) % 1000000007
+    i = i + 1
+]
+write(acc)

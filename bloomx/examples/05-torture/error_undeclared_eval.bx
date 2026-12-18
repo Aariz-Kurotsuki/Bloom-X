@@ -1,0 +1,5 @@
+// error_undeclared_eval.bx — expected-fail: eval'd code obeys declare-before-use
+// too, including assignment to a never-declared name.  (Inside a try/catch the
+// compile error from eval is catchable; uncaught it fails the program.)
+write("EXECUTED")
+eval("never_declared_in_eval = 1")

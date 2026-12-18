@@ -1,0 +1,10 @@
+// 06_str_concat — build a string by repeated concatenation (30,000 appends)
+letx n: 30000
+letx s: ""
+letx piece: "ab"
+letx i: 0
+cycle while i <| n: [
+    s = s + piece
+    i = i + 1
+]
+write(str.len(s))

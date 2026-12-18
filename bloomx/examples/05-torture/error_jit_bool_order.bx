@@ -1,0 +1,5 @@
+// JIT A4 — ordering comparison on two bools is an error.
+letx a: 1
+letx b: 2
+letx x: (a <| b) <| (a == b)
+write(str(x))

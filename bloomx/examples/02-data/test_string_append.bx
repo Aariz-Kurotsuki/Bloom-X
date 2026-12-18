@@ -1,0 +1,104 @@
+// test_string_append.bx — `s = s + x` appends in place when the string is
+// uniquely owned (amortized O(1) per append), while keeping value semantics
+// for aliases, self-concat, errors and Unicode.
+
+// ── large append loops stay linear ──
+letx s: ""
+letx i: 0
+cycle while i <| 20000: [
+    s = s + "abc"
+    i = i + 1
+]
+assert(str.bytes(s) == 60000)
+assert(str.len(s) == 60000)
+assert(str.has(s, "abcabcabc"))
+
+letx r: ""
+i = 0
+cycle while i <| 1000: [
+    r = r + "xy"
+    i = i + 1
+]
+assert(str.bytes(r) == 2000)
+assert(r[0] == "x")
+assert(r[1999] == "y")
+assert(r == str.repeat("xy", 1000))
+
+// ── aliasing: writing s never changes another variable or a list item ──
+letx a: "hello"
+letx b: a
+a = a + " world"
+assert(b == "hello")
+assert(a == "hello world")
+letx l: /[a]
+a = a + "!"
+assert(l[0] == "hello world")
+assert(a == "hello world!")
+
+// ── self concatenation reads the old value first ──
+letx c: "ab"
+c = c + c
+assert(c == "abab")
+c = c + c
+assert(c == "abababab")
+
+// ── RHS that mutates the target: the old value is used ──
+letx g: "ab"
+func bump() -> str: [
+    g = "ZZ"
+    <~ "!"
+]
+g = g + bump()
+assert(g == "ab!")
+
+// ── non-string operands keep the ordinary `+` rules ──
+letx x: 1
+x = x + 2
+assert(x == 3)
+letx f: 1.5
+f = f + 0.5
+assert(f == 2.0)
+x = x + 0.5
+assert(x == 3.5)
+
+// ── errors are the same as a plain `+` (catchable, value unchanged) ──
+letx caught: ""
+letx sv: "a"
+letx nv: 1
+try: [ sv = sv + nv ] catch e: [ caught = e ]
+assert(str.has(caught, "type mismatch"))
+caught = ""
+try: [ nv = nv + "x" ] catch e: [ caught = e ]
+assert(str.has(caught, "type mismatch"))
+caught = ""
+letx bb: true
+try: [ bb = bb + false ] catch e: [ caught = e ]
+assert(str.has(caught, "operator not supported on bools"))
+caught = ""
+letx ov: 9223372036854775807
+try: [ ov = ov + 1 ] catch e: [ caught = e ]
+assert(str.has(caught, "integer overflow in addition"))
+assert(ov == 9223372036854775807)
+
+// ── append through a function-local / closure variable ──
+func build(k: int) -> str: [
+    letx acc: ""
+    letx j: 0
+    cycle while j <| k: [
+        acc = acc + "z"
+        j = j + 1
+    ]
+    <~ acc
+]
+assert(build(500) == str.repeat("z", 500))
+
+// ── Unicode text appends correctly ──
+letx u: "hé"
+u = u + "llo"
+assert(str.len(u) == 5)
+assert(str.bytes(u) == 6)
+u = u + "😀"
+assert(str.len(u) == 6)
+assert(str.bytes(u) == 10)
+
+write("string append ok")

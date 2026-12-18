@@ -1,0 +1,6 @@
+// error_net_not_listening.bx — accept() on a bound socket that never called
+// listen() is a clean runtime error (expected-fail test).
+letx srv: net.bind("127.0.0.1", 0)
+net.settimeout(srv, 0.1)
+letx acc: net.accept(srv)                        // not listening → error
+write("unreachable")

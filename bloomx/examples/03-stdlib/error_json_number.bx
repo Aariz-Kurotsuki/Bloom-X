@@ -1,0 +1,2 @@
+// Uncaught parse error: leading zero is not valid JSON number syntax.
+write(json.parse("01"))

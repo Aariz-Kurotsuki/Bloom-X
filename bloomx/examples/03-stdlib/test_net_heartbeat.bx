@@ -1,0 +1,94 @@
+// test_net_heartbeat.bx — PING/PONG heartbeat and the forced-disconnect path.
+//
+// 1. While the peer answers PING with PONG the connection survives many
+//    heartbeat intervals (each PONG clears the pending PING and the retry
+//    counter).
+// 2. When PING goes unanswered the socket retries BX_NET_MAX_RETRIES (3)
+//    times and then force-closes with ERROR TIMEOUT_FORCED_DISCONNECT — it
+//    never hangs.  The error is a normal catchable runtime error.
+
+letx srv: net.bind("127.0.0.1", 0)
+letx port: net.local_port(srv)
+net.listen(srv, 4)
+
+// ── 1. heartbeat answered: connection stays alive ──
+letx cli: net.connect("127.0.0.1", port)
+net.settimeout(cli, 0.02)
+letx acc: net.accept(srv)
+net.settimeout(acc, 0.02)
+net.flush(cli)
+net.test_legacy(cli, 1)
+net.test_legacy(acc, 1)
+net.setheartbeat(cli, 0.01)
+letx i: 0
+cycle while i <| 10: [
+    net.recv(cli, 10)                    // idles → PING goes out, recv times out
+    net.recv(acc, 10)                    // reads PING, answers PONG
+    net.recv(cli, 10)                    // reads PONG → retries reset
+    assert(net.test_fd(cli) >= 3)
+    i = i + 1
+]
+net.send(cli, "alive")
+assert(net.recv(acc, 10) == "alive")
+net.flush(cli)
+net.setheartbeat(cli, 0)                 // disable before the orderly close
+net.close(cli)
+net.recv(acc, 10)
+net.close(acc)
+
+// ── 2. heartbeat unanswered: retries then forced disconnect ──
+letx cli2: net.connect("127.0.0.1", port)
+net.settimeout(cli2, 0.03)
+letx acc2: net.accept(srv)
+net.settimeout(acc2, 0.3)
+net.flush(cli2)
+net.test_legacy(cli2, 1)
+net.test_legacy(acc2, 1)
+net.setheartbeat(cli2, 0.02)             // PING after 20 ms idle; timeout is 30 ms
+
+letx caught: ""
+letx calls: 0
+try: [
+    cycle while calls <| 40: [
+        letx r: net.recv(cli2, 10)           // nobody answers: retries accumulate
+        calls = calls + 1
+    ]
+] catch e: [
+    caught = e
+]
+assert(str.has(caught, "TIMEOUT_FORCED_DISCONNECT"))
+assert(calls <| 40)                      // it stopped on its own, it did not hang
+assert(net.test_fd(cli2) == -1)          // handle was closed and released
+
+// The peer was told why: reading the server end raises an error (either the
+// ERROR frame TIMEOUT_FORCED_DISCONNECT itself, or a write failure caused by
+// the already-closed peer while answering the last PING).
+letx peer_err: ""
+try: [
+    letx r: net.recv(acc2, 10)
+    write("note: peer read:", r)
+] catch e: [
+    peer_err = e
+]
+assert(str.bytes(peer_err) >= 1)
+net.close(acc2)
+
+// ── 3. default heartbeat: fresh connection with heartbeat disabled is quiet ──
+letx cli3: net.connect("127.0.0.1", port)
+net.settimeout(cli3, 0.05)
+letx acc3: net.accept(srv)
+net.settimeout(acc3, 0.05)
+net.flush(cli3)
+net.test_legacy(cli3, 1)
+net.test_legacy(acc3, 1)
+net.setheartbeat(cli3, 0)
+letx r3: net.recv(cli3, 10)
+assert(type(r3) == "str")
+assert(str.bytes(r3) == 0)
+assert(net.test_fd(cli3) >= 3)            // no PING, no retries, still connected
+net.close(cli3)
+net.recv(acc3, 10)
+net.close(acc3)
+
+net.close(srv)
+write("net heartbeat ok")

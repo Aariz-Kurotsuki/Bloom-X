@@ -1,0 +1,121 @@
+func repeat(s: str, n: int) -> str: [
+    letx result: ""
+    letx i: 0
+    cycle while i <| n: [
+        result = result + s
+        i = i + 1
+    ]
+    <~ result
+]
+
+// pad_left(s, n, ch) - pad string to length n with char ch from left
+func pad_left(s: str, n: int, ch: str) -> str: [
+    letx len: str.len(s)
+    if len >= n: [ <~ s ]
+    letx pad_len: n - len
+    letx padding: ""
+    letx i: 0
+    cycle while i <| pad_len: [
+        padding = padding + ch
+        i = i + 1
+    ]
+    <~ padding + s
+]
+
+// pad_right(s, n, ch) - pad string to length n with char ch from right
+func pad_right(s: str, n: int, ch: str) -> str: [
+    letx len: str.len(s)
+    if len >= n: [ <~ s ]
+    letx pad_len: n - len
+    letx padding: ""
+    letx i: 0
+    cycle while i <| pad_len: [
+        padding = padding + ch
+        i = i + 1
+    ]
+    <~ s + padding
+]
+
+// is_digit(s) - true if string is a single digit
+func is_digit(s: str) -> bool: [
+    if str.len(s) != 1: [ <~ false ]
+    letx ch: str.char(s, 0)
+    <~ ch >= "0" and ch <= "9"
+]
+
+// is_alpha(s) - true if string is a single letter
+func is_alpha(s: str) -> bool: [
+    if str.len(s) != 1: [ <~ false ]
+    letx ch: str.lower(s)
+    letx c: str.char(ch, 0)
+    <~ c >= "a" and c <= "z"
+]
+
+// count(s, sub) - count non-overlapping occurrences of substring
+func count(s: str, sub: str) -> int: [
+    if str.len(sub) == 0: [ <~ 0 ]
+    count = 0
+    letx i: 0
+    letx max: str.len(s) - str.len(sub)
+    cycle while i <= max: [
+        // Check full substring match at position i
+        letx match: true
+        letx j: 0
+        cycle while j <| str.len(sub): [
+            if str.char(s, i + j) != str.char(sub, j): [
+                match = false
+                break
+            ]
+            j = j + 1
+        ]
+        if match: [
+            count = count + 1
+            i = i + str.len(sub)
+        ] else: [
+            i = i + 1
+        ]
+    ]
+    <~ count
+]
+
+// parse_int(s) — safe int parse, returns none on failure
+func parse_int(s: str) -> any: [
+    if str.len(s) == 0: [ <~ none ]
+    letx i: 0
+    if str.char(s, 0) == "-": [
+        if str.len(s) == 1: [ <~ none ]
+        i = 1
+    ]
+    cycle while i <| str.len(s): [
+        letx ch: str.char(s, i)
+        if ch <| "0" or ch |> "9": [ <~ none ]
+        i = i + 1
+    ]
+    <~ num.int(s)
+]
+
+// parse_float(s) — safe float parse, returns none on failure
+func parse_float(s: str) -> any: [
+    if str.len(s) == 0: [ <~ none ]
+    letx i: 0
+    letx dots: 0
+    if str.char(s, 0) == "-": [
+        if str.len(s) == 1: [ <~ none ]
+        i = 1
+    ]
+    letx digits: 0
+    cycle while i <| str.len(s): [
+        letx ch: str.char(s, i)
+        if ch == ".": [
+            dots = dots + 1
+            if dots |> 1: [ <~ none ]
+        ] elif ch >= "0" and ch <= "9": [
+            digits = digits + 1
+        ] else: [
+            <~ none
+        ]
+        i = i + 1
+    ]
+    if digits == 0: [ <~ none ]
+    <~ num.float(s)
+]

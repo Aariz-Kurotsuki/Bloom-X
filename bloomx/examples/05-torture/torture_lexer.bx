@@ -1,0 +1,45 @@
+// torture_lexer.bx — string escapes, numbers, odd-but-valid tokens
+
+// Empty and escaped strings.
+assert("" == "")
+assert("\n\t\"\\" == "\n\t\"\\")
+assert(str.len("\n\t\"\\") == 4)
+
+// Triple-quoted strings with embedded quotes and blank lines.
+assert("""""" == "")
+assert("""a"b""" == "a\"b")
+assert("""line1
+line2""" == "line1\nline2")
+assert(str.len("""x
+
+y""") == 4)
+
+// Numeric literal edge shapes the lexer accepts.
+assert(0 == 0)
+assert(007 == 7)
+assert(1.0 == 1)
+assert(1e3 == 1000)
+assert(1E-2 == 0.01)
+assert(0.5 == 1.0 / 2.0)
+assert(9223372036854775807 |> 0)
+
+// Identifiers/keywords in identifier-like positions.
+letx abc_123: 1
+letx _A: 2
+letx special: abc_123 + _A
+assert(special == 3)
+letx match: 9
+assert(match == 9)   // match remains a normal identifier
+
+// Operators and nested delimiters with no whitespace.
+assert((((((1 + 2)) * 3) - 4) / 1) == 5)
+assert(not(false == true))
+assert((true and true) or false)
+assert((none ?? 4) == 4)
+assert(/[1, 2, 3][2] == 3)
+assert(#{ "k": 7 }["k"] == 7)
+
+// String interpolation with an expression and no spaces.
+letx v: 12
+letx interp: </"v={v}"/>
+assert(interp == "v=12")

@@ -1,0 +1,73 @@
+// test_json_dup.bx — duplicate object keys: permissive tagging + strict mode
+resonate json
+
+// Permissive mode keeps every occurrence under a unique tag.
+letx dup: json.parse("{\"name\":\"a\",\"x\":1,\"name\":\"b\"}")
+assert(dup["name"] == "a")
+assert(dup["x"] == 1)
+assert(dup["~bx_json_dup_2_name"] == "b")
+assert(map.len(dup) == 3)
+assert(map.has(dup, "~bx_json_dup_2_name") == true)
+assert(json.stringify(dup) == "{\"name\":\"a\",\"x\":1,\"name\":\"b\"}")
+
+letx dup3: json.parse("{\"k\":1,\"k\":2,\"k\":3}")
+assert(dup3["k"] == 1)
+assert(dup3["~bx_json_dup_2_k"] == 2)
+assert(dup3["~bx_json_dup_3_k"] == 3)
+assert(map.len(dup3) == 3)
+assert(json.stringify(dup3) == "{\"k\":1,\"k\":2,\"k\":3}")
+
+// Duplicates inside nested values round-trip too.
+letx nd: json.parse("[{\"a\":1,\"a\":2}]")
+assert(nd[0]["~bx_json_dup_2_a"] == 2)
+assert(json.stringify(nd) == "[{\"a\":1,\"a\":2}]")
+letx nested: json.parse("{\"o\":{\"b\":1,\"b\":2}}")
+assert(nested["o"]["~bx_json_dup_2_b"] == 2)
+assert(json.stringify(nested) == "{\"o\":{\"b\":1,\"b\":2}}")
+
+// Real keys beginning with the reserved prefix are escaped.
+letx weird: json.parse("{\"~bx_json_x\":1,\"normal\":2}")
+assert(weird["~bx_json_esc_~bx_json_x"] == 1)
+assert(map.has(weird, "~bx_json_x") == false)
+assert(json.stringify(weird) == "{\"~bx_json_x\":1,\"normal\":2}")
+
+letx esc: json.parse("{\"~bx_json_esc_a\":7}")
+assert(esc["~bx_json_esc_~bx_json_esc_a"] == 7)
+assert(json.stringify(esc) == "{\"~bx_json_esc_a\":7}")
+
+// Reserved-prefix key that is also duplicated.
+letx combo: json.parse("{\"~bx_json_q\":1,\"~bx_json_q\":2}")
+assert(combo["~bx_json_esc_~bx_json_q"] == 1)
+assert(combo["~bx_json_dup_2_~bx_json_esc_~bx_json_q"] == 2)
+assert(json.stringify(combo) == "{\"~bx_json_q\":1,\"~bx_json_q\":2}")
+
+// Duplicate inside a larger structure keeps insertion order for stringify.
+letx mixed: json.parse("{\"a\":1,\"b\":[1,2],\"a\":{\"z\":0},\"c\":null}")
+assert(mixed["a"] == 1)
+assert(mixed["~bx_json_dup_2_a"]["z"] == 0)
+assert(json.stringify(mixed) == "{\"a\":1,\"b\":[1,2],\"a\":{\"z\":0},\"c\":null}")
+
+// Strict mode: any duplicate key is a catchable error, no tagging.
+letx strict_caught: false
+try: [ json.parse("{\"a\":1,\"a\":2}", true) ] catch e: [ strict_caught = true ]
+assert(strict_caught)
+
+strict_caught = false
+try: [ json.parse("{\"o\":{\"b\":1,\"b\":2}}", true) ] catch e: [ strict_caught = true ]
+assert(strict_caught)
+
+strict_caught = false
+try: [ json.parse("[{\"b\":1,\"b\":2}]", true) ] catch e: [ strict_caught = true ]
+assert(strict_caught)
+
+// Strict mode still accepts unique keys.
+letx sv: json.parse("{\"a\":1,\"b\":[2,3]}", true)
+assert(sv["a"] == 1)
+assert(sv["b"][1] == 3)
+
+// The strict flag must be a bool.
+letx bad_strict: false
+try: [ json.parse("{}", 1) ] catch e: [ bad_strict = true ]
+assert(bad_strict)
+
+write("json dup ok")

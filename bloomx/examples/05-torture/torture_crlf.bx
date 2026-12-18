@@ -1,0 +1,8 @@
+// CRLF torture
+letx x: 1
+if x == 1: [
+    write("crlf ok")
+]
+letx s: """a
+b"""
+assert(s == "a\nb")

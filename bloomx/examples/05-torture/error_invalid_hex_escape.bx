@@ -1,0 +1,2 @@
+// error_invalid_hex_escape.bx — \x needs exactly two hex digits
+write("\x4G")

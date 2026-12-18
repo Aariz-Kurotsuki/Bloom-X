@@ -1,0 +1,47 @@
+// test_str_len_cache.bx — regression test for the cached UTF-8 character count
+// in the string header (str.len performance fix): str.len must stay exact
+// after concat, in-place append, non-ASCII joins, and the ASCII fast paths of
+// str.char / str.index.
+
+// str.len on a string built by repeated `+` (the O(n^2) report)
+letx s: "abc"
+letx i: 0
+cycle while i <| 10: [
+    s = s + "éx"
+    i = i + 1
+]
+assert(str.bytes(s) == 3 + 10 * 3)     // "é" is 2 bytes + "x"
+assert(str.len(s) == 3 + 10 * 2)       // ... 2 code points per append
+assert(str.char(s, 0) == "a")
+assert(str.char(s, 3) == "é")
+assert(str.char(s, 4) == "x")
+assert(str.char(s, -1) == "x")
+assert(str.index(s, "é") == 3)
+assert(str.index(s, "x") == 4)
+assert(str.index(s, "éxé") == 3)
+
+// ASCII-only strings (fast path: char index == byte index)
+letx a: "hello world"
+assert(str.len(a) == 11)
+assert(str.bytes(a) == 11)
+assert(str.char(a, 6) == "w")
+assert(str.char(a, -1) == "d")
+assert(str.index(a, "world") == 6)
+
+// multi-byte characters before the index (UTF-8 walk path)
+letx e: "a😀b€c"
+assert(str.len(e) == 5)
+assert(str.bytes(e) == 1 + 4 + 1 + 3 + 1)
+assert(str.char(e, 1) == "😀")
+assert(str.char(e, 3) == "€")
+assert(str.char(e, 4) == "c")
+assert(str.index(e, "€") == 3)
+assert(str.index(e, "c") == 4)
+
+// empty string and empty pieces
+assert(str.len("") == 0)
+assert(str.len("" + "") == 0)
+assert(str.len("é" + "") == 1)
+assert(str.len("" + "é") == 1)
+assert(str.len("é" + "é") == 2)
+assert(str.bytes("é" + "é") == 4)

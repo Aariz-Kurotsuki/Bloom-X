@@ -1,0 +1,2 @@
+// Uncaught parse error: invalid escape sequence in a JSON string.
+write(json.parse("\"\\q\""))

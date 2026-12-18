@@ -1,0 +1,52 @@
+// test_jit_sig_cache.bx — a loop/expression site called with more than 8
+// distinct int/float signatures must keep running native (the least recently
+// used specialization is recycled instead of falling back permanently).
+// Output must match the pure VM (BLOOMX_JIT_FASTPATH=0).
+
+func loopy(a: any, b: any, c: any, d: any) -> int: [
+    letx i: 0
+    cycle while i <| 4: [
+        a = a + a
+        b = b + b
+        c = c + c
+        d = d + d
+        i = i + 1
+    ]
+    <~ i
+]
+
+func expr4(a: any, b: any, c: any, d: any) -> any: [
+    <~ a + b + c + d
+]
+
+letx t: 0
+t = t + loopy(1, 2, 3, 4)
+t = t + loopy(1.0, 2, 3, 4)
+t = t + loopy(1, 2.0, 3, 4)
+t = t + loopy(1, 2, 3.0, 4)
+t = t + loopy(1, 2, 3, 4.0)
+t = t + loopy(1.0, 2.0, 3, 4)
+t = t + loopy(1.0, 2, 3.0, 4)
+t = t + loopy(1.0, 2, 3, 4.0)
+t = t + loopy(1, 2.0, 3.0, 4)
+t = t + loopy(1, 2.0, 3, 4.0)
+t = t + loopy(1, 2, 3.0, 4.0)
+t = t + loopy(1.0, 2.0, 3.0, 4.0)
+t = t + loopy(1.0, 2.0, 3.0, 4.0)
+write("loopy", str(t))
+
+letx e: 0
+e = e + expr4(1, 2, 3, 4)
+e = e + expr4(1.0, 2, 3, 4)
+e = e + expr4(1, 2.0, 3, 4)
+e = e + expr4(1, 2, 3.0, 4)
+e = e + expr4(1, 2, 3, 4.0)
+e = e + expr4(1.0, 2.0, 3, 4)
+e = e + expr4(1.0, 2, 3.0, 4)
+e = e + expr4(1.0, 2, 3, 4.0)
+e = e + expr4(1, 2.0, 3.0, 4)
+e = e + expr4(1, 2.0, 3, 4.0)
+e = e + expr4(1, 2, 3.0, 4.0)
+e = e + expr4(1.0, 2.0, 3.0, 4.0)
+e = e + expr4(1.0, 2.0, 3.0, 4.0)
+write("expr4", str(e))

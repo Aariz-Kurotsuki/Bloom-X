@@ -1,0 +1,15 @@
+// must not crash the program
+try: [
+    letx x: 1 / 0
+] catch err: [
+    write("caught:", err)
+]
+
+try: [
+    letx none_list: none
+    letx bad: none_list[0]
+] catch err: [
+    write("caught:", err)
+]
+
+write("program survived")

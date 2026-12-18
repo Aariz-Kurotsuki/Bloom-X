@@ -1,0 +1,11 @@
+// single-line comment at top
+//* multi-line comment
+with arbitrary code-like text: if true: [ "unterminated
+and a terminator on its own line:
+\
+
+// another comment after the block
+//* nested-looking //* opener is just content
+still inside
+\
+write("comments ok")

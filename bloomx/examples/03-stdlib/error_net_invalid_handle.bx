@@ -1,0 +1,4 @@
+// error_net_invalid_handle.bx — using a socket handle that was never opened
+// must abort the script with a normal runtime error (expected-fail test).
+net.send(999, "hello")
+write("unreachable")

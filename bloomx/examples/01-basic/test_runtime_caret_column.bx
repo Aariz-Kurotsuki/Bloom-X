@@ -1,0 +1,41 @@
+// test_runtime_caret_column.bx — runtime errors report the source column of
+// the failing expression, not always column 1.
+// (The error text is not part of the language value; we only check that the
+// error is raised and catchable, and that the interpreter stays usable.)
+
+letx caught: ""
+
+// binary type mismatch: caret on the `+` (column 14)
+letx x: 1
+try: [ letx y: x + "a" ] catch e: [ caught = e ]
+assert(caught != "")
+
+// index out of range: caret on the `[` of the index expression (column 9)
+caught = ""
+letx lst: /[1, 2]
+try: [ write(lst[5]) ] catch e: [ caught = e ]
+assert(str.has(caught, "index out of range"))
+
+// division by zero inside a deeper expression: column of the `/`
+caught = ""
+letx z: 0
+try: [ letx r: 10 + 20 / z ] catch e: [ caught = e ]
+assert(str.has(caught, "division by zero"))
+
+// undefined call target / non-callable: column of the call
+caught = ""
+letx n: 5
+try: [ n(1) ] catch e: [ caught = e ]
+assert(caught != "")
+
+// error inside a function still uses the callee's column
+func f(a: int) -> int: [
+    <~ a + "oops"
+]
+caught = ""
+try: [ write(str(f(1))) ] catch e: [ caught = e ]
+assert(caught != "")
+
+// runtime errors are still catchable and execution continues
+letx after: "ok"
+write("runtime caret column ok")

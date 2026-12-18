@@ -1,0 +1,34 @@
+// default_params.bx — v1.1 default function parameters
+
+func greet(name: str, greeting: str = "Hello") -> str: [
+    <~ greeting + ", " + name
+]
+assert(greet("Kuro") == "Hello, Kuro")
+assert(greet("Kuro", "Hi") == "Hi, Kuro")
+
+// Defaults may reference earlier parameters and evaluate at call time.
+func add(a: int = 1, b: int = a + 1) -> int: [ <~ a + b ]
+assert(add() == 3)
+assert(add(5) == 11)
+assert(add(5, 10) == 15)
+
+// Explicit none is a real argument, not "omitted".
+func keep(x: any = 10) -> any: [ <~ x ]
+assert(type(keep(none)) == "none")
+
+// Anonymous functions support defaults too.
+letx scale: func(a, b = 5) -> any: [ <~ a * b ]
+assert(scale(3) == 15)
+assert(scale(3, 4) == 12)
+
+// Default expressions are re-evaluated per call (fresh list each time).
+func addto(x, lst = /[]) -> list: [
+    list.push(lst, x)
+    <~ lst
+]
+letx p: addto(1)
+letx q: addto(2)
+assert(list.len(p) == 1 and list.len(q) == 1)
+assert(p[0] == 1 and q[0] == 2)
+
+write("default params ok")

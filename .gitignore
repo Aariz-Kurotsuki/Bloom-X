@@ -1,0 +1,12 @@
+# Build artifacts
+bloomx/bloomx
+bloomx/bloomx-lsp
+*.o
+*.out
+
+# Editor / OS
+.vscode/
+*.swp
+*~
+.DS_Store
+Thumbs.db

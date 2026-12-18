@@ -1,0 +1,12 @@
+// #12: io.time() returns wall-clock Unix epoch seconds, not CPU time.
+letx t: io.time()
+assert(t |> 1000000000, "io.time() should be a Unix epoch timestamp")
+
+// stdlib/io.bx sleep(seconds) now wraps sys.sleep instead of busy-waiting.
+resonate "stdlib/io.bx"
+letx a: io.time()
+sleep(0.05)
+letx b: io.time()
+assert(b - a >= 0.04, "sleep(0.05) should pause about 50ms")
+
+write("io.time wall clock ok")

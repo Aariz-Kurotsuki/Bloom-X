@@ -1,0 +1,7 @@
+// JIT A2 — integer overflow on a later line of a multi-line expression.
+letx big: 9223372036854775807
+letx one: 1
+letx r: (big +
+       1 +
+       one)
+write(str(r))

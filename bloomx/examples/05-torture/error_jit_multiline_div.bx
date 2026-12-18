@@ -1,0 +1,6 @@
+// JIT A2 — a failure in the second line of a multi-line expression must be
+// reported on the line of the failing node (same as the VM).
+letx a: 1
+letx b: 0
+write(str(a +
+  a / b))

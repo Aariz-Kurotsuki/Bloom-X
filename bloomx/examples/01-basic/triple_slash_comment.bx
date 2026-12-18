@@ -1,0 +1,6 @@
+/// triple_slash_comment.bx
+    multi-line comment closed by the next triple slash
+    spans several lines ///
+write("comments ok")
+
+/// inline multi-line comment /// write("still runs")

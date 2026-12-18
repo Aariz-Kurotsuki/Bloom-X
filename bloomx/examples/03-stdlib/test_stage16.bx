@@ -1,0 +1,48 @@
+// Stage 16 feature coverage
+
+// 1) try/catch catches runtime errors and program continues
+try: [
+    letx x: num.int("bad")
+] catch err: [
+    write(</"caught: {err}"/>)
+]
+write("still running")
+
+// 2) write multi-arg
+letx x: 42
+write("x =", x, "done")
+
+// 3) sys.args
+letx args: sys.args()
+write("argc:", list.len(args))
+if list.len(args) |> 0: [
+    write("arg0:", args[0])
+]
+
+// 4) list.slice + indexed each on list
+letx a: /[10, 20, 30, 40, 50]
+write(list.slice(a, 1, 3))
+write(list.slice(a, 0, -1))
+
+letx names: /["alice", "bob", "carol"]
+cycle each i, name in names: [
+    write(</"{i}: {name}"/>)
+]
+
+// 5) io.delete_file
+letx tmp: "stage16_tmp.txt"
+io.write_file(tmp, "hello")
+write("deleted:", io.delete_file(tmp))
+
+// 6) safe parse helpers from stdlib/str.bx
+resonate "stdlib/str.bx"
+write("parse_int ok:", parse_int("123"))
+write("parse_int bad:", parse_int("nope"))
+write("parse_float ok:", parse_float("3.14"))
+write("parse_float bad:", parse_float("nan?"))
+
+// 7) selective resonate
+resonate softmax, dot from "stdlib/math.bx"
+letx v: /[1.0, 2.0, 3.0]
+write("dot:", dot(v, v))
+write("softmax:", softmax(v))

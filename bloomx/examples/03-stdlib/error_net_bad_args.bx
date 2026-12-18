@@ -1,0 +1,4 @@
+// error_net_bad_args.bx — bad arguments to net.connect() are a clean runtime
+// error (expected-fail test).
+letx cli: net.connect("127.0.0.1", 0)            // port 0 is not a valid destination
+write("unreachable")

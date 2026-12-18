@@ -1,0 +1,22 @@
+// 05_sieve — sieve of Eratosthenes up to 800,000
+letx n: 800000
+letx flags: /[]
+letx i: 0
+cycle while i <| n + 1: [
+    list.push(flags, 1)
+    i = i + 1
+]
+i = 2
+letx count: 0
+cycle while i <| n + 1: [
+    if flags[i] == 1: [
+        count = count + 1
+        letx j: i * i
+        cycle while j <| n + 1: [
+            flags[j] = 0
+            j = j + i
+        ]
+    ]
+    i = i + 1
+]
+write(count)

@@ -1,0 +1,94 @@
+// test_net_recv_file_pending.bx — a message sent before a file must not be
+// overtaken by net.recv_file().  When data is pending (single-package or
+// multi-package message), recv_file() raises "unread data pending; call
+// net.recv() first" without sending an error frame; the connection stays
+// usable, net.recv() returns the whole message, and the following recv_file()
+// succeeds with the file intact.
+//
+// Two-process test: `bloomx test_net_recv_file_pending.bx server|client <port> <tmpdir>`.
+resonate net
+
+letx args: sys.args()
+letx role: args[0]
+letx port: num.int(args[1])
+letx dir: args[2]
+
+func file_body() -> str: [
+    <~ "pending-data file body " + str.repeat("0123456789abcdef", 60) + " end"
+]
+
+func run_server(port: int, dir: str) -> none: [
+    letx srv: net.bind("127.0.0.1", port)
+    net.listen(srv, 4)
+    net.settimeout(srv, 8)
+
+    // ── 1. single-package message (200 bytes at chunk 1024) before the file ──
+    letx acc: net.accept(srv)
+    net.settimeout(acc, 8)
+    assert(net.chunk(acc) == 1024)
+    letx e1: ""
+    letx dst1: dir + "/bx_pending_dst1.txt"
+    try: [ net.recv_file(acc, dst1) ] catch e: [ e1 = e ]
+    assert(str.has(e1, "unread data pending"))
+    assert(str.has(e1, "net.recv() first"))
+    // the connection was not killed and the message is still deliverable
+    letx m1: net.recv(acc, 4000)
+    assert(type(m1) == "str")
+    assert(str.bytes(m1) == 200)
+    assert(m1 == str.repeat("a", 200))
+    letx res1: net.recv_file(acc, dst1)
+    assert(res1["bytes"] == str.bytes(file_body()))
+    assert(res1["name"] == "bx_pending_src.txt")
+    assert(io.read_file(dst1) == file_body())
+    letx eof1: net.recv(acc, 10)
+    assert(type(eof1) == "none")
+    net.close(acc)
+
+    // ── 2. multi-package message (20000 bytes at chunk 1024) before the file ──
+    letx acc2: net.accept(srv)
+    net.settimeout(acc2, 8)
+    assert(net.chunk(acc2) == 1024)
+    letx e2: ""
+    letx dst2: dir + "/bx_pending_dst2.txt"
+    try: [ net.recv_file(acc2, dst2) ] catch e: [ e2 = e ]
+    assert(str.has(e2, "unread data pending"))
+    letx m2: net_recv_exact(acc2, 20000)
+    assert(str.bytes(m2) == 20000)
+    assert(m2 == str.repeat("b", 20000))
+    letx res2: net.recv_file(acc2, dst2)
+    assert(res2["bytes"] == str.bytes(file_body()))
+    assert(io.read_file(dst2) == file_body())
+    letx eof2: net.recv(acc2, 10)
+    assert(type(eof2) == "none")
+    net.close(acc2)
+
+    net.close(srv)
+    write("net recv_file pending server ok")
+]
+
+func run_client(port: int, dir: str) -> none: [
+    letx src: dir + "/bx_pending_src.txt"
+    io.write_file(src, file_body())
+
+    // ── 1. 200-byte message (one package), then a file ──
+    letx cli: net.connect("127.0.0.1", port, 1024)
+    net.settimeout(cli, 8)
+    net.flush(cli)
+    assert(net.send(cli, str.repeat("a", 200)) == 200)
+    net.flush(cli)
+    assert(net_send_file(cli, src) == str.bytes(file_body()))
+    net.close(cli)
+
+    // ── 2. 20000-byte message (many packages), then a file ──
+    letx cli2: net.connect("127.0.0.1", port, 1024)
+    net.settimeout(cli2, 8)
+    net.flush(cli2)
+    assert(net.send(cli2, str.repeat("b", 20000)) == 20000)
+    net.flush(cli2)
+    assert(net_send_file(cli2, src) == str.bytes(file_body()))
+    net.close(cli2)
+
+    write("net recv_file pending client ok")
+]
+
+if role == "server": [ run_server(port, dir) ] else: [ run_client(port, dir) ]

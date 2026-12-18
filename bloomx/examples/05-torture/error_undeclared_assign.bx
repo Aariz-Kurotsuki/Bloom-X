@@ -1,0 +1,6 @@
+// error_undeclared_assign.bx — expected-fail: assignment to a name that was
+// never declared no longer creates it.
+write("EXECUTED")
+letx total: 0
+total = total + 1
+never_declared = 7

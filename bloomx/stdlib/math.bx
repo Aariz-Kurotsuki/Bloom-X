@@ -1,0 +1,125 @@
+letx PI: 3.14159265358979
+
+func degrees(r: float) -> float: [
+    <~ r * 57.2957795130823
+]
+
+func clamp(x: float, lo: float, hi: float) -> float: [
+    if x <| lo: [
+        <~ lo
+    ]
+    if x |> hi: [
+        <~ hi
+    ]
+    <~ x
+]
+
+func max(a: float, b: float) -> float: [
+    if a |> b: [
+        <~ a
+    ]
+    <~ b
+]
+
+func min(a: float, b: float) -> float: [
+    if a <| b: [
+        <~ a
+    ]
+    <~ b
+]
+
+// Secondary math functions (primary are num.* built-ins)
+
+// Square of x
+func sq(x: float) -> float: [
+    <~ x * x
+]
+
+// Cube of x
+func cube(x: float) -> float: [
+    <~ x * x * x
+]
+
+// Sign of number: -1, 0, or 1
+func sign(x: float) -> int: [
+    if x |> 0: [ <~ 1 ]
+    if x <| 0: [ <~ -1 ]
+    <~ 0
+]
+
+// GCD - Greatest Common Divisor
+func gcd(a: int, b: int) -> int: [
+    cycle while b != 0: [
+        letx temp: b
+        b = a % b
+        a = temp
+    ]
+    <~ a
+]
+
+// LCM - Least Common Multiple
+func lcm(a: int, b: int) -> int: [
+    <~ (a * b) / gcd(a, b)
+]
+
+// Factorial
+func factorial(n: int) -> int: [
+    if n <| 0: [ <~ 0 ]
+    if n == 0: [ <~ 1 ]
+    letx result: 1
+    letx i: 1
+    cycle while i <= n: [
+        result = result * i
+        i = i + 1
+    ]
+    <~ result
+]
+
+// Neural activation functions (wrap num.* built-ins)
+func sigmoid(x: float) -> float: [ <~ num.sigmoid(x) ]
+func relu(x: float) -> float:    [ <~ num.relu(x) ]
+func tanh_fn(x: float) -> float: [ <~ num.tanh(x) ]
+
+// Leaky ReLU — small negative slope for dead neuron prevention
+func leaky_relu(x: float, alpha: float) -> float: [
+    if x |> 0: [ <~ x ]
+    <~ alpha * x
+]
+
+// Softmax over a list — returns list of probabilities summing to 1
+func softmax(lst: list) -> list: [
+    letx max_val: lst[0]
+    letx i: 1
+    cycle while i <| list.len(lst): [
+        if lst[i] |> max_val: [ max_val = lst[i] ]
+        i = i + 1
+    ]
+    letx exps: /[]
+    letx total: 0.0
+    i = 0
+    cycle while i <| list.len(lst): [
+        letx e: num.exp(lst[i] - max_val)
+        list.push(exps, e)
+        total = total + e
+        i = i + 1
+    ]
+    letx result: /[]
+    i = 0
+    cycle while i <| list.len(exps): [
+        list.push(result, exps[i] / total)
+        i = i + 1
+    ]
+    <~ result
+]
+
+// dot product of two lists
+func dot(a: list, b: list) -> float: [
+    assert(list.len(a) == list.len(b), "dot: lists must be same length")
+    letx sum: 0.0
+    letx i: 0
+    cycle while i <| list.len(a): [
+        sum = sum + (a[i] * b[i])
+        i = i + 1
+    ]
+    <~ sum
+]

@@ -1,0 +1,16 @@
+letx m: #{"a": 1, "b": 2, "c": 3}
+write(m["a"])
+write(map.len(m))
+write(map.keys(m))
+m["d"] = 4
+write(map.has(m, "d"))
+map.del(m, "a")
+write(map.len(m))
+letx missing: map.get(m, "x") ?? "none"
+write(missing)
+
+func greet(): [ write("hi") ]
+func bye():   [ write("bye") ]
+letx dispatch: #{"hi": greet, "bye": bye}
+letx fn: dispatch["hi"]
+fn()

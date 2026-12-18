@@ -1,0 +1,80 @@
+// bench_all.bx — BloomX v1.0.0 benchmark suite //
+
+write("=== BloomX Benchmark Suite ===")
+write("")
+
+// ── 1. Integer loop (1M iterations) ──────────────────────────────────────────
+letx t0: io.time()
+letx i: 0
+letx sum: 0
+cycle 1000000: [
+    sum = sum + i
+    i = i + 1
+]
+letx t1: io.time()
+write(</"[1] int loop  1M:       {t1 - t0}s   (sum={sum})"/>)
+
+// ── 2. Function calls (100K) ──────────────────────────────────────────────────
+func add(a: int, b: int) -> int: [
+    <~ a + b
+]
+t0 = io.time()
+letx n: 0
+letx result: 0
+cycle 100000: [
+    result = add(result, n)
+    n = n + 1
+]
+t1 = io.time()
+write(</"[2] func calls 100K:    {t1 - t0}s   (result={result})"/>)
+
+// ── 3. String concat (1K) — O(n^2) malloc, kept small intentionally ──────────
+t0 = io.time()
+letx s: ""
+letx k: 0
+cycle 1000: [
+    s = s + "x"
+    k = k + 1
+]
+t1 = io.time()
+write(</"[3] str concat  1K:     {t1 - t0}s   (len={str.len(s)})"/>)
+
+// ── 4. List push + pop (1K) — uses cycle N to avoid O(n^2) list clone ────────
+t0 = io.time()
+letx lst: /[]
+letx j: 0
+cycle 1000: [
+    list.push(lst, j)
+    j = j + 1
+]
+letx tot: 0
+cycle 1000: [
+    tot = tot + list.pop(lst)
+]
+t1 = io.time()
+write(</"[4] list push+pop  1K:  {t1 - t0}s   (tot={tot})"/>)
+
+// ── 5. Fibonacci recursive (n=20) ────────────────────────────────────────────
+func fib(n: int) -> int: [
+    if n <| 2: [ <~ n ]
+    <~ fib(n - 1) + fib(n - 2)
+]
+t0 = io.time()
+letx fib_result: fib(20)
+t1 = io.time()
+write(</"[5] fib(20) recursive:  {t1 - t0}s   (result={fib_result})"/>)
+
+// ── 6. String ops (10K str.replace + str.has) ────────────────────────────────
+t0 = io.time()
+letx hits: 0
+letx m: 0
+cycle 10000: [
+    letx tmp: str.replace("hello world bloomx", "world", "earth")
+    if str.has(tmp, "earth"): [ hits = hits + 1 ]
+    m = m + 1
+]
+t1 = io.time()
+write(</"[6] str ops    10K:     {t1 - t0}s   (hits={hits})"/>)
+
+write("")
+write("=== done ===")

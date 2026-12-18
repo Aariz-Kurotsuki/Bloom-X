@@ -1,0 +1,110 @@
+// test_net_resend.bx — legacy per-frame DATA/DATA_ACK loss and duplication
+// handling (compatibility mode selected with net.test_legacy on both ends).
+// The normal Package ACK recovery path is covered by test_net_package.bx.
+//
+//  * test_drop makes the next frame vanish: the receiver sees nothing, the
+//    sender's recv() times out, retransmits the SAME chunk with the SAME tag
+//    once, and the receiver then gets the text exactly once.
+//  * test_dup makes the next frame arrive twice: the second copy has an old
+//    tag, so the receiver re-sends DATA_ACK and does NOT deliver the bytes
+//    again (no duplicated/corrupted output).
+//  * a gap (tag ahead of expected) is reported at once with ERROR TAG_GAP
+//    and the sender resends what is pending.
+
+letx srv: net.bind("127.0.0.1", 0)
+letx port: net.local_port(srv)
+net.listen(srv, 4)
+
+// ── 1. dropped DATA frame → timeout → resend with the same tag ──
+letx cli: net.connect("127.0.0.1", port, 512)
+net.settimeout(cli, 0.08)
+letx acc: net.accept(srv)
+net.settimeout(acc, 0.4)
+net.flush(cli)
+net.test_legacy(cli, 1)
+net.test_legacy(acc, 1)
+
+net.test_drop(cli, 1)                    // the next write (the DATA frame) is lost
+letx n_sent: net.send(cli, "lost-then-found")
+assert(n_sent == 15)
+letx to: net.recv(cli, 100)                  // times out, resends the chunk once, returns ""
+assert(type(to) == "str")
+assert(str.bytes(to) == 0)
+assert(net.test_fd(cli) >= 3)             // still connected: only one retry so far
+
+letx got: net.recv(acc, 100)                 // the retransmitted chunk arrives
+assert(got == "lost-then-found")
+net.flush(cli)                           // DATA_ACK clears the pending chunk
+letx nothing: net.recv(acc, 100)             // really once only
+assert(type(nothing) == "str")
+assert(str.bytes(nothing) == 0)
+net.close(cli)
+net.recv(acc, 10)
+net.close(acc)
+
+// ── 2. duplicated DATA frame → re-ACK, no duplicate delivery ──
+letx cli2: net.connect("127.0.0.1", port, 512)
+net.settimeout(cli2, 0.08)
+letx acc2: net.accept(srv)
+net.settimeout(acc2, 0.12)
+net.flush(cli2)
+net.test_legacy(cli2, 1)
+net.test_legacy(acc2, 1)
+
+net.test_dup(cli2, 1)                    // the DATA frame is written twice, same tag
+n_sent = net.send(cli2, "abc")
+assert(n_sent == 3)
+letx a: net.recv(acc2, 100)
+assert(a == "abc")
+letx b: net.recv(acc2, 100)                  // duplicate is consumed and re-ACKed
+assert(type(b) == "str")
+assert(str.bytes(b) == 0)                  // nothing delivered a second time
+letx c: net.recv(acc2, 100)
+assert(type(c) == "str")
+assert(str.bytes(c) == 0)
+net.flush(cli2)                          // both ACKs seen, pending cleared
+assert(net.test_fd(cli2) >= 3)
+assert(net.test_fd(acc2) >= 3)
+
+// text after the duplicate still flows normally in both directions
+net.send(acc2, "reply-1")
+assert(net.recv(cli2, 100) == "reply-1")
+net.send(cli2, "request-2")
+assert(net.recv(acc2, 100) == "request-2")
+net.flush(cli2)
+net.flush(acc2)
+net.close(cli2)
+net.recv(acc2, 10)
+net.close(acc2)
+
+// ── 3. duplicated then dropped multi-chunk send stays intact ──
+letx cli3: net.connect("127.0.0.1", port, 512)
+net.settimeout(cli3, 0.08)
+letx acc3: net.accept(srv)
+net.settimeout(acc3, 0.3)
+net.flush(cli3)
+net.test_legacy(cli3, 1)
+net.test_legacy(acc3, 1)
+
+net.test_dup(cli3, 1)                    // first 512-byte chunk arrives twice
+letx msg: str.repeat("x", 512) + str.repeat("y", 512) + str.repeat("z", 300)
+n_sent = net.send(cli3, msg)
+assert(n_sent == 1324)
+letx collected: ""
+letx rounds: 0
+cycle while str.bytes(collected) <| 1324: [
+    letx part: net.recv(acc3, 4000)
+    assert(type(part) == "str")
+    if str.bytes(part) == 0: [ break ]
+    collected = collected + part
+    rounds = rounds + 1
+    if rounds >= 21: [ break ]
+]
+assert(collected == msg)                 // exactly 1324 bytes, in order, no dupes
+net.flush(cli3)
+net.close(cli3)
+net.recv(acc3, 10)
+net.close(acc3)
+
+net.close(srv)
+write("net resend ok")

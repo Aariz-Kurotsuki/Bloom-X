@@ -1,0 +1,6 @@
+// error_undeclared_function.bx — expected-fail: an undeclared name inside a
+// function body is rejected even though the function is never called.
+write("EXECUTED")
+func unused() -> int: [
+    <~ missing_in_body + 1
+]

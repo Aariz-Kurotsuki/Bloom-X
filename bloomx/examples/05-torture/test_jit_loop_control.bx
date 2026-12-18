@@ -1,0 +1,107 @@
+// test_jit_loop_control.bx — B2 loop JIT: i modified inside if, deeply nested
+// if, break/continue, letx in body, function/closure calls in the body,
+// try/catch around and inside the loop.  Output must match the pure VM.
+
+// i modified inside nested if branches
+letx i: 0
+letx s: 0
+cycle while i <| 10: [
+    if i == 2: [
+        s = s + 1
+        i = i + 3
+    ] elif i == 5: [
+        if i |> 3: [
+            if i <| 8: [
+                if s == 2: [ s = s + 10 ]
+            ]
+        ]
+    ] else: [
+        s = s + 100
+    ]
+    i = i + 1
+]
+write("if_mod", str(i), str(s))
+
+// float counter with branch
+letx f: 0.0
+letx t: 0
+cycle while f <| 2.5: [
+    if f >= 1.0: [ t = t + 1 ]
+    f = f + 0.5
+]
+write("float_if", str(f), str(t))
+
+// try/catch around the loop: a native error must be caught with the VM text
+letx caught: ""
+letx d: 0
+letx q: 10
+try: [
+    cycle while d <| 5: [
+        if d == 3: [ q = q / 0 ]
+        d = d + 1
+    ]
+] catch e: [
+    caught = e
+]
+write("catch_around", str(d), str(q), caught)
+
+// try/catch inside the loop body (shape rejected: bytecode fallback)
+letx inner: ""
+letx m: 0
+letx r: 0
+cycle while m <| 4: [
+    try: [
+        r = 8 / (m - 2)
+    ] catch e: [
+        inner = e
+    ]
+    m = m + 1
+]
+write("catch_inside", str(m), str(r), inner)
+
+// break / continue (native since JIT loop-body item 2)
+letx b: 0
+letx acc: 0
+cycle while b <| 8: [
+    b = b + 1
+    if b == 3: [ continue ]
+    if b == 6: [ break ]
+    acc = acc + b
+]
+write("break_continue", str(b), str(acc))
+
+// function call in the body mutating a loop variable (bytecode fallback)
+letx gv: 1
+func bump() -> int: [
+    gv = gv + 2
+    <~ gv
+]
+letx ci: 0
+cycle while ci <| 3: [
+    bump()
+    ci = ci + 1
+]
+write("call_mutation", str(gv), str(ci))
+
+// letx declared in the loop body (bytecode fallback)
+letx li: 0
+letx total: 0
+cycle while li <| 3: [
+    letx tmp: li * 10
+    total = total + tmp
+    li = li + 1
+]
+write("letx_body", str(total), str(li))
+
+// nested loop (bytecode fallback)
+letx row: 0
+letx cells: 0
+cycle while row <| 3: [
+    letx col: 0
+    cycle while col <| 2: [
+        cells = cells + 1
+        col = col + 1
+    ]
+    row = row + 1
+]
+write("nested", str(row), str(cells))

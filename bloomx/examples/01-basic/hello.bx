@@ -1,0 +1,3 @@
+// Hello world in BloomX //
+letx name: "Kuro"
+write("Hello " + name)

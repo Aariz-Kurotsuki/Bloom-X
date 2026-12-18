@@ -1,0 +1,207 @@
+// test_net_package.bx — Package ACK protocol stress test (two processes).
+//
+// `bloomx test_net_package.bx server|client <port>`
+//
+// One connection carries several transfers (transfer ids increment).  Note:
+// in BloomX `assert(expr)` evaluates expr twice, so every side-effecting call
+// here is assigned to a variable before it is asserted on.
+//   1. tiny single-package transfer (SINGLE DONE, no list)
+//   2. multi-package transfer, no loss
+//   3. two dropped packages → MISSING_LIST + targeted resend + PKG_ACK
+//   4. duplicated packages → stored once, no duplicated bytes
+//   5. lost DONE → timeout resend of DONE, receiver still completes
+//   6. duplicated DONE → receiver re-sends TRANSFER_OK (tombstone)
+//   7. 16385 packages → PACKAGE_LIST split into two parts (> 16380 ids)
+func settle_timeout(sock: int, secs: float) -> none: [
+    // One short recv() lets this side process the sender's DONE + PACKAGE_LIST
+    // (and answer TRANSFER_OK) after an exact-length read.
+    net.settimeout(sock, secs)
+    letx r: net.recv(sock, 1)
+    net.settimeout(sock, 8)
+]
+
+func read_exact(sock: int, want: int) -> str: [
+    letx out: ""
+    cycle while str.bytes(out) <| want: [
+        letx p: net.recv(sock, want - str.bytes(out))
+        assert(type(p) == "str")
+        assert(str.bytes(p) >= 1)
+        out = out + p
+    ]
+    <~ out
+]
+
+func client_xfers(cli: int) -> none: [
+    // 1. single-package fast path
+    letx n: net.send(cli, "tiny")
+    assert(n == 4)
+    net.flush(cli)
+    letx a: read_exact(cli, 8)
+    assert(a == "ack-tiny")
+    settle_timeout(cli, 0.1)
+
+    // 2. multi-package, no loss (2000 bytes → 4 packages at 503 bytes)
+    letx msg2: str.repeat("M", 2000)
+    n = net.send(cli, msg2)
+    assert(n == 2000)
+    net.flush(cli)
+    a = read_exact(cli, 9)
+    assert(a == "ack-multi")
+    settle_timeout(cli, 0.1)
+
+    // 3. two dropped packages (P0, P1 of 6): recovered via MISSING_LIST
+    net.test_drop(cli, 2)
+    letx msg3: str.repeat("D", 3000)
+    n = net.send(cli, msg3)
+    assert(n == 3000)
+    net.flush(cli)
+    a = read_exact(cli, 8)
+    assert(a == "ack-drop")
+    settle_timeout(cli, 0.1)
+
+    // 4. duplicated packages (the first two writes arrive twice)
+    net.test_dup(cli, 2)
+    letx msg4: str.repeat("U", 1500)
+    n = net.send(cli, msg4)
+    assert(n == 1500)
+    net.flush(cli)
+    a = read_exact(cli, 7)
+    assert(a == "ack-dup")
+    settle_timeout(cli, 0.1)
+
+    // 5. DONE lost for a single-package transfer: flush resends it after the
+    //    socket timeout; the receiver must still complete exactly once
+    n = net.send(cli, "solo")
+    assert(n == 4)
+    net.test_drop(cli, 1)                   // next write = DONE
+    net.settimeout(cli, 0.25)
+    net.flush(cli)
+    net.settimeout(cli, 2)
+    a = read_exact(cli, 8)
+    assert(a == "ack-solo")
+    settle_timeout(cli, 0.1)
+
+    // 6. duplicated DONE: receiver answers the second copy from its tombstone
+    n = net.send(cli, "twin")
+    assert(n == 4)
+    net.test_dup(cli, 1)                    // next write = DONE (twice)
+    net.flush(cli)
+    a = read_exact(cli, 8)
+    assert(a == "ack-twin")
+    settle_timeout(cli, 0.1)
+]
+
+func client_large(cli: int) -> none: [
+    // 7. 16385 packages → PACKAGE_LIST needs two parts (> 16380 ids)
+    letx block: str.repeat("L", 503)
+    letx i: 0
+    cycle while i <| 16385: [
+        letx n: net.send(cli, block)
+        i = i + 1
+    ]
+    net.settimeout(cli, 6)
+    net.flush(cli)
+    net.settimeout(cli, 8)
+    letx a: read_exact(cli, 9)
+    assert(a == "ack-large")
+    settle_timeout(cli, 0.1)
+    net.close(cli)
+    write("net package client ok")
+]
+
+func server_xfers(acc: int) -> none: [
+    // 1. tiny
+    letx g1: read_exact(acc, 4)
+    assert(g1 == "tiny")
+    settle_timeout(acc, 0.15)
+    net.send(acc, "ack-tiny")
+    net.flush(acc)
+
+    // 2. multi, no loss
+    letx g2: read_exact(acc, 2000)
+    assert(g2 == str.repeat("M", 2000))
+    settle_timeout(acc, 0.15)
+    net.send(acc, "ack-multi")
+    net.flush(acc)
+
+    // 3. dropped packages → MISSING_LIST recovery, exactly once, in order
+    letx g3: read_exact(acc, 3000)
+    assert(g3 == str.repeat("D", 3000))
+    settle_timeout(acc, 0.15)
+    net.send(acc, "ack-drop")
+    net.flush(acc)
+
+    // 4. duplicated packages → no duplicated bytes
+    letx g4: read_exact(acc, 1500)
+    assert(g4 == str.repeat("U", 1500))
+    settle_timeout(acc, 0.15)
+    net.send(acc, "ack-dup")
+    net.flush(acc)
+
+    // 5. lost DONE → completion still happens after the sender's resend
+    letx g5: read_exact(acc, 4)
+    assert(g5 == "solo")
+    settle_timeout(acc, 0.6)
+    net.send(acc, "ack-solo")
+    net.flush(acc)
+
+    // 6. duplicated DONE → TRANSFER_OK is re-sent, reply still arrives once
+    letx g6: read_exact(acc, 4)
+    assert(g6 == "twin")
+    settle_timeout(acc, 0.15)
+    net.send(acc, "ack-twin")
+    net.flush(acc)
+    settle_timeout(acc, 0.1)
+]
+
+func server_large(acc: int) -> none: [
+    // 7. large list: 16385 * 503 = 8241655 bytes
+    // Every package carries 503 'L' bytes, so the stream is all 'L' and the
+    // total length is the payload count.  (Verify chunk by chunk instead of
+    // accumulating one big string: BloomX `+` on strings is O(n) per append.)
+    letx want: 8241655
+    letx got: 0
+    cycle while got <| want: [
+        letx p: net.recv(acc, 65536)
+        assert(type(p) == "str")
+        letx l: str.bytes(p)
+        assert(l >= 1)
+        assert(p == str.repeat("L", l))
+        got = got + l
+    ]
+    assert(got == want)
+    settle_timeout(acc, 0.5)
+    net.send(acc, "ack-large")
+    net.flush(acc)
+
+    letx eof: net.recv(acc, 10)
+    assert(type(eof) == "none")
+    net.close(acc)
+    write("net package server ok")
+]
+
+func run_client(port: int) -> none: [
+    letx cli: net.connect("127.0.0.1", port, 512)
+    net.settimeout(cli, 8)
+    net.flush(cli)
+    assert(net.chunk(cli) == 512)
+    client_xfers(cli)
+    client_large(cli)
+]
+
+func run_server(port: int) -> none: [
+    letx srv: net.bind("127.0.0.1", port)
+    net.listen(srv, 4)
+    net.settimeout(srv, 8)
+    letx acc: net.accept(srv)
+    net.settimeout(acc, 8)
+    assert(net.chunk(acc) == 512)
+    server_xfers(acc)
+    server_large(acc)
+    net.close(srv)
+]
+
+letx args: sys.args()
+letx role: args[0]
+letx port: num.int(args[1])
+if role == "server": [ run_server(port) ] else: [ run_client(port) ]

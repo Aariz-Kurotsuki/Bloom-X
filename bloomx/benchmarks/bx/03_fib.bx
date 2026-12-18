@@ -1,0 +1,6 @@
+// 03_fib — recursive fibonacci(30)
+func fib(n: int) -> int: [
+    if n <| 2: [ <~ n ]
+    <~ fib(n - 1) + fib(n - 2)
+]
+write(fib(30))

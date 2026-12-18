@@ -1,0 +1,6 @@
+// #11: write(a, b, ...) prints arguments separated by single spaces
+// on one line (previously each argument was followed by a newline).
+write("x", "y", 3)      // x y 3
+write("a", "b")         // a b
+write()                 // blank line
+write("solo")           // solo

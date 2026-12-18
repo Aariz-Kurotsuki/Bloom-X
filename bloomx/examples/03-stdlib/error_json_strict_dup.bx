@@ -1,0 +1,2 @@
+// Uncaught parse error: strict mode rejects duplicate object keys.
+write(json.parse("{\"a\":1,\"a\":2}", true))

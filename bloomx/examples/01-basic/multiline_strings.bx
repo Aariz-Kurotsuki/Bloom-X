@@ -1,0 +1,59 @@
+// multiline_strings.bx — v1.1 triple-quoted multi-line string literals
+
+letx a: """one
+two"""
+assert(a == "one\ntwo")
+assert(str.len(a) == 7)
+
+letx text: """Hello
+World"""
+assert(text == "Hello\nWorld")
+assert(str.len(text) == 11)
+assert(str.split(text, "\n")[1] == "World")
+
+// Leading/trailing newlines and blank lines are preserved exactly.
+letx b: """
+say "hi""""
+assert(b == "\nsay \"hi\"")
+assert(str.len(b) == 9)
+
+letx block: """line1
+
+line3
+"""
+assert(block == "line1\n\nline3\n")
+
+// A raw quote may end the string: the last 3 quotes of a run close it.
+assert("""a"""" == "a\"")
+assert(str.len("""a""""") == 3)
+// (4 quotes -> content 'a' + '"'; 5 quotes -> content 'a' + '""')
+assert("""a""""" == "a\"\"")
+
+// Escapes still work.
+letx esc: """tab\there and "quote" and slash \\"""
+assert(esc == "tab\there and \"quote\" and slash \\")
+letx c: """x\t\"""y"""
+assert(c == "x\t\"\"\"y")
+assert(str.len(c) == 6)
+
+// Empty multi-line string.
+assert(str.len("""""") == 0)
+assert("""""" == "")
+
+// Normal single-line strings are unchanged.
+letx plain: "still \"one line\""
+assert(plain == "still \"one line\"")
+
+// Can combine with interpolation using +.
+letx combined: "pre: " + """a
+
+b""" + </" post"/>
+assert(combined == "pre: a\n\nb post")
+
+// Line numbers stay correct after a multi-line string.
+letx after: """one
+two
+three"""
+assert(str.len(after) == 13)
+
+write("multiline strings ok")

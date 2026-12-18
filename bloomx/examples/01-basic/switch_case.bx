@@ -1,0 +1,202 @@
+// switch_case.bx — v1.1 switch/case multi-way branch
+
+func label(v: any) -> str: [
+    switch v: [
+        case 1: [ <~ "one" ]
+        case 2: [ <~ "two" ]
+        case 1: [ <~ "duplicate ignored" ]
+        else: [ <~ "other" ]
+    ]
+]
+assert(label(1) == "one")       // first duplicate wins
+assert(label(2) == "two")
+assert(label(9) == "other")
+
+func word(v: str) -> int: [
+    switch v: [
+        case "a": [ <~ 1 ]
+        case "b": [ <~ 2 ]
+    ]
+    <~ 0
+]
+assert(word("a") == 1)
+assert(word("b") == 2)
+assert(word("z") == 0)
+
+// Subject is evaluated exactly once; no fallthrough; no match + no else does nothing.
+letx hits: 0
+func subject() -> int: [
+    hits = hits + 1
+    <~ 2
+]
+switch subject(): [
+    case 1: [ hits = hits + 100 ]
+    case 2: [ hits = hits + 10 ]
+    case 2: [ hits = hits + 1000 ]
+]
+assert(hits == 11)
+
+letx x: 0
+switch 7: [
+    case 1: [ x = 1 ]
+    case 2: [ x = 2 ]
+]
+assert(x == 0)
+switch 1: [
+    case 1: [ x = 1 ]
+    case 2: [ x = 2 ]
+]
+assert(x == 1)
+
+// Case expressions evaluated in order and stop after first match.
+letx seq: /[]
+func take(v: any) -> any: [
+    list.push(seq, v)
+    <~ v
+]
+switch take(10): [
+    case take(10): [ x = 10 ]
+    case take(20): [ x = 999 ]
+    case take(10): [ x = 888 ]
+    else: [ x = 777 ]
+]
+assert(x == 10)
+assert(list.len(seq) == 2 and seq[0] == 10 and seq[1] == 10)
+
+// Nested switch and per-case scopes.
+letx out: 0
+switch 1: [
+    case 1: [
+        letx temp: 123
+        switch 2: [
+            case 1: [ out = 0 ]
+            case 2: [ out = temp ]
+        ]
+    ]
+]
+assert(out == 123)
+letx leaked_case: false
+try: [ eval("temp") ] catch e: [ leaked_case = true ]
+assert(leaked_case)
+
+// break/continue inside cases affect the enclosing loop; scopes are popped.
+letx total: 0
+letx i: 0
+cycle while i <| 10: [
+    i = i + 1
+    switch i: [
+        case 2: [ continue ]
+        case 5: [ break ]
+        else: [ total = total + i ]
+    ]
+]
+assert(total == 1 + 3 + 4)
+assert(i == 5)
+
+// Leave via continue on the final iteration: case/loop scope must not leak.
+letx leaked_cont: false
+i = 0
+cycle while i <| 3: [
+    i = i + 1
+    switch i: [
+        case 3: [
+            letx inner_c: 99
+            continue
+        ]
+        else: [ ]
+    ]
+]
+try: [ eval("inner_c") ] catch e: [ leaked_cont = true ]
+assert(leaked_cont)
+
+// Leave via break: scope must not leak either.
+letx leaked_break: false
+i = 0
+cycle while true: [
+    i = i + 1
+    switch i: [
+        case 1: [
+            letx inner_b: 77
+            break
+        ]
+    ]
+]
+try: [ eval("inner_b") ] catch e: [ leaked_break = true ]
+assert(leaked_break)
+
+// break in a case affects the innermost loop only.
+letx for_sum: 0
+letx outer: 0
+cycle 3: [
+    outer = outer + 1
+    i = 0
+    cycle while i <| 5: [
+        i = i + 1
+        switch i: [
+            case 2: [ continue ]
+            case 4: [ break ]
+            else: [ for_sum = for_sum + 1 ]
+        ]
+    ]
+]
+assert(for_sum == 6 and outer == 3)
+
+// continue/break in cycle N and cycle each cases.
+letx c1: 0
+cycle 20: [
+    switch 0: [
+        case 0: [ continue ]
+        else: [ c1 = c1 + 1 ]
+    ]
+    c1 = c1 + 100
+]
+assert(c1 == 0)
+
+letx sum: 0
+letx lst: /[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+cycle each v in lst: [
+    switch v: [
+        case 2: [ continue ]
+        case 6: [ break ]
+        else: [ sum = sum + v ]
+    ]
+]
+assert(sum == 0 + 1 + 3 + 4 + 5)
+
+// Many iterations through continue/break case paths: no scope buildup.
+letx n: 0
+letx k: 0
+cycle while k <| 20000: [
+    k = k + 1
+    switch k % 4: [
+        case 0: [ continue ]
+        case 1: [
+            letx inner_many: k
+            if k == 10001: [ break ]
+            n = n + 1
+        ]
+        case 2: [ continue ]
+        else: [ n = n + 1 ]
+    ]
+]
+assert(k == 10001 and n == 5000)
+letx leaked_many: false
+try: [ eval("inner_many") ] catch e: [ leaked_many = true ]
+assert(leaked_many)
+
+// return inside a case.
+func pick(v: int) -> str: [
+    switch v: [
+        case 1: [ <~ "one" ]
+        case 2: [ <~ "two" ]
+        else: [ <~ "other" ]
+    ]
+    <~ "unreachable"
+]
+assert(pick(1) == "one" and pick(2) == "two" and pick(3) == "other")
+
+// "match" is not reserved: still usable as a variable name.
+letx match: 5
+assert(match == 5)
+
+write("switch/case ok")

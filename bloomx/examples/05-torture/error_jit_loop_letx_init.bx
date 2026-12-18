@@ -1,0 +1,10 @@
+// error_jit_loop_letx_init.bx — expected-fail: a loop-body `letx`
+// initializer divides by zero on the second iteration's line inside a loop
+// that runs natively ("division by zero").  The initializer runs before the
+// local is stored, so the error and its line must match the VM exactly.
+letx i: 0
+cycle while i <| 5: [
+    letx q: 10 / (2 - i)
+    i = i + 1
+]
+write(str(i))

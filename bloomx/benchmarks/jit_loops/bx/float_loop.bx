@@ -1,0 +1,8 @@
+// float_loop — 2M iterations: s = s + i * 0.5 + 7.0
+letx i: 0
+letx s: 0.0
+cycle while i <| 2000000: [
+    s = s + i * 0.5 + 7.0
+    i = i + 1
+]
+write(str(s))
