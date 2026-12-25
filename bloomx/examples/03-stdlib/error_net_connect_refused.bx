@@ -1,0 +1,7 @@
+// error_net_connect_refused.bx — connecting to a loopback port with no
+// listener is a clean runtime error (expected-fail test).
+letx tmp_sock: net.bind("127.0.0.1", 0)
+letx dead_port: net.local_port(tmp_sock)
+net.close(tmp_sock)
+letx cli: net.connect("127.0.0.1", dead_port)    // nothing is listening → error
+write("unreachable")

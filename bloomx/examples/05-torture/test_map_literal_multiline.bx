@@ -1,0 +1,60 @@
+// test_map_literal_multiline.bx — regression for the multi-line #{ } map
+// literal parser bug: newlines are now allowed after `#{`, after `:`, after a
+// value, after a comma and before `}` (previously the first newline inside a
+// map literal gave "expected 'STRING_LIT', got 'NEWLINE'").
+
+// newline right after #{
+letx m: #{
+    "a": 1,
+    "b": 2
+}
+assert(map.len(m) == 2)
+assert(m["a"] == 1 and m["b"] == 2)
+
+// nested collections and a trailing comma before the closing brace
+letx n: #{
+    "x": "one",
+    "y": /[
+        1,
+        2
+    ],
+    "z": #{
+        "nested": true
+    },
+}
+assert(n["x"] == "one")
+assert(n["y"][0] == 1 and n["y"][1] == 2)
+assert(n["z"]["nested"] == true)
+
+// empty map spread over two lines, and a one-line map whose `}` is on the next line
+letx e: #{
+}
+assert(map.len(e) == 0)
+letx one: #{"k": 9
+}
+assert(one["k"] == 9)
+
+// comments and blank lines between entries
+letx c: #{
+    // comment line
+    "a": 1, // trailing comment
+
+    "b": 2,
+    // before the closing brace
+}
+assert(c["a"] == 1 and c["b"] == 2)
+
+// value expression on its own line after the colon
+letx v: #{
+    "a":
+        5,
+    "b":
+        2 + 3
+}
+assert(v["a"] == 5 and v["b"] == 5)
+
+// single-line map literals keep working unchanged
+assert(#{ "a": 1, "b": 2 }["b"] == 2)
+assert(map.len(#{}) == 0)
+
+write("map_literal_multiline ok")

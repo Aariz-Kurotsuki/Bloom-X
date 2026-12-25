@@ -1,0 +1,56 @@
+// test_json.bx — json.parse / json.stringify core values and containers
+resonate json
+
+// ── Parsed scalars ──
+assert(json.parse("0") == 0)
+assert(type(json.parse("42")) == "int")
+assert(json.parse("-7") == -7)
+assert(json.parse("1.5") == 1.5)
+assert(type(json.parse("1.5")) == "float")
+assert(type(json.parse("2e3")) == "float")
+assert(json.parse("2e3") == 2000.0)
+assert(json.parse("1.25e-2") == 0.0125)
+assert(json.parse("-0.5E+1") == -5.0)
+assert(json.parse("true") == true)
+assert(json.parse("false") == false)
+assert(type(json.parse("null")) == "none")
+assert(json.parse("\"hi\"") == "hi")
+assert(json.parse("\"\"") == "")
+
+// ── Stringified scalars ──
+assert(json.stringify(0) == "0")
+assert(json.stringify(-7) == "-7")
+assert(json.stringify(1.5) == "1.5")
+assert(json.stringify(2.0) == "2.0")
+assert(json.stringify(-0.25) == "-0.25")
+assert(json.stringify(0.1) == "0.1")
+assert(json.stringify(true) == "true")
+assert(json.stringify(false) == "false")
+assert(json.stringify(none) == "null")
+assert(json.stringify("") == "\"\"")
+assert(json.stringify("hi") == "\"hi\"")
+assert(json.stringify(1e20) == "1e+20")
+
+// ── Objects / arrays / nesting ──
+assert(json.stringify(json.parse("{}")) == "{}")
+assert(json.stringify(json.parse("[]")) == "[]")
+assert(json.stringify(json.parse(" { \"a\" : 1 , \"b\" : [ true , null ] } ")) == "{\"a\":1,\"b\":[true,null]}")
+
+letx doc: json.parse("{\"name\":\"bx\",\"n\":3,\"ok\":true,\"tags\":[\"a\",\"b\"],\"nested\":{\"x\":1.5}}")
+assert(doc["name"] == "bx")
+assert(doc["n"] == 3)
+assert(doc["ok"] == true)
+assert(doc["tags"][1] == "b")
+assert(list.len(doc["tags"]) == 2)
+assert(doc["nested"]["x"] == 1.5)
+assert(map.len(doc) == 5)
+assert(json.stringify(doc) == "{\"name\":\"bx\",\"n\":3,\"ok\":true,\"tags\":[\"a\",\"b\"],\"nested\":{\"x\":1.5}}")
+
+letx complex: "{\"a\":[1,2.5,true,null,{\"b\":\"x\"}],\"empty\":{},\"list\":[]}"
+assert(json.stringify(json.parse(complex)) == complex)
+letx arr: json.parse("[1,2,3,4,5]")
+assert(list.len(arr) == 5)
+assert(arr[4] == 5)
+assert(json.stringify(arr) == "[1,2,3,4,5]")
+
+write("json ok")

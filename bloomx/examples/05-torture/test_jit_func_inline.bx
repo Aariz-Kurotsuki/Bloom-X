@@ -1,0 +1,113 @@
+// test_jit_func_inline.bx — A6: small leaf callees inlined into function
+// bodies.  A function-body site starts with every call record as a native
+// call; small leaf callees (closed body, exact arity, ends with `<~ expr`,
+// no nested calls/loops/control flow, expanded ops <= JIT_FUNC_INLINE_MAX_OPS)
+// are expanded in place, bigger ones and bool-argument / erroring helpers
+// stay native calls.  An inlined callee that raises reports the VM's exact
+// message/line/column, and a callee rebound after the first entry makes the
+// site fall back to the VM.  Output must match the pure VM
+// (BLOOMX_JIT_FASTPATH=0).
+
+// 1. two inlined leaf callees in a wrapper body; the loop is declined by the
+//    string concat in its try block so every call enters the function runner
+func lf(a: int, b: int) -> int: [ <~ a * 3 - b ]
+func lw(x: int) -> int: [
+    letx t: lf(x, 1)
+    if t <| 0: [ <~ 0 - t ]
+    <~ t + x
+]
+letx i: 0
+letx acc: 0
+letx els: 0
+cycle while i <| 4: [
+    try: [
+        acc = acc + lw(i)
+        acc = acc + "x"
+    ] catch e: [ els = els + 0 ]
+    i = i + 1
+]
+write("inline", i, acc, els)
+
+// 2. error raised inside an inlined callee: same text and line:column as VM
+func lz(x: int) -> int: [ <~ 100 / (x - 2) ]
+func lcall(x: int) -> int: [ <~ lz(x) + 1 ]
+try: [
+    letx v1: lcall(1)
+    write("ok", v1)
+    letx v2: lcall(2)
+    write("never", v2)
+] catch e: [ write("caught", e) ]
+
+// 3. helper rebound after the first native entries: the site falls back to
+//    the VM and calls the new function body (per-entry identity check)
+func rk(x: int) -> int: [ <~ x + 1000 ]
+func ruse(x: int) -> int: [ <~ rk(x) + 1 ]
+letx j: 0
+letx t1: 0
+cycle while j <| 3: [
+    try: [
+        t1 = t1 + ruse(j)
+        t1 = t1 + "x"
+    ] catch e: [ t1 = t1 + 0 ]
+    j = j + 1
+]
+func rk(x: int) -> int: [ <~ x * 7 ]
+letx j2: 0
+letx t2: 0
+cycle while j2 <| 3: [
+    try: [
+        t2 = t2 + ruse(j2)
+        t2 = t2 + "x"
+    ] catch e: [ t2 = t2 + 0 ]
+    j2 = j2 + 1
+]
+write("rebind", t1, t2)
+
+// 4. bool argument helper (has control flow, stays a native call), float
+//    helper (inlined, mixed int/float) and a big leaf callee (too many ops,
+//    stays a native call)
+func bp(a: bool, c: int) -> int: [
+    if a: [ <~ c ]
+    <~ c + 100
+]
+func buse(x: int) -> int: [ <~ bp(x == 3, x) ]
+func hf(x: float) -> float: [ <~ x * 0.5 + 1.0 ]
+func huse(x: int) -> float: [ <~ hf(float(x)) + hf(float(x + 1)) ]
+func big(x: int) -> int: [
+    letx a: x
+    a = a * 2 + 1
+    a = a - 3
+    a = a * 2 + 1
+    a = a - 3
+    a = a * 2 + 1
+    a = a - 3
+    a = a * 2 + 1
+    a = a - 3
+    a = a * 2 + 1
+    a = a - 3
+    a = a * 2 + 1
+    a = a - 3
+    <~ a
+]
+func ubuse(x: int) -> int: [ <~ big(x) + big(x + 1) ]
+letx k: 0
+letx bs: 0
+letx fs: 0.0
+letx gs: 0
+cycle while k <| 4: [
+    try: [
+        bs = bs + buse(k)
+        fs = fs + huse(k)
+        gs = gs + ubuse(k)
+        bs = bs + "x"
+    ] catch e: [ bs = bs + 0 ]
+    k = k + 1
+]
+write("mixed", bs, fs, gs)
+
+// 5. recursion stays a native call
+func fib(n: int) -> int: [
+    if n <| 2: [ <~ n ]
+    <~ fib(n - 1) + fib(n - 2)
+]
+write("fib", fib(15))

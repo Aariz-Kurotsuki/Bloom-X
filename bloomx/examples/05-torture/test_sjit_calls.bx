@@ -1,0 +1,253 @@
+// test_sjit_calls.bx — SJIT Stage 5a: direct calls to known pure leaf
+// functions are inlined into the caller; the caller's compiled spec records
+// each callee binding and re-validates it on every native entry (rebinding
+// deopts the whole caller to the VM).  Output and exit status must be
+// byte-identical to the pure VM (BLOOMX_JIT_FASTPATH=0), to the JIT-only
+// build (BLOOMX_SJIT=0) and to JIT+SJIT (BLOOMX_SJIT=1).
+//
+// Exercises:
+//   - leaf callees with str / int / bool / none results, nested argument
+//     calls and repeated calls in one caller
+//   - if-statements and letx locals in a callee, callee locals shadowing
+//     caller locals (fresh scope), value semantics for lists and maps
+//   - errors raised inside an inlined callee: caught text and uncaught
+//     line:column both come from the callee's own AST position
+//   - rebinding a callee name: entry requirements mismatch -> deopt, the VM
+//     runs the live binding (to another function, a non-function, a wrong
+//     arity, then back again)
+//   - Stage 5b: calls through function-valued parameters (`apply(helper, s)`
+//     with two different helper identities -> two cached specs) and through
+//     `letx f: helper` local function aliases, incl. a caught error and a
+//     rebound alias binding (deopt to the VM)
+//   - declined shapes: self recursion, a callee reading a free global, a
+//     callee using write(), a callee mutating a captured outer variable and
+//     a callee with default parameters all fall back to the VM without
+//     erroring.
+// Uncaught error parity and stats assertions live in
+// tools/sjit_call_corpus.py / tools/run_cli_tests.sh.
+
+func shout(s) -> str: [
+    letx t: str.upper(s)
+    <~ t + "!"
+]
+
+func wrap(s) -> str: [
+    <~ shout(s) + "?"
+]
+
+func slen(s) -> int: [
+    <~ len(s)
+]
+
+func flip(b) -> bool: [
+    <~ not b
+]
+
+func pick(s, flag) -> str: [
+    letx out: s
+    if flag: [ out = str.upper(s) ]
+    <~ out
+]
+
+func pushone(xs) -> list: [
+    list.push(xs, "z")
+    <~ xs
+]
+
+func bump(m) -> map: [
+    m["c"] = 3
+    <~ m
+]
+
+func pop_twice(xs) -> int: [
+    letx a: list.pop(xs)
+    letx b: list.pop(xs)
+    <~ len(xs)
+]
+
+write(wrap("hi"))
+write(wrap("yo"))
+write(str.from(slen("abcd")) + ":" + str.from(flip(true)) + ":" + str.from(flip(false)))
+write(pick("ab", true) + pick("ab", false))
+
+// Value semantics across the inlined boundary.
+func lists(tag) -> str: [
+    letx base: /[1, 2]
+    letx got: pushone(base)
+    got[0] = 5
+    <~ str.join(base, ",") + "|" + str.join(got, ",")
+]
+write(lists("t"))
+
+func maps(tag) -> str: [
+    letx base: #{"a": 1, "b": 2}
+    letx got: bump(base)
+    <~ str.join(map.keys(base), ",") + "|" + str.join(map.keys(got), ",") + "=" + str.from(got["c"])
+]
+write(maps("t"))
+
+// Error inside an inlined callee, caught.
+func pop_caller(s) -> int: [
+    <~ pop_twice(str.split(s, ","))
+]
+try: [ write("ok:" + str.from(pop_caller("a,b,c"))) ] catch e: [ write("caught:" + e) ]
+try: [ write("ok:" + str.from(pop_caller("a"))) ] catch e: [ write("caught:" + e) ]
+
+// Rebindings deopt to the VM and follow the live binding.
+func up(s) -> str: [ <~ str.upper(s) ]
+func down(s) -> str: [ <~ str.lower(s) ]
+func ask(s) -> str: [ <~ str.upper(s) + "?" ]
+func use_up(s) -> str: [ <~ up(s) + "!" ]
+write(use_up("ab"))
+up = down
+write(use_up("AB"))
+up = ask
+write(use_up("cd"))
+up = up
+write(use_up("ef"))
+up = 5
+try: [ write(use_up("zz")) ] catch e: [ write("caught:" + e) ]
+up = func(a, b) -> str: [ <~ a + b ]
+try: [ write(use_up("zz")) ] catch e: [ write("caught:" + e) ]
+
+// Declined shapes stay VM-exact.
+func rec(s) -> str: [ <~ rec(s) ]
+try: [ write(rec("x")) ] catch e: [ write("caught:" + e) ]
+
+// Stage 5b: function-valued parameters (inline-cached helper identity) and
+// letx local function aliases.  Both run natively; a different helper identity
+// gets its own specialization and a rebound binding deopts to the VM.
+func calm(s) -> str: [ <~ str.lower(s) + "." ]
+func tag(s) -> str: [ <~ "[" + s + "]" ]
+func apply(helper, s) -> str: [ <~ helper(s) + "?" ]
+write(apply(shout, "hi"))
+write(apply(calm, "AB"))
+write(apply(tag, "ab"))
+write(apply(shout, "yo"))
+
+func localfn(s) -> str: [
+    letx h: shout
+    <~ h(s)
+]
+write(localfn("hi"))
+write(localfn("yo"))
+
+func alias_err(s) -> str: [
+    letx f: pop_twice
+    <~ str.from(f(str.split(s, ",")))
+]
+try: [ write("ok:" + alias_err("a,b,c")) ] catch e: [ write("caught:" + e) ]
+try: [ write("ok:" + alias_err("a")) ] catch e: [ write("caught:" + e) ]
+
+func alpha(s) -> str: [ <~ str.upper(s) ]
+func beta(s) -> str: [ <~ str.lower(s) ]
+func rebind_alias(s) -> str: [
+    letx f: alpha
+    <~ f(s)
+]
+write(rebind_alias("AB"))
+alpha = beta
+write(rebind_alias("AB"))
+alpha = func(a) -> str: [ <~ str.upper(a) + "!" ]
+write(rebind_alias("cd"))
+
+letx TAG: "!"
+func loud(s) -> str: [
+    <~ str.upper(s) + TAG
+]
+func call_loud(s) -> str: [ <~ loud(s) ]
+write(call_loud("hi"))
+
+func noisy(s) -> str: [
+    write("in:" + s)
+    <~ str.upper(s)
+]
+func call_noisy(s) -> str: [ <~ noisy(s) ]
+write(call_noisy("hi"))
+
+letx counter: 0
+func bumpc() -> int: [
+    counter = counter + 1
+    <~ counter
+]
+func call_bumpc(tag) -> str: [
+    letx a: bumpc()
+    <~ str.from(a) + ":" + str.from(counter)
+]
+write(call_bumpc("t"))
+write(call_bumpc("t"))
+
+func addd(x, y = 2) -> str: [
+    <~ str.from(x) + ":" + str.from(y)
+]
+func call_addd(tag) -> str: [ <~ addd(1, 5) ]
+write(call_addd("t"))
+write(addd(7))
+
+// ── Stage 5c: closures and captured variables ─────────────────────────────
+func make_adder(k) -> func: [
+    <~ func(x) -> str: [ <~ str.from(k) + ":" + x ]
+]
+letx add3: make_adder(3)
+write(add3("hi"))
+func apply_closure(f, s) -> str: [ <~ f(s) ]
+write(apply_closure(add3, "yo"))
+func inline_closure(s) -> str: [ <~ add3(s) + "!" ]
+write(inline_closure("z"))
+func alias_closure(s) -> str: [
+    letx f: add3
+    <~ f(s) + "?"
+]
+write(alias_closure("w"))
+
+letx mlog: ""
+func mappend(x) -> str: [
+    mlog = mlog + x
+    <~ mlog
+]
+write(mappend("a"))
+write(mappend("b"))
+write(mlog)
+
+letx mlist: /[1, 2]
+func mlen(tag) -> int: [ <~ len(mlist) ]
+write(mlen("t"))
+func mreset(tag) -> list: [
+    mlist = /[7, 8, 9]
+    <~ mlist
+]
+write(mreset("t"))
+write(mlist)
+
+// captured write before a native runtime error is kept (caught)
+letx ec: 0
+func ewrite(tag) -> int: [
+    ec = 55
+    letx xs: /[1]
+    <~ xs[9]
+]
+letx caught: 0
+try: [ write(ewrite("t")) ] catch e: [ caught = 1 ]
+write(ec)
+write(caught)
+
+// closure mutating a captured factory parameter, called through a parameter
+func make_logger(pre) -> func: [
+    <~ func(x) -> str: [
+        pre = pre + x
+        <~ pre
+    ]
+]
+letx lg: make_logger(">")
+write(apply_closure(lg, "a"))
+write(apply_closure(lg, "b"))
+
+// closure capture through a rebound closure instance (deopt path)
+letx swap: make_adder(1)
+func use_swap(s) -> str: [
+    letx g: swap
+    <~ g(s)
+]
+write(use_swap("x"))
+swap = make_adder(2)
+write(use_swap("x"))

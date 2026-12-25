@@ -1,0 +1,77 @@
+// tools/gfxbench/bench_gfx.bx — BloomX driver for the SDL2 shim benchmark.
+//
+// Usage: bloomx bench_gfx.bx <workload> [n]
+// Workloads: fill_rect, pixel, present, get_pixel
+// Prints one line: "bloomx <workload> <n> <seconds> <checksum>"
+//
+// Run from the bloomx directory (the bridge path is relative to cwd).
+// Headless: SDL_VIDEODRIVER=dummy (the runner sets it).
+resonate "examples/06-ffi/gfx_bridge.bx"
+
+letx wl: "fill_rect"
+letx n: 200000
+letx args: sys.args()
+if str.len(args) |> 0: [ wl = args[0] ]
+if str.len(args) |> 1: [ n = num.int(args[1]) ]
+
+letx win: create_window(640, 480, "gfxbench")
+if win == none: [
+    write("could not create window (shim built? SDL2 available?)")
+    exit(1)
+]
+
+func checksum(win: handle) -> int: [
+    letx total: 0
+    letx k: 0
+    cycle while k <| 16: [
+        letx px: 40 + (k % 4) * 160
+        letx py: 30 + (k / 4) * 140
+        total = total + get_pixel(win, px, py)
+        k = k + 1
+    ]
+    <~ total
+]
+
+clear(win, 1054752)
+letx t0: 0.0
+letx i: 0
+letx acc: 0
+
+if wl == "fill_rect": [
+    t0 = time()
+    cycle while i <| n: [
+        letx c: 43605 + (i % 256) * 65536
+        fill_rect(win, (i * 17) % 600, (i * 29) % 440, 8, 8, c)
+        i = i + 1
+    ]
+] else: [ if wl == "pixel": [
+    t0 = time()
+    cycle while i <| n: [
+        letx c: 43605 + (i % 256) * 65536
+        draw_pixel(win, (i * 17) % 640, (i * 29) % 480, c)
+        i = i + 1
+    ]
+] else: [ if wl == "present": [
+    t0 = time()
+    cycle while i <| n: [
+        clear(win, 1054752)
+        present(win)
+        i = i + 1
+    ]
+] else: [ if wl == "get_pixel": [
+    t0 = time()
+    cycle while i <| n: [
+        acc = acc + get_pixel(win, (i * 17) % 640, (i * 29) % 480)
+        i = i + 1
+    ]
+] else: [
+    write("unknown workload: ", wl)
+    destroy_window(win)
+    exit(1)
+] ] ] ]
+
+letx dt: time() - t0
+letx cs: checksum(win)
+if wl == "get_pixel": [ cs = cs + acc ]
+write("bloomx", wl, n, dt, cs)
+destroy_window(win)

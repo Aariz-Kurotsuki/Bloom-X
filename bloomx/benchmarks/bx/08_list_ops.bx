@@ -1,0 +1,15 @@
+// 08_list_ops — 800K list.push then 800K list.pop
+letx n: 800000
+letx lst: /[]
+letx i: 0
+cycle while i <| n: [
+    list.push(lst, i)
+    i = i + 1
+]
+letx tot: 0
+i = 0
+cycle while i <| n: [
+    tot = tot + list.pop(lst)
+    i = i + 1
+]
+write(tot, list.len(lst))

@@ -1,0 +1,15 @@
+func check(x, y) -> int: [
+    letx m: #{"a": 1}
+    letx base: m["a"]
+    letx ok: x + base |> 0 and y <| 100
+    letx r: 0
+    if ok or x == 7: [ r = x + y ]
+    <~ r
+]
+letx i: 0
+letx acc: 0
+cycle while i <| 150000: [
+    acc = acc + check(i, i + 1)
+    i = i + 1
+]
+write(acc)

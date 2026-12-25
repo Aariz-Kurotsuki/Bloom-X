@@ -1,0 +1,5 @@
+// error_proc_not_found.bx — starting a program that does not exist is a clean,
+// catchable runtime error (expected-fail test: left uncaught on purpose, the
+// interpreter must report it and exit non-zero without crashing).
+letx r: proc.run("bx-no-such-program-12345", /[])
+write("unreachable")

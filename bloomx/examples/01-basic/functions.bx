@@ -1,0 +1,11 @@
+// Function example //
+func greet(name: str) -> str: [
+    <~ "Hello " + name
+]
+
+func add(a: int, b: int) -> int: [
+    <~ a + b
+]
+
+write(greet("Kuro"))
+write(add(3, 4))

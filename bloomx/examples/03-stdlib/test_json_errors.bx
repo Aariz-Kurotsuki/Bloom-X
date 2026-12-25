@@ -1,0 +1,59 @@
+// test_json_errors.bx — invalid JSON gives catchable errors, never crashes
+resonate json
+
+letx caught: 0
+try: [ json.parse("1 2") ] catch e: [ caught = caught + 1 ]
+try: [ json.parse("{\"a\":1,}") ] catch e: [ caught = caught + 1 ]
+try: [ json.parse("[1,]") ] catch e: [ caught = caught + 1 ]
+try: [ json.parse("{\"a\":}") ] catch e: [ caught = caught + 1 ]
+try: [ json.parse("{\"a\" 1}") ] catch e: [ caught = caught + 1 ]
+try: [ json.parse("") ] catch e: [ caught = caught + 1 ]
+try: [ json.parse("   ") ] catch e: [ caught = caught + 1 ]
+try: [ json.parse("\"\\q\"") ] catch e: [ caught = caught + 1 ]
+try: [ json.parse("\"a\tb\"") ] catch e: [ caught = caught + 1 ]
+try: [ json.parse("\"\\ud800\"") ] catch e: [ caught = caught + 1 ]
+try: [ json.parse("\"\\udc00\"") ] catch e: [ caught = caught + 1 ]
+try: [ json.parse("\"\\ud800\\u0041\"") ] catch e: [ caught = caught + 1 ]
+try: [ json.parse("\"\\u0000\"") ] catch e: [ caught = caught + 1 ]
+try: [ json.parse("01") ] catch e: [ caught = caught + 1 ]
+try: [ json.parse("-") ] catch e: [ caught = caught + 1 ]
+try: [ json.parse("1.") ] catch e: [ caught = caught + 1 ]
+try: [ json.parse("1e") ] catch e: [ caught = caught + 1 ]
+try: [ json.parse("+1") ] catch e: [ caught = caught + 1 ]
+try: [ json.parse("NaN") ] catch e: [ caught = caught + 1 ]
+try: [ json.parse("Infinity") ] catch e: [ caught = caught + 1 ]
+try: [ json.parse("tru") ] catch e: [ caught = caught + 1 ]
+try: [ json.parse("1e309") ] catch e: [ caught = caught + 1 ]
+try: [ json.parse(123) ] catch e: [ caught = caught + 1 ]
+assert(caught == 23)
+
+// The interpreter keeps working after caught parse errors.
+letx post: json.parse("[1,2]")
+assert(post[1] == 2)
+
+// ── Nesting limit (256 containers) ──
+letx max_deep: json.parse(str.repeat("[", 256) + str.repeat("]", 256))
+assert(type(max_deep) == "list")
+
+letx too_deep: false
+try: [
+    json.parse(str.repeat("[", 257) + str.repeat("]", 257))
+] catch e: [
+    too_deep = true
+]
+assert(too_deep)
+too_deep = false
+try: [
+    json.parse(str.repeat("[", 300) + str.repeat("]", 300))
+] catch e: [
+    too_deep = true
+]
+assert(too_deep)
+
+// ── stringify rejects functions cleanly ──
+func not_json() -> none: [ ]
+letx fn_caught: false
+try: [ json.stringify(not_json) ] catch e: [ fn_caught = true ]
+assert(fn_caught)
+
+write("json errors ok")

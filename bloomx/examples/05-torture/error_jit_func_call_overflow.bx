@@ -1,0 +1,10 @@
+// error_jit_func_call_overflow.bx — expected-fail: item 9c M2.  Unbounded
+// direct recursion in native code hits the depth guard at the VM's frame
+// limit and reports `call stack overflow` at the recursive call site
+// (runtime:7:8) — the same error, line, column and exit code as the VM-only
+// build.
+func down(n: int) -> int: [
+    <~ down(n + 1)
+]
+write("before")
+write("unreachable", down(0))

@@ -1,0 +1,10 @@
+// error_jit_loop_exit_nonint.bx — expected-fail: a loop-body `exit` with a
+// non-int code (JIT loop-body item 5).  The loop JIT declines the loop in
+// its type pass and the VM raises "exit code must be an integer" at the
+// exit's line and column, byte-identical to the pure VM.
+letx i: 0
+cycle while i <| 5: [
+    i = i + 1
+    if i == 2: [ exit(1.5) ]
+]
+write("after")

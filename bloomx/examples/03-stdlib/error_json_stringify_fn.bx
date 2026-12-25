@@ -1,0 +1,3 @@
+// Uncaught stringify error: functions cannot be represented in JSON.
+func not_json() -> none: [ ]
+write(json.stringify(not_json))

@@ -1,0 +1,40 @@
+// test_jit_loop_empty_body.bx — B2 loop JIT: empty body, zero variables in
+// the body besides the counter, non-numeric truthiness conditions.
+cycle while false: [ ]
+cycle while 0: [ ]
+cycle while 0.0: [ ]
+cycle while -0.0: [ ]
+write("empty_loops_ok")
+
+// only the counter changes; everything else is a literal condition
+letx i: 0
+cycle while i <| 3: [ i = i + 1 ]
+write("counter_only", str(i))
+
+// string and list truthiness (non-numeric conditions; VM fallback)
+letx s: ""
+letx n: 0
+cycle while s: [ n = n + 1 ]
+write("empty_str_falsy", str(n))
+s = "x"
+cycle while s and n <| 2: [
+    n = n + 5
+    s = ""
+]
+write("str_truthy", str(n))
+
+// numeric truthiness: negative int, fractional float, NaN, -0.0
+letx k: -2
+cycle while k: [ k = k + 1 ]
+write("neg_int_truthy", str(k))
+letx f: 0.25
+cycle while f: [ f = f - 0.25 ]
+write("float_truthy", str(f))
+letx inf: 1.0e308 * 10.0
+letx nan: inf - inf
+letx m: 0
+cycle while m <| 2 and nan: [ m = m + 1 ]
+write("nan_and", str(m))
+letx p: 0
+cycle while not (p >= 2): [ p = p + 1 ]
+write("not_cond", str(p))

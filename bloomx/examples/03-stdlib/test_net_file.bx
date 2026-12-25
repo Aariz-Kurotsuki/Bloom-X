@@ -1,0 +1,107 @@
+// test_net_file.bx — full FILE_START / PACKAGE* / FILE_END round-trips.
+//
+// Two-process test: `bloomx test_net_file.bx server|client <port> <tmpdir>`.
+// Each file body travels as PACKAGE frames; completion is FILE_END + the
+// PACKAGE_LIST → FILE_END_OK confirmation.  A dropped package is recovered by
+// MISSING_LIST + PKG_ACK in the second transfer.
+letx args: sys.args()
+letx role: args[0]
+letx port: num.int(args[1])
+letx dir: args[2]
+
+letx content: "(line payload) " + str.repeat("0123456789abcdef", 600) + " tail"
+letx big: str.repeat("BigFileLine-0123456789\n", 8000)
+
+if role == "server": [
+    letx srv: net.bind("127.0.0.1", port)
+    net.listen(srv, 4)
+    net.settimeout(srv, 8)
+
+    // ── 1. 9620 bytes forced through 1024-byte chunks (≈10 packages) ──
+    letx acc: net.accept(srv)
+    net.settimeout(acc, 8)
+    assert(net.chunk(acc) == 1024)
+    letx dst: dir + "/bx_test_net_file_dst.txt"
+    letx res: net.recv_file(acc, dst)
+    assert(res["name"] == "bx_test_net_file_src.txt")
+    assert(res["bytes"] == 9620)
+    letx got: io.read_file(dst)
+    assert(str.bytes(got) == 9620)
+    assert(got == content)                   // byte-for-byte identical
+    net.send(acc, "after-file")
+    net.flush(acc)
+    letx eof: net.recv(acc, 10)
+    assert(type(eof) == "none")
+    net.close(acc)
+
+    // ── 2. empty file with a dropped FILE_END/package is still valid ──
+    letx acc2: net.accept(srv)
+    net.settimeout(acc2, 8)
+    assert(net.chunk(acc2) == 512)
+    letx dst2: dir + "/bx_test_net_file_dst2.txt"
+    letx res2: net.recv_file(acc2, dst2)
+    assert(res2["bytes"] == 0)
+    assert(io.read_file(dst2) == "")
+    letx eof2: net.recv(acc2, 10)
+    assert(type(eof2) == "none")
+    net.close(acc2)
+
+    // ── 3. 184000 bytes with the default 65536 chunk size ──
+    letx acc3: net.accept(srv)
+    net.settimeout(acc3, 8)
+    letx dst3: dir + "/bx_test_net_file_dst3.txt"
+    letx res3: net.recv_file(acc3, dst3)
+    assert(res3["bytes"] == str.bytes(big))
+    assert(io.read_file(dst3) == big)
+    letx eof3: net.recv(acc3, 10)
+    assert(type(eof3) == "none")
+    net.close(acc3)
+
+    net.close(srv)
+    write("net file server ok")
+] else: [
+    letx src: dir + "/bx_test_net_file_src.txt"
+    io.write_file(src, content)
+
+    // ── 1. forced 1024 chunks ──
+    letx cli: net.connect("127.0.0.1", port, 1024)
+    net.settimeout(cli, 8)
+    net.flush(cli)
+    assert(net.chunk(cli) == 1024)
+    letx sent: net.send_file(cli, src)
+    assert(sent == 9620)
+    net.flush(cli)                           // FILE_END + list + FILE_END_OK
+    letx after: ""
+    cycle while str.bytes(after) <| 10: [
+        letx p: net.recv(cli, 100)
+        assert(type(p) == "str")
+        after = after + p
+    ]
+    assert(after == "after-file")
+    net.close(cli)
+
+    // ── 2. empty file ──
+    letx empty: dir + "/bx_test_net_file_empty.txt"
+    io.write_file(empty, "")
+    letx cli2: net.connect("127.0.0.1", port, 512)
+    net.settimeout(cli2, 8)
+    net.flush(cli2)
+    assert(net.chunk(cli2) == 512)
+    letx n_sent: net.send_file(cli2, empty)
+    assert(n_sent == 0)
+    net.flush(cli2)
+    net.close(cli2)
+
+    // ── 3. larger file, default 65536 chunk size ──
+    letx bigsrc: dir + "/bx_test_net_file_big.txt"
+    io.write_file(bigsrc, big)
+    letx cli3: net.connect("127.0.0.1", port)
+    net.settimeout(cli3, 8)
+    net.flush(cli3)
+    letx n_big: net.send_file(cli3, bigsrc)
+    assert(n_big == str.bytes(big))
+    net.flush(cli3)
+    net.close(cli3)
+
+    write("net file client ok")
+]

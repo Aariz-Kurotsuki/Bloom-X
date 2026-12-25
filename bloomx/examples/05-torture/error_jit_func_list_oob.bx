@@ -1,0 +1,10 @@
+// error_jit_func_list_oob.bx — expected-fail: uncaught list index out of
+// range in a native function body reading a list parameter (item 9c, M4).
+// The cold error block reports the failing `[` node's line and column with
+// the VM's exact message, so stderr and exit code match the VM-only build
+// byte for byte.
+func pick(xs: list, i: int) -> int: [ <~ xs[i] ]
+letx ns: /[10, 20, 30]
+write("before")
+letx v: pick(ns, 3)
+write("unreachable", v)

@@ -1,0 +1,104 @@
+// test_jit_loop_break_continue.bx — JIT loop-body batch, item 2:
+// break / continue inside the native loop body.  Output must match the pure
+// VM (BLOOMX_JIT_FASTPATH=0), and BLOOMX_JIT_LOOP_STATS=1 must show the
+// loops running natively (native == entries, fallback == 0).
+
+// classic break/continue with an accumulator
+letx b: 0
+letx acc: 0
+cycle while b <| 8: [
+    b = b + 1
+    if b == 3: [ continue ]
+    if b == 6: [ break ]
+    acc = acc + b
+]
+write("break_continue", str(b), str(acc))
+
+// break on the very first iteration: loop body after it never runs
+letx k: 0
+letx touched: 0
+cycle while k <| 5: [
+    touched = touched + 1
+    if k == 0: [ break ]
+    k = k + 1
+]
+write("break_first", str(k), str(touched))
+
+// continue on every iteration except the last: loop must still terminate
+letx n: 0
+letx seen: 0
+cycle while n <| 4: [
+    n = n + 1
+    if n <| 4: [ continue ]
+    seen = seen + 1
+]
+write("continue_to_end", str(n), str(seen))
+
+// continue as the last statement of the body (skips nothing after it)
+letx q: 0
+letx sum: 0
+cycle while q <| 5: [
+    q = q + 1
+    sum = sum + q
+    if q == 2: [ continue ]
+]
+write("continue_tail", str(q), str(sum))
+
+// float counter, break/continue inside nested if / elif / else
+letx f: 0.0
+letx fs: 0.0
+cycle while f <| 10.0: [
+    f = f + 0.5
+    if f <| 1.0: [
+        continue
+    ] elif f |> 2.0: [
+        if f |> 2.5: [ break ]
+        fs = fs + 100.0
+    ] else: [
+        if f == 1.5: [ continue ]
+        fs = fs + f
+    ]
+]
+write("float_branch", str(f), str(fs))
+
+// break/continue inside a truthiness (non-compared) counter
+letx t: 5
+letx ts: 0
+cycle while t: [
+    if t == 3: [
+        t = t - 1
+        continue
+    ]
+    ts = ts + t
+    if t == 2: [ break ]
+    t = t - 1
+]
+write("truthy", str(t), str(ts))
+
+// break/continue inside a loop that also raises and catches a native error
+letx caught: ""
+letx e: 0
+letx es: 0
+try: [
+    cycle while e <| 10: [
+        e = e + 1
+        if e == 2: [ continue ]
+        if e == 4: [ es = es + (9223372036854775807 + 1) ]
+        if e == 6: [ break ]
+        es = es + 1
+    ]
+] catch err: [
+    caught = err
+]
+write("error_with_control", str(e), str(es), caught)
+
+// continue after an error check, then break: state written back exactly once
+letx g: 0
+letx gs: 0
+cycle while g <| 100: [
+    g = g + 1
+    if g % 2 == 0: [ continue ]
+    if g |> 9: [ break ]
+    gs = gs + g
+]
+write("odd_sum", str(g), str(gs))

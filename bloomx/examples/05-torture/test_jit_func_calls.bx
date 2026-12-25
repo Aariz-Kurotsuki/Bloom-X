@@ -1,0 +1,98 @@
+// test_jit_func_calls.bx — JIT item 9c, milestone M2: calls inside function
+// bodies compile to native calls through the runner's call graph.  Output
+// must be identical to the pure VM (BLOOMX_JIT_FASTPATH=0):
+//   - several call sites in one body, nested calls inside argument lists
+//   - direct recursion (fib, sum) and mutual recursion (even / odd)
+//   - int, float and bool results passing through native calls
+//   - a callee reassigned at run time: the next entry falls back to the VM
+//   - a runtime error inside a native callee is caught with the callee's
+//     own line:column (the uncaught forms are error_jit_func_call_*.bx)
+//   - loop bodies: 9b inlining still comes first (multi is inlined), while
+//     a recursive callee (fact) takes the native_call path through the
+//     loop's callee table
+// BLOOMX_JIT_FUNC_STATS=1 / --profile checks live in tools/run_cli_tests.sh.
+func inc(x: int) -> int: [ <~ x + 1 ]
+func dbl(x: int) -> int: [ <~ x * 2 ]
+
+func multi(a: int, b: int) -> int: [
+    letx p: inc(a) + dbl(b)
+    letx q: inc(b) - dbl(a)
+    <~ p * 3 + q
+]
+
+func nest(a: int, b: int) -> int: [
+    <~ inc(dbl(a)) + dbl(inc(b)) - inc(inc(inc(a + b)))
+]
+
+// ── direct recursion ────────────────────────────────────────────────────────
+func fib(n: int) -> int: [
+    if n <| 2: [ <~ n ]
+    <~ fib(n - 1) + fib(n - 2)
+]
+
+func sum(n: int, acc: int) -> int: [
+    if n == 0: [ <~ acc ]
+    <~ sum(n - 1, acc + n)
+]
+
+// ── mutual recursion ────────────────────────────────────────────────────────
+letx odd: none
+func even(n: int) -> bool: [
+    if n == 0: [ <~ true ]
+    <~ odd(n - 1)
+]
+func odd(n: int) -> bool: [
+    if n == 0: [ <~ false ]
+    <~ even(n - 1)
+]
+
+// ── float and bool results through native calls ─────────────────────────────
+func fmix(a: int, b: float) -> float: [ <~ num.float(a) * 0.5 + b ]
+func fcall(x: float) -> float: [ <~ fmix(3, num.float(inc(4))) + fmix(1, x) ]
+func is_even(n: int) -> bool: [ <~ n % 2 == 0 ]
+func pick(x: int) -> bool: [ <~ not is_even(x) ]
+
+// ── errors inside callees ───────────────────────────────────────────────────
+func divide(a: int, b: int) -> int: [ <~ a / b ]
+func safe_inv(x: int) -> int: [ <~ divide(100, x) + inc(x) ]
+
+// ── a callee reassigned at run time ─────────────────────────────────────────
+func target(x: int) -> int: [ <~ inc(x) * 10 ]
+func via_target(x: int) -> int: [ <~ target(x) + 1 ]
+
+// ── recursive callee called from a loop (native_call path) ──────────────────
+func fact(n: int) -> int: [
+    if n <| 2: [ <~ 1 ]
+    <~ n * fact(n - 1)
+]
+
+write(inc(4), dbl(5), multi(3, 4), nest(2, 5))
+write(fib(20), sum(1000, 0), even(10), odd(7), even(11))
+write(fcall(1.5), pick(4), pick(7))
+write(via_target(2))
+target = func(x: int) -> int: [ <~ inc(x) + 100 ]
+write(via_target(2))
+
+letx msg: ""
+try: [
+    msg = "v:" + str(safe_inv(0))
+] catch e: [
+    msg = "e:" + e
+]
+write(msg)
+
+letx i: 0
+letx total: 0
+cycle while i <| 6: [
+    total = total + fact(i)
+    i = i + 1
+]
+write(total)
+
+letx j: 0
+letx acc: 0
+cycle while j <| 5: [
+    acc = acc + multi(j, 1)
+    j = j + 1
+]
+write(acc)

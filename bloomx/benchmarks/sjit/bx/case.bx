@@ -1,0 +1,10 @@
+func norm(s) -> str: [
+    <~ str.upper(str.trim(s)) + str.lower(s)
+]
+letx i: 0
+letx acc: 0
+cycle while i <| 150000: [
+    acc = acc + str.len(norm("  MiXeD Case  "))
+    i = i + 1
+]
+write(acc)

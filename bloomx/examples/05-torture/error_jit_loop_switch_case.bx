@@ -1,0 +1,16 @@
+// error_jit_loop_switch_case.bx — JIT loop-body batch, item 6: an error
+// raised while evaluating a `case` expression inside a native loop.  Case
+// expressions are lazy and evaluated in order; the native loop must report
+// the same message, line/column and exit code as the VM.
+letx i: 0
+letx s: 0
+letx z: 0
+cycle while i <| 6: [
+    switch i: [
+        case 3: [ s = s + 1 ]
+        case 10 / z: [ s = s + 100 ]
+        else: [ s = s + 10 ]
+    ]
+    i = i + 1
+]
+write(s)

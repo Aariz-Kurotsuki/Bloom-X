@@ -1,0 +1,670 @@
+// gfx_bridge_arena.bx — BRIDGE ARENA: a live FFI bridge stress you can watch.
+//
+// Every frame runs six lanes through BloomX's FFI boundary and draws what it
+// measured, so the bridge is under load the whole time the window is open.
+//
+//   MATH   libm.so    float64 in/out      sin, cos, sqrt, pow (C math)
+//   STR    libc.so.6  string copy-in      strlen, atoi, strchr (pointer return)
+//   READ   shim       handle + int32 out  get_pixel over the framebuffer
+//   DRAW   shim       handle + int32      fill_rect / draw_pixel writes
+//   CALLS  (no FFI)   pure BloomX loop    baseline the bridge is compared with
+//   MIXED  all three  interleaved         libm + libc + shim in one loop
+//
+// On screen: per-lane ns/call, a speed bar, a 60-sample sparkline, live frame
+// rate, total calls made, and self-check parity (bridge sqrt vs num.sqrt,
+// strchr length, and a pixel written then read back through the shim).
+//
+// Build the shim first, then run from the bloomx directory:
+//   make -C shim
+//   ./bloomx examples/06-ffi/gfx_bridge_arena.bx
+//
+// Old hardware: the shim is a software framebuffer (SDL2 window surface, no
+// OpenGL path at all), so an OpenGL 3.3-class machine is more than enough.
+// If frames are slow, press 1 (light) for a smaller per-frame budget.
+//
+// Controls:  Space pause | 1 light | 2 standard | 3 heavy | R reset | Esc quit
+// Headless:  SDL_VIDEODRIVER=dummy ./bloomx examples/06-ffi/gfx_bridge_arena.bx \
+//              --save arena.ppm [--t seconds]
+//
+// The window is 721120 and every visible pixel travels the same shim FFI path
+// as the stress numbers, so if you can see it, the bridge is working.
+
+resonate "gfx_bridge.bx"
+resonate "libm_bridge.bx"
+
+foreign "libc.so.6": [
+    func strlen(s: str) -> int64
+    func atoi(s: str) -> int32
+    func strchr(s: str, c: int32) -> str
+]
+
+// ── geometry ──────────────────────────────────────────────────────────────
+
+letx W: 720
+letx H: 460
+letx HEADER_H: 56
+letx LANE_X: 18
+letx LANE_W: 286
+letx LANE_Y0: 72
+letx LANE_H: 52
+letx ARENA_X: 320
+letx ARENA_W: 382
+letx FOOT_Y: 408
+
+// ── colours (0xRRGGBB) ────────────────────────────────────────────────────
+
+letx C_BG: 724762
+letx C_PANEL: 1317418
+letx C_PANEL2: 1120812
+letx C_GRID: 1975360
+letx C_TEXT: 14214384
+letx C_MUTED: 7375770
+letx C_CYAN: 3530960
+letx C_AMBER: 16757844
+letx C_MAGENTA: 16736143
+letx C_GREEN: 8257434
+letx C_RED: 16735067
+
+// ── 3x5 pixel font ────────────────────────────────────────────────────────
+
+letx FONT: #{
+    "A": /["111", "101", "111", "101", "101"],
+    "B": /["110", "101", "110", "101", "110"],
+    "C": /["111", "100", "100", "100", "111"],
+    "D": /["110", "101", "101", "101", "110"],
+    "E": /["111", "100", "111", "100", "111"],
+    "F": /["111", "100", "111", "100", "100"],
+    "G": /["111", "100", "101", "101", "111"],
+    "H": /["101", "101", "111", "101", "101"],
+    "I": /["111", "010", "010", "010", "111"],
+    "J": /["001", "001", "001", "101", "010"],
+    "K": /["101", "101", "110", "101", "101"],
+    "L": /["100", "100", "100", "100", "111"],
+    "M": /["101", "111", "111", "101", "101"],
+    "N": /["101", "111", "101", "101", "101"],
+    "O": /["111", "101", "101", "101", "111"],
+    "P": /["111", "101", "111", "100", "100"],
+    "Q": /["111", "101", "101", "111", "001"],
+    "R": /["110", "101", "110", "101", "101"],
+    "S": /["111", "100", "111", "001", "111"],
+    "T": /["111", "010", "010", "010", "010"],
+    "U": /["101", "101", "101", "101", "111"],
+    "V": /["101", "101", "101", "101", "010"],
+    "W": /["101", "101", "111", "111", "101"],
+    "X": /["101", "101", "010", "101", "101"],
+    "Y": /["101", "101", "010", "010", "010"],
+    "Z": /["111", "001", "010", "100", "111"],
+    "0": /["111", "101", "101", "101", "111"],
+    "1": /["010", "110", "010", "010", "111"],
+    "2": /["111", "001", "111", "100", "111"],
+    "3": /["111", "001", "011", "001", "111"],
+    "4": /["101", "101", "111", "001", "001"],
+    "5": /["111", "100", "111", "001", "111"],
+    "6": /["111", "100", "111", "101", "111"],
+    "7": /["111", "001", "001", "001", "001"],
+    "8": /["111", "101", "111", "101", "111"],
+    "9": /["111", "101", "111", "001", "111"],
+    ".": /["000", "000", "000", "000", "010"],
+    ":": /["000", "010", "000", "010", "000"],
+    "-": /["000", "000", "111", "000", "000"],
+    "/": /["001", "001", "010", "100", "100"],
+    "+": /["000", "010", "111", "010", "000"]
+}
+
+func draw_text(win: handle, s: str, x: int, y: int, px: int, col: int) -> int: [
+    letx cx: x
+    letx i: 0
+    cycle while i <| str.len(s): [
+        letx ch: str.char(s, i)
+        if ch != " ": [
+            letx rows: FONT[ch]
+            letx r: 0
+            cycle while r <| 5: [
+                letx row: rows[r]
+                letx c: 0
+                cycle while c <| 3: [
+                    if str.char(row, c) == "1": [
+                        fill_rect(win, cx + c * px, y + r * px, px, px, col)
+                    ]
+                    c = c + 1
+                ]
+                r = r + 1
+            ]
+        ]
+        cx = cx + 4 * px
+        i = i + 1
+    ]
+    <~ cx - x
+]
+
+func text_w(s: str, px: int) -> int: [ <~ str.len(s) * 4 * px ]
+
+// Right-align s so it ends at x_end.
+func draw_text_right(win: handle, s: str, x_end: int, y: int, px: int, col: int) -> int: [
+    <~ draw_text(win, s, x_end - text_w(s, px) + px, y, px, col)
+]
+
+func mix_rgb(r: float, g: float, b: float) -> int: [
+    letx ri: num.int(r)
+    letx gi: num.int(g)
+    letx bi: num.int(b)
+    if ri <| 0: [ ri = 0 ]
+    if gi <| 0: [ gi = 0 ]
+    if bi <| 0: [ bi = 0 ]
+    if ri |> 255: [ ri = 255 ]
+    if gi |> 255: [ gi = 255 ]
+    if bi |> 255: [ bi = 255 ]
+    <~ ri * 65536 + gi * 256 + bi
+]
+
+// ── measurement lanes ────────────────────────────────────────────────────
+// Each lane returns /[checksum, seconds].  The driver divides seconds by n.
+
+func bump(lst: list, v: int) -> list: [
+    list.push(lst, v)
+    if list.len(lst) |> 60: [ lst = list.slice(lst, 1, list.len(lst)) ]
+    <~ lst
+]
+
+func lane_math(n: int) -> list: [
+    letx acc: 0.0
+    letx i: 0
+    letx t0: time()
+    cycle while i <| n: [
+        letx x: num.float(i % 97) * 0.021 + 0.5
+        acc = acc + sin(x) + cos(x * 0.5) + sqrt(x + 1.0) + pow(x, 0.75)
+        i = i + 1
+    ]
+    <~ /[ num.int(acc * 1000.0), time() - t0 ]
+]
+
+func lane_str(n: int) -> list: [
+    letx s: "bridge-arena-0123456789"
+    letx acc: 0
+    letx i: 0
+    letx t0: time()
+    cycle while i <| n: [
+        letx p: strchr(s, 114)
+        letx pl: 0
+        if p == none: [ pl = 0 ] else: [ pl = str.len(p) ]
+        acc = (acc + strlen(s) + atoi("42") + pl) % 1000003
+        i = i + 1
+    ]
+    <~ /[ acc, time() - t0 ]
+]
+
+func lane_read(win: handle, n: int) -> list: [
+    letx acc: 0
+    letx i: 0
+    letx t0: time()
+    cycle while i <| n: [
+        acc = (acc + get_pixel(win, (i * 7) % 720, (i * 13) % 460)) % 1000003
+        i = i + 1
+    ]
+    <~ /[ acc, time() - t0 ]
+]
+
+func lane_draw(win: handle, n: int) -> list: [
+    letx acc: 0
+    letx i: 0
+    letx t0: time()
+    cycle while i <| n: [
+        letx x: 300 + (i * 29) % 330
+        letx y: 84 + (i * 17) % 300
+        draw_pixel(win, x, y, mix_rgb(40.0 + (i % 120), 160.0, 210.0))
+        acc = (acc + i) % 1000003
+        i = i + 1
+    ]
+    <~ /[ acc, time() - t0 ]
+]
+
+func lane_calls(n: int) -> list: [
+    letx acc: 0
+    letx i: 0
+    letx t0: time()
+    cycle while i <| n: [
+        acc = (acc + i * 3 + 7) % 1000003
+        i = i + 1
+    ]
+    <~ /[ acc, time() - t0 ]
+]
+
+func lane_mixed(win: handle, n: int) -> list: [
+    letx acc: 0
+    letx i: 0
+    letx t0: time()
+    cycle while i <| n: [
+        letx x: num.float(i % 53) * 0.031 + 0.25
+        letx v: sin(x) + sqrt(x + 2.0)
+        letx sl: strlen("bridge-arena")
+        letx px: get_pixel(win, (i * 5) % 720, (i * 11) % 460)
+        acc = (acc + num.int(v * 100.0) + sl + px % 97) % 1000003
+        i = i + 1
+    ]
+    <~ /[ acc, time() - t0 ]
+]
+
+// ── parity self-checks (bridge result vs BloomX-builtin result) ───────────
+
+func check_math() -> bool: [
+    letx i: 0
+    cycle while i <| 16: [
+        letx x: num.float(i) * 0.37 + 0.25
+        if sqrt(x) != num.sqrt(x): [ <~ false ]
+        i = i + 1
+    ]
+    <~ true
+]
+
+func check_str() -> bool: [
+    letx p: strchr("bridge-arena", 114)
+    if p == none: [ <~ false ]
+    if str.len(p) != 11: [ <~ false ]
+    if strlen("arena") != 5: [ <~ false ]
+    if atoi("42") != 42: [ <~ false ]
+    <~ true
+]
+
+func check_pixel(win: handle) -> bool: [
+    letx col: 1193131
+    fill_rect(win, 704, 4, 3, 3, col)
+    <~ get_pixel(win, 705, 5) == col
+]
+
+// ── scene pieces ─────────────────────────────────────────────────────────
+
+func draw_backdrop(win: handle, t: float) -> int: [
+    clear(win, C_BG)
+    // faint drifting grid
+    letx gx: 0
+    cycle while gx <| 720: [
+        letx off: num.int(16.0 * sin(t * 0.6 + num.float(gx) * 0.01))
+        draw_pixel(win, gx, 448 + off, C_GRID)
+        gx = gx + 24
+    ]
+    letx gy: 64
+    cycle while gy <| 440: [
+        draw_pixel(win, 312, gy, C_GRID)
+        gy = gy + 12
+    ]
+    <~ 0
+]
+
+func draw_header(win: handle, fps: int, budget_tag: str, paused: bool) -> int: [
+    fill_rect(win, 0, 0, W, HEADER_H, C_PANEL2)
+    fill_rect(win, 0, HEADER_H - 2, W, 2, 2306637)
+    draw_text(win, "BRIDGE ARENA", 18, 14, 3, C_TEXT)
+    draw_text(win, "FFI STRESS / LIVE", 18, 38, 1, C_MUTED)
+    letx state: "RUN"
+    letx sc: C_GREEN
+    if paused: [
+        state = "PAUSE"
+        sc = C_AMBER
+    ]
+    draw_text_right(win, state + " " + budget_tag, W - 22, 16, 2, sc)
+    draw_text_right(win, str.from(fps) + " FPS", W - 22, 38, 1, C_MUTED)
+    <~ 0
+]
+
+func draw_lane(win: handle, y: int, name: str, ns: int, col: int,
+               hist: list, ok: bool) -> int: [
+    fill_rect(win, LANE_X, y, LANE_W, LANE_H - 8, C_PANEL)
+    fill_rect(win, LANE_X, y, 4, LANE_H - 8, col)
+    draw_text(win, name, LANE_X + 12, y + 7, 2, C_TEXT)
+    draw_text_right(win, str.from(ns) + "NS", LANE_X + LANE_W - 10, y + 8, 2, col)
+    // speed bar: wider is faster, saturating at the cheap lanes
+    letx bw: num.int(150.0 / (1.0 + num.float(ns) / 700.0))
+    if bw <| 6: [ bw = 6 ]
+    fill_rect(win, LANE_X + 12, y + 26, bw, 3, col)
+    fill_rect(win, LANE_X + 12 + bw, y + 26, 150 - bw, 3, 2240585)
+
+    // sparkline: 60 samples, older left
+    letx n: list.len(hist)
+    letx i: 0
+    letx sx0: LANE_X + 12
+    letx sy0: y + 30
+    cycle while i <| n: [
+        letx v: hist[i]
+        letx h: 1
+        if v |> 500: [ h = 2 ]
+        if v |> 2000: [ h = 3 ]
+        if v |> 8000: [ h = 4 ]
+        if v |> 30000: [ h = 6 ]
+        if v |> 120000: [ h = 10 ]
+        if v |> 600000: [ h = 13 ]
+        fill_rect(win, sx0 + i * 4, sy0 + (14 - h), 2, h, col)
+        i = i + 1
+    ]
+
+    letx badge: "OK"
+    letx bc: C_GREEN
+    if not ok: [
+        badge = "FAIL"
+        bc = C_RED
+    ]
+    draw_text(win, badge, LANE_X + LANE_W - 26, y + 33, 1, bc)
+    <~ 0
+]
+
+func draw_arena(win: handle, t: float, rates: list, ns: list) -> int: [
+    fill_rect(win, ARENA_X, 72, ARENA_W, 328, C_PANEL2)
+    draw_text(win, "FFI BOUNDARY", ARENA_X + 12, 80, 1, C_MUTED)
+    draw_text_right(win, "C LIBRARIES", ARENA_X + ARENA_W - 12, 80, 1, C_MUTED)
+
+    // BloomX side
+    fill_rect(win, ARENA_X + 12, 100, 132, 176, C_PANEL)
+    draw_text(win, "BLOOMX", ARENA_X + 22, 110, 2, C_TEXT)
+    draw_text(win, "VM + JIT", ARENA_X + 22, 128, 1, C_MUTED)
+    letx boxes: /["MATH", "STR", "GFX"]
+    letx cols: /[C_CYAN, C_AMBER, C_MAGENTA]
+    letx b: 0
+    cycle while b <| 3: [
+        letx by: 158 + b * 34
+        fill_rect(win, ARENA_X + 22, by, 112, 24, C_PANEL)
+        draw_text(win, boxes[b], ARENA_X + 30, by + 6, 1, cols[b])
+        // throughput blocks: many tiny ticks whose density follows the lane
+        letx k: 0
+        letx dens: num.int(6.0 + 22.0 / (1.0 + num.float(ns[b]) / 4000.0))
+        cycle while k <| dens: [
+            fill_rect(win, ARENA_X + 78 + k * 3, by + 18, 2, 2, cols[b])
+            k = k + 1
+        ]
+        b = b + 1
+    ]
+
+    // boundary wall with travelling packets
+    letx bx: ARENA_X + 168
+    fill_rect(win, bx, 92, 3, 292, 2767448)
+    letx p: 0
+    cycle while p <| 22: [
+        letx py: 96 + p * 13
+        fill_rect(win, bx - 3, py, 2, 4, C_CYAN)
+        fill_rect(win, bx + 4, py, 2, 4, C_MUTED)
+        p = p + 1
+    ]
+    draw_text(win, "GATE", bx - 16, 84, 1, C_TEXT)
+
+    letx lane_i: 0
+    cycle while lane_i <| 3: [
+        letx speed: 0.20 + 0.9 / (1.0 + num.float(ns[lane_i]) / 9000.0)
+        letx j: 0
+        cycle while j <| 3: [
+            letx phase: t * speed + num.float(j) / 3.0 + num.float(lane_i) * 0.17
+            letx frac: phase - num.int(phase)
+            letx px: bx + 10 + num.int(frac * 96.0)
+            letx py: 122 + lane_i * 44 + num.int(6.0 * sin(t * 2.0 + num.float(j)))
+            letx f: 1.0 - frac
+            letx pc: mix_rgb(90.0 + 160.0 * f, 220.0 * f, 200.0 * f)
+            fill_rect(win, px, py, 7, 3, pc)
+            j = j + 1
+        ]
+        lane_i = lane_i + 1
+    ]
+
+    // C side columns
+    letx c: 0
+    cycle while c <| 3: [
+        letx cy: 116 + c * 88
+        fill_rect(win, ARENA_X + 276, cy, 94, 68, 1779520)
+        fill_rect(win, ARENA_X + 276, cy, 94, 2, cols[c])
+        fill_rect(win, ARENA_X + 276, cy + 66, 94, 2, cols[c])
+        fill_rect(win, ARENA_X + 276, cy, 2, 68, cols[c])
+        fill_rect(win, ARENA_X + 368, cy, 2, 68, cols[c])
+        draw_text(win, boxes[c], ARENA_X + 284, cy + 6, 1, cols[c])
+        draw_text_right(win, str.from(ns[c]) + "NS", ARENA_X + 364, cy + 8, 1, C_TEXT)
+        letx bars: 5
+        cycle while bars |> 0: [
+            letx bh: 3 + (c * 7 + bars * 3) % 12
+            fill_rect(win, ARENA_X + 288 + bars * 12, cy + 56 - bh, 8, bh, cols[c])
+            bars = bars - 1
+        ]
+        // pulse lamp refreshes from the measured lane rate
+        letx lamp: 2 + num.int(4.0 / (1.0 + num.float(ns[c]) / 7000.0))
+        fill_rect(win, ARENA_X + 288, cy + 42, 10 + lamp, 3, cols[c])
+        c = c + 1
+    ]
+    <~ 0
+]
+
+func draw_footer(win: handle, calls: int, ok: bool, budget: int, sum_ns: int) -> int: [
+    fill_rect(win, 0, FOOT_Y, W, H - FOOT_Y, C_PANEL2)
+    fill_rect(win, 0, FOOT_Y, W, 2, 2306637)
+    letx st: "PARITY OK"
+    letx sc: C_GREEN
+    if not ok: [
+        st = "PARITY FAIL"
+        sc = C_RED
+    ]
+    draw_text(win, st, 18, FOOT_Y + 12, 2, sc)
+    draw_text(win, "CALLS " + str.from(calls), 18, FOOT_Y + 32, 1, C_MUTED)
+    draw_text_right(win, "BUDGET " + str.from(budget), W - 20, FOOT_Y + 12, 2, C_TEXT)
+    draw_text_right(win, "SUM " + str.from(sum_ns / 1000) + "US/FRAME",
+                    W - 20, FOOT_Y + 32, 1, C_MUTED)
+    <~ 0
+]
+
+// ── main ─────────────────────────────────────────────────────────────────
+
+letx args: sys.args()
+letx snapshot: false
+letx save_path: ""
+letx snap_t: 1.2
+letx budget_arg: 0
+letx ai: 0
+cycle while ai <| list.len(args): [
+    letx arg: args[ai]
+    if arg == "--save": [
+        ai = ai + 1
+        if ai <| list.len(args): [
+            snapshot = true
+            save_path = args[ai]
+        ]
+    ]
+    if arg == "--t": [
+        ai = ai + 1
+        if ai <| list.len(args): [ snap_t = num.float(args[ai]) ]
+    ]
+    if arg == "--budget": [
+        ai = ai + 1
+        if ai <| list.len(args): [ budget_arg = num.int(args[ai]) ]
+    ]
+    if arg == "--help" or arg == "-h": [
+        write("usage: bloomx examples/06-ffi/gfx_bridge_arena.bx [--budget N] [--save out.ppm [--t seconds]]")
+        write("  budget: FFI iterations per lane per frame (default 3000)")
+        write("  controls: Space pause, 1 light, 2 standard, 3 heavy, R reset, Esc quit")
+        exit(0)
+    ]
+    ai = ai + 1
+]
+
+func save_ppm(win: handle, path: str, w: int, h: int) -> int: [
+    letx header: "P3\n" + str.from(w) + " " + str.from(h) + "\n255\n"
+    try: [
+        io.write_file(path, header)
+    ] catch err: [
+        <~ -1
+    ]
+    letx y: 0
+    cycle while y <| h: [
+        letx chunk: ""
+        letx in_chunk: 0
+        letx x: 0
+        cycle while x <| w: [
+            letx c: get_pixel(win, x, y)
+            if c <| 0: [ c = 0 ]
+            chunk = chunk + str.from(c / 65536) + " " + str.from((c / 256) % 256) + " " + str.from(c % 256) + " "
+            in_chunk = in_chunk + 1
+            if in_chunk == 32: [
+                io.append_file(path, chunk + "\n")
+                chunk = ""
+                in_chunk = 0
+            ]
+            x = x + 1
+        ]
+        if in_chunk |> 0: [ io.append_file(path, chunk + "\n") ]
+        y = y + 1
+    ]
+    <~ w * h
+]
+
+letx title: "BloomX BRIDGE ARENA - Space pause | 1/2/3 budget | R reset | Esc quit"
+if snapshot: [ title = "BloomX BRIDGE ARENA - snapshot" ]
+letx win: create_window(W, H, title)
+if win == none: [
+    write("could not create window (is SDL2 available and the shim built? try: make -C shim)")
+    exit(1)
+]
+
+letx budget: 3000
+letx budget_tag: "STD"
+if budget_arg >= 100: [
+    budget = budget_arg
+    budget_tag = "B" + str.from(budget_arg)
+]
+letx names: /["MATH", "STR", "READ", "DRAW", "CALLS", "MIXED"]
+letx cols: /[C_CYAN, C_AMBER, C_MAGENTA, C_GREEN, 9416959, 16765565]
+letx ns: /[0, 0, 0, 0, 0, 0]
+letx parity: /[true, true, true, true, true, true]
+letx hist: /[]
+list.push(hist, /[])
+list.push(hist, /[])
+list.push(hist, /[])
+list.push(hist, /[])
+list.push(hist, /[])
+list.push(hist, /[])
+letx calls: 0
+letx frames: 0
+letx fps: 0
+letx fps_t0: sys.time_ms()
+letx fps_frames: 0
+letx paused: false
+letx running: true
+letx sim_t: 0.0
+letx last_ms: sys.time_ms()
+letx tframe: 0.0
+letx kind: 0
+letx ev_a: 0
+letx ev_b: 0
+letx snap_stage: 0
+letx frame_sum: 0.0
+letx frame_n: 0
+
+cycle while running: [
+    letx now_ms: sys.time_ms()
+    tframe = time()
+    fps_frames = fps_frames + 1
+    letx fdt: now_ms - fps_t0
+    if fdt >= 400: [
+        fps = num.round(fps_frames * 1000.0 / fdt)
+        fps_t0 = now_ms
+        fps_frames = 0
+    ]
+    letx dt: (now_ms - last_ms) / 1000.0
+    last_ms = now_ms
+    if not paused: [ sim_t = sim_t + dt ]
+    letx t: sim_t
+    if snapshot: [ t = snap_t ]
+
+    // drain the flattened event queue (out params + int32 result)
+    cycle while poll_event(win, &kind, &ev_a, &ev_b) == 1: [
+        if kind == 6: [ running = false ]
+        if kind == 1: [
+            if ev_a == 27: [ running = false ]
+            if ev_a == 32: [ paused = not paused ]
+            if ev_a == 114 or ev_a == 82: [
+                hist = /[]
+                list.push(hist, /[])
+                list.push(hist, /[])
+                list.push(hist, /[])
+                list.push(hist, /[])
+                list.push(hist, /[])
+                list.push(hist, /[])
+                calls = 0
+            ]
+            if ev_a == 49: [
+                budget = 1200
+                budget_tag = "LIGHT"
+            ]
+            if ev_a == 50: [
+                budget = 3000
+                budget_tag = "STD"
+            ]
+            if ev_a == 51: [
+                budget = 8000
+                budget_tag = "HEAVY"
+            ]
+        ]
+    ]
+
+    if not paused and not (snapshot and snap_stage == 1): [
+        letx m: lane_math(budget)
+        letx s: lane_str(budget)
+        letx rd: lane_read(win, budget)
+        letx dr: lane_draw(win, budget)
+        letx cl: lane_calls(budget)
+        letx mx: lane_mixed(win, budget)
+        letx res: /[m, s, rd, dr, cl, mx]
+        letx i: 0
+        cycle while i <| 6: [
+            letx r: res[i]
+            letx sec: r[1]
+            letx v: num.round(sec * 1000000000.0 / num.float(budget))
+            if v <| 1: [ v = 1 ]
+            ns[i] = v
+            hist[i] = bump(hist[i], v)
+            i = i + 1
+        ]
+        calls = calls + budget * 6
+        if frames % 12 == 0: [
+            parity[0] = check_math()
+            parity[1] = check_str()
+            parity[2] = check_pixel(win)
+            parity[3] = true
+            parity[4] = true
+            parity[5] = true
+        ]
+    ]
+
+    draw_backdrop(win, t)
+    draw_header(win, fps, budget_tag, paused)
+    letx li: 0
+    cycle while li <| 6: [
+        draw_lane(win, LANE_Y0 + li * LANE_H, names[li], ns[li], cols[li], hist[li], parity[li])
+        li = li + 1
+    ]
+    draw_arena(win, t, /[0, 1, 2], ns)
+    letx all_ok: true
+    letx ck: 0
+    cycle while ck <| 6: [
+        if not parity[ck]: [ all_ok = false ]
+        ck = ck + 1
+    ]
+    draw_footer(win, calls, all_ok, budget, ns[0] + ns[1] + ns[2] + ns[3] + ns[4] + ns[5])
+    present(win)
+    frames = frames + 1
+    frame_sum = frame_sum + (time() - tframe) * 1000.0
+    frame_n = frame_n + 1
+
+    if snapshot: [
+        if snap_stage == 0: [
+            snap_stage = 1
+        ] else: [
+            letx px: save_ppm(win, save_path, W, H)
+            write("snapshot: ", save_path, " ", W, "x", H, " pixels=", px)
+            write("lanes ns/call: math=", ns[0], " str=", ns[1], " read=", ns[2],
+                  " draw=", ns[3], " calls=", ns[4], " mixed=", ns[5])
+            write("parity: math=", parity[0], " str=", parity[1], " pixel=", parity[2],
+                  " frames=", frames, " calls=", calls)
+            if frame_n |> 0: [
+                write("frame cost: ", num.round(frame_sum / num.float(frame_n) * 100.0) / 100.0,
+                      " ms/frame (includes ppm export)")
+            ]
+            running = false
+        ]
+    ] else: [
+        sys.sleep(8)
+    ]
+]
+
+destroy_window(win)
+if not snapshot: [ write("bridge arena closed: frames=", frames, " calls=", calls) ]

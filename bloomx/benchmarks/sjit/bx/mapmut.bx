@@ -1,0 +1,16 @@
+func mutmap(s, n) -> str: [
+    letx m: #{"a": 5, "b": 1, "c": 4, "d": 2}
+    m["e"] = n
+    m["a"] = 9
+    m["d"] = n
+    map.del(m, "b")
+    m["b"] = 7
+    <~ str.join(map.keys(m), ",") + ":" + str.join(map.vals(m), ",") + ":" + str.from(m["e"])
+]
+letx i: 0
+letx acc: 0
+cycle while i <| 60000: [
+    acc = acc + str.len(mutmap("k", 4))
+    i = i + 1
+]
+write(acc)

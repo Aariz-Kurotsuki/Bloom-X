@@ -1,0 +1,8 @@
+// int_loop — 2M iterations: s = s + i * 3 + 7
+letx i: 0
+letx s: 0
+cycle while i <| 2000000: [
+    s = s + i * 3 + 7
+    i = i + 1
+]
+write(str(s))

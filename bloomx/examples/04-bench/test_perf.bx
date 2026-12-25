@@ -1,0 +1,25 @@
+// test_perf.bx — Stage 15 performance smoke //
+// 1M iterations + map dispatch table + bench() timing
+
+resonate "stdlib/time.bx"
+
+letx counter: 0
+
+func inc() -> void: [
+    counter = counter + 1
+]
+
+letx dispatch: #{"inc": inc}
+
+func work() -> void: [
+    letx i: 0
+    cycle while i <| 1000000: [
+        letx fn: dispatch["inc"]   // map dispatch table lookup
+        fn()
+        i = i + 1
+    ]
+]
+
+letx ms: bench(work)
+write(ms)
+

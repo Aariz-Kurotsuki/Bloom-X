@@ -1,0 +1,179 @@
+// test_net_errors.bx — every kind of net.* failure is a normal catchable
+// BloomX runtime error (raised via error_runtime(), never a crash or exit),
+// and the program keeps running normally afterwards.
+
+letx caught: ""
+
+// ── invalid / stale handles ──
+try: [ net.send(999, "x") ] catch e: [ caught = e ]
+assert(str.has(caught, "invalid socket handle"))
+caught = ""
+try: [ net.recv(0, 10) ] catch e: [ caught = e ]
+assert(str.has(caught, "invalid socket handle"))
+caught = ""
+try: [ net.close(-3) ] catch e: [ caught = e ]
+assert(str.has(caught, "invalid socket handle"))
+caught = ""
+try: [ net.flush(42) ] catch e: [ caught = e ]
+assert(str.has(caught, "invalid socket handle"))
+caught = ""
+try: [ net.accept(12345) ] catch e: [ caught = e ]
+assert(str.has(caught, "invalid socket handle"))
+caught = ""
+try: [ net.listen(7, 1) ] catch e: [ caught = e ]
+assert(str.has(caught, "invalid socket handle"))
+caught = ""
+try: [ net.settimeout(999, 1.0) ] catch e: [ caught = e ]
+assert(str.has(caught, "invalid socket handle"))
+caught = ""
+try: [ net.setheartbeat(999, 1.0) ] catch e: [ caught = e ]
+assert(str.has(caught, "invalid socket handle"))
+caught = ""
+try: [ net.local_port(999) ] catch e: [ caught = e ]
+assert(str.has(caught, "invalid or unbound socket handle"))
+// net.chunk() is a quiet query: 0 for an invalid or not-yet-connected handle
+assert(net.chunk(999) == 0)
+
+// a closed handle stays closed: using it again is the same clean error
+letx s0: net.tcp()
+net.settimeout(s0, 0.1)
+net.close(s0)
+assert(net.test_fd(s0) == -1)
+caught = ""
+try: [ net.local_port(s0) ] catch e: [ caught = e ]
+assert(str.has(caught, "invalid or unbound socket handle"))
+
+// ── wrong argument types ──
+caught = ""
+try: [ net.send("not-a-handle", "x") ] catch e: [ caught = e ]
+assert(str.has(caught, "expects"))
+caught = ""
+try: [ net.connect(5, 5) ] catch e: [ caught = e ]
+assert(str.has(caught, "expects"))
+caught = ""
+try: [ net.negotiate("a", "b") ] catch e: [ caught = e ]
+assert(str.has(caught, "expects two lists"))
+
+// ── bad argument values ──
+caught = ""
+try: [ net.connect("", 80) ] catch e: [ caught = e ]
+assert(str.has(caught, "host must not be empty"))
+caught = ""
+try: [ net.connect("127.0.0.1", 0) ] catch e: [ caught = e ]
+assert(str.has(caught, "out of range"))
+caught = ""
+try: [ net.connect("127.0.0.1", 70000) ] catch e: [ caught = e ]
+assert(str.has(caught, "out of range"))
+caught = ""
+try: [ net.connect("127.0.0.1", 80, 100) ] catch e: [ caught = e ]
+assert(str.has(caught, "out of range"))
+caught = ""
+try: [ net.bind("127.0.0.1", -1) ] catch e: [ caught = e ]
+assert(str.has(caught, "out of range"))
+caught = ""
+try: [ net.bind("127.0.0.1", 70000) ] catch e: [ caught = e ]
+assert(str.has(caught, "out of range"))
+
+// ── socket in the wrong state ──
+letx s1: net.tcp()
+net.settimeout(s1, 0.1)
+caught = ""
+try: [ net.listen(s1, 1) ] catch e: [ caught = e ]
+assert(str.has(caught, "must be bound before listen"))
+caught = ""
+try: [ net.accept(s1) ] catch e: [ caught = e ]
+assert(str.has(caught, "not listening"))
+caught = ""
+try: [ net.send(s1, "x") ] catch e: [ caught = e ]
+assert(str.has(caught, "not connected"))
+caught = ""
+try: [ net.recv(s1, 10) ] catch e: [ caught = e ]
+assert(str.has(caught, "not connected"))
+net.close(s1)
+
+// distinct ephemeral ports: bind(host, port) followed by listen, then a second
+// bind of the same port fails cleanly
+letx srv: net.bind("127.0.0.1", 0)
+letx port: net.local_port(srv)
+net.listen(srv, 4)
+net.settimeout(srv, 0.1)
+caught = ""
+try: [ net.accept(srv) ] catch e: [ caught = e ]   // nobody connected
+assert(str.has(caught, "timed out waiting for a connection"))
+caught = ""
+try: [ net.recv(srv, 10) ] catch e: [ caught = e ]
+assert(str.has(caught, "not connected"))
+caught = ""
+try: [ net.bind("127.0.0.1", port) ] catch e: [ caught = e ]
+assert(str.has(caught, "cannot bind"))
+caught = ""
+try: [ net.settimeout(srv, -1) ] catch e: [ caught = e ]
+assert(str.has(caught, "between 0 and 3600"))
+caught = ""
+try: [ net.setheartbeat(srv, -5) ] catch e: [ caught = e ]
+assert(str.has(caught, "between 0 and 3600"))
+
+// ── connection refused ──
+letx tmp_sock: net.bind("127.0.0.1", 0)
+letx dead_port: net.local_port(tmp_sock)
+net.close(tmp_sock)
+caught = ""
+try: [ net.connect("127.0.0.1", dead_port) ] catch e: [ caught = e ]
+assert(str.has(caught, "cannot connect"))
+
+// ── recv on a live connection, then use after the peer closed ──
+letx cli: net.connect("127.0.0.1", port)
+net.settimeout(cli, 0.2)
+letx acc: net.accept(srv)
+net.settimeout(acc, 0.1)
+net.flush(cli)
+
+caught = ""
+try: [ net.recv(cli, 0) ] catch e: [ caught = e ]
+assert(str.has(caught, "at least 1"))
+caught = ""
+try: [ net.send_file(cli, "/nonexistent/bx/net/file.txt") ] catch e: [ caught = e ]
+assert(str.has(caught, "cannot open"))
+
+net.close(acc)                            // server goes away (client has not read yet)
+letx eof: net.recv(cli, 10)                   // client learns about it
+assert(type(eof) == "none")
+caught = ""
+try: [ net.send(cli, "too late") ] catch e: [ caught = e ]
+assert(str.has(caught, "closed the connection"))
+caught = ""
+try: [ net.flush(cli) ] catch e: [ caught = e ]
+// nothing pending → flush is a no-op; pending frames would be an error
+assert(caught == "")
+net.close(cli)
+
+// ── net.recv_file needs a file transfer to be under way ──
+letx cli2: net.connect("127.0.0.1", port)
+net.settimeout(cli2, 0.1)
+letx acc2: net.accept(srv)
+net.settimeout(acc2, 0.1)
+net.flush(cli2)
+caught = ""
+try: [ net.recv_file(acc2, "/tmp/bx_never_written.txt") ] catch e: [ caught = e ]
+assert(str.has(caught, "timed out waiting for file data"))
+net.close(cli2)
+net.close(acc2)
+
+// ── the program is still completely functional ──
+letx cli3: net.connect("127.0.0.1", port)
+net.settimeout(cli3, 0.3)
+letx acc3: net.accept(srv)
+net.settimeout(acc3, 0.3)
+net.flush(cli3)
+net.test_legacy(cli3, 1)
+net.test_legacy(acc3, 1)
+letx n: net.send(cli3, "still working")
+assert(n == 13)
+assert(net.recv(acc3, 100) == "still working")
+net.flush(cli3)
+net.close(cli3)
+net.recv(acc3, 10)
+net.close(acc3)
+net.close(srv)
+
+write("net errors ok")

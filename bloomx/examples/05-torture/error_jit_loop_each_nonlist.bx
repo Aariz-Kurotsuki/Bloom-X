@@ -1,0 +1,8 @@
+// error_jit_loop_each_nonlist.bx — JIT loop-body batch, item 8b: `cycle each`
+// over a non-list, non-string value.  The loop declines to the VM, which
+// raises `len() requires list or str` at the `cycle` line and column, exactly
+// as the VM-only build.
+letx n: 5
+letx s: 0
+cycle each x in n: [ s = s + 1 ]
+write(s)

@@ -1,0 +1,12 @@
+// error_jit_func_overflow.bx — expected-fail: uncaught integer overflow in a
+// native function body on a later line (item 9c, M1); line, column, message
+// and exit code must match the VM-only build.
+func grow(a: int, n: int) -> int: [
+    letx s: a
+    if n |> 0: [
+        s = s + 9223372036854775807
+    ]
+    <~ s + 1
+]
+write("before")
+write("unreachable", grow(1, 2))

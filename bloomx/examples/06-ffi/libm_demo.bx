@@ -1,0 +1,25 @@
+// libm_demo.bx — three-file FFI example: bridge module + main file.
+// Run: ./bloomx examples/06-ffi/libm_demo.bx
+// Safety: foreign code runs in-process. A broken or crashing C library can
+// crash BloomX (there is no process isolation); only bind libraries you trust.
+letx path: "libm_bridge.bx"
+
+// Resonate from the script's own directory when run via `make test`
+// (cwd is the bloomx directory), else resolve from the example folder.
+try: [
+    resonate "examples/06-ffi/libm_bridge.bx"
+] catch err: [
+    resonate "libm_bridge.bx"
+]
+
+write(cos(0.0))            // 1.0
+write(sin(0.0))            // 0.0
+write(sqrt(16.0))          // 4.0
+write(pow(2.0, 10.0))      // 1024.0
+
+// Wrong argument types are caught as ordinary BloomX errors.
+try: [
+    write(cos("zero"))
+] catch err: [
+    write("caught: " + err)
+]

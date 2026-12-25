@@ -1,0 +1,5 @@
+// JIT A5 — bool % bool: VM's "operator not supported on bools".
+letx a: 1
+letx b: 2
+letx x: true % (a <| b)
+write(str(x))

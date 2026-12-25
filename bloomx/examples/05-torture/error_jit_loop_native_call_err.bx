@@ -1,0 +1,17 @@
+// error_jit_loop_native_call_err.bx — expected-fail: item 9c M2.  A loop body
+// calls a recursive function (no 9b inline; the loop's native_call state
+// calls the compiled callee through its callee table) that divides by zero.
+// The uncaught error reports the callee's own failing node (runtime:9:25)
+// with the VM's `division by zero` message and exit code.
+func inv(n: int) -> int: [
+    if n <| 0: [ <~ 0 ]
+    letx z: n - n
+    <~ inv(n - 1) + 100 / z
+]
+letx i: 0
+letx s: 0
+cycle while i <| 5: [
+    i = i + 1
+    s = s + inv(i)
+]
+write("unreachable", s, i)

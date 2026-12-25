@@ -1,0 +1,90 @@
+// stdlib/net.bx — thin convenience wrappers around the built-in net.* API.
+//
+// The real work is done by the built-ins in src/net.c (blocking TCP sockets
+// with the BloomX framed packet layer).  `resonate net` merges these helpers
+// into the caller's scope.
+//
+// Built-ins (always available, no resonate needed):
+//   net.tcp()                          -> handle
+//   net.bind(host, port)               -> bound handle (new socket)
+//   net.bind(sock, host, port)         -> same handle
+//   net.listen(sock, backlog)          -> none
+//   net.accept(sock)                   -> connected handle (does CONNECT handshake)
+//   net.connect(host, port [, forced]) -> connected handle (handshake;
+//       forced must be a standard chunk size: 512, 1024, 4096, 16384, 65536)
+//                                         finished by the first send/recv/flush)
+//   net.send(sock, text)               -> bytes queued
+//   net.flush(sock)                    -> none (waits for every DATA_ACK)
+//   net.recv(sock [, max_bytes])       -> str, "" on timeout, none on EOF
+//   net.send_file(sock, path)          -> bytes queued (FILE_START/DATA/FILE_END)
+//   net.recv_file(sock, path)          -> #{"name": str, "bytes": int}
+//       refuses to overtake unread buffered data: call net.recv() first
+//   net.close(sock)                    -> none (DISCONNECT handshake)
+//   net.settimeout(sock, seconds)      -> none   (0 = do not wait)
+//   net.setheartbeat(sock, seconds)    -> none   (0 = disabled)
+//   net.local_port(sock)               -> int
+//   net.chunk(sock)                    -> negotiated chunk size (0 = not yet)
+//   net.negotiate(list_a, list_b)      -> largest common standard size or 0
+//
+// See LANGUAGE.md ("net.*") for the wire format, the 512-byte mandatory
+// minimum, the 65536-byte hard ceiling, and the ERROR reason codes.
+
+// net_send_all(sock, text) — send a string and block until every chunk is
+// acknowledged.  Returns the number of bytes sent.
+func net_send_all(sock: int, text: str) -> int: [
+    letx n: net.send(sock, text)
+    net.flush(sock)
+    <~ n
+]
+
+// net_recv_exact(sock, n) — collect up to n bytes, looping over net.recv()
+// (one net.recv() call returns as soon as one DATA frame has arrived, which
+// may be less than n when the text spans several chunks).  Returns early with
+// fewer bytes on EOF or timeout — callers compare str.bytes() against n.
+func net_recv_exact(sock: int, n: int) -> str: [
+    letx out: ""
+    cycle while str.bytes(out) <| n: [
+        letx want: n - str.bytes(out)
+        letx part: net.recv(sock, want)
+        if type(part) != "str": [ <~ out ]    // none = peer closed cleanly
+        if str.bytes(part) == 0: [ <~ out ]     // "" = timed out, no progress
+        out = out + part
+    ]
+    <~ out
+]
+
+// net_recv_until_eof(sock) — read text until the peer disconnects or the
+// socket timeout expires with nothing left to read.
+func net_recv_until_eof(sock: int) -> str: [
+    letx out: ""
+    cycle while true: [
+        letx part: net.recv(sock, 65536)
+        if type(part) != "str": [ <~ out ]
+        if str.bytes(part) == 0: [ <~ out ]
+        out = out + part
+    ]
+    <~ out
+]
+
+// net_send_file(sock, path) — net.send_file() + net.flush(); returns bytes sent.
+// The receiver reads it with net.recv_file(sock, path) (or net_recv_file).
+func net_send_file(sock: int, path: str) -> int: [
+    letx n: net.send_file(sock, path)
+    net.flush(sock)
+    <~ n
+]
+
+// net_recv_file(sock, path) — receive one file into `path`.
+// Returns #{"name": <announced name>, "bytes": <bytes received>}.
+func net_recv_file(sock: int, path: str) -> map: [
+    <~ net.recv_file(sock, path)
+]
+
+// net_server(host, port, backlog) — bind + listen in one call.
+// Use port 0 for an ephemeral port, then net.local_port(sock) to read it back.
+// Returns the listening handle.
+func net_server(host: str, port: int, backlog: int) -> int: [
+    letx s: net.bind(host, port)
+    net.listen(s, backlog)
+    <~ s
+]

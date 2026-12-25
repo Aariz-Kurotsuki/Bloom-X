@@ -1,0 +1,10 @@
+func up(s) -> str: [ <~ str.upper(s) ]
+func tag(s) -> str: [ <~ "[" + s + "]" ]
+func work(s) -> str: [ <~ tag(up(s)) ]
+letx i: 0
+letx acc: 0
+cycle while i <| 120000: [
+    acc = acc + str.len(work("ab"))
+    i = i + 1
+]
+write(acc)

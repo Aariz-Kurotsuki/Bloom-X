@@ -1,0 +1,44 @@
+// file_handle.bx — Gate 3a: opaque handles + `handle consumes` on real libc.
+// Run: ./bloomx examples/06-ffi/file_handle.bx
+//
+// `fopen` returns a FILE* as an opaque `handle` (NULL becomes `none`); BloomX
+// holds it between calls and passes it back, but never dereferences it,
+// prints its address, or does arithmetic on it.  `fclose` is declared
+// `consumes`, so after it runs the handle token is retired in BloomX's
+// handle table and any later use is a catchable error instead of a stale
+// pointer handed to C.
+//
+// Safety: foreign code runs in-process. A broken or crashing C library can
+// crash BloomX; only bind libraries you trust. The retired-handle check only
+// covers destroyers declared `consumes`.
+foreign "libc.so.6": [
+    func fopen(path: str, mode: str) -> handle
+    func fputs(s: str, f: handle) -> int32
+    func fflush(f: handle) -> int32
+    func fclose(f: handle consumes) -> int32
+]
+
+letx path: "/tmp/bloomx_ffi_example.txt"
+
+letx f: fopen(path, "w")
+if f == none: [
+    write("could not open ", path)
+    exit(1)
+]
+
+write("handle prints as: ", str(f))          // "handle" — never an address
+write("type: ", type(f))                      // handle
+write("fputs -> ", fputs("hello from a BloomX handle\n", f))
+write("fflush -> ", fflush(f))
+write("fclose -> ", fclose(f))
+
+// The handle is now retired on the BloomX side: a second close is caught
+// before C is called.
+try: [
+    fclose(f)
+    write("unexpected: second fclose ran")
+] catch err: [
+    write("caught: ", err)
+]
+
+write("done")

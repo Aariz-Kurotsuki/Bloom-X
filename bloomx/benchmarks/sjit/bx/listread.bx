@@ -1,0 +1,11 @@
+func readlist(s) -> str: [
+    letx xs: /["alpha", "beta", "gamma", "delta"]
+    <~ xs[0] + xs[3] + list.first(xs) + list.last(xs) + xs[-1]
+]
+letx i: 0
+letx acc: 0
+cycle while i <| 150000: [
+    acc = acc + str.len(readlist("k"))
+    i = i + 1
+]
+write(acc)

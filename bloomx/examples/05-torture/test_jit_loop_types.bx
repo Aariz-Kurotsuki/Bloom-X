@@ -1,0 +1,69 @@
+// test_jit_loop_types.bx — B2 whole-loop JIT: type signatures, float/int
+// counters, values past 2^53, NaN/-0.0 conditions, 0/1/2 iteration loops.
+// Run with the loop JIT on and off: output must be identical.
+
+// int -> float reassignment mid-loop (signature change; runner must fall back)
+letx i: 0
+letx x: 0
+cycle while i <| 4: [
+    if i == 1: [ x = 1.5 ]
+    i = i + 1
+]
+write("int_to_float", type(x), str(x), str(i))
+
+// float -> int reassignment mid-loop
+letx j: 0
+letx y: 1.25
+cycle while j <| 4: [
+    if j == 2: [ y = 7 ]
+    j = j + 1
+]
+write("float_to_int", type(y), str(y), str(j))
+
+// float variable alternating int-valued and fractional values
+letx f: 0.0
+letx k: 0
+cycle while k <| 3: [
+    f = f + 2.5
+    k = k + 1
+]
+write("float_counter", type(f), str(f), str(k))
+
+// values past 2^53 in float
+letx g: 9007199254740992.0
+letx n: 0
+cycle while n <| 2: [
+    g = g + 1.0
+    n = n + 1
+]
+write("float_2p53", type(g), str(g), str(n))
+
+// 0, 1 and 2 iteration loops
+letx z: 0
+cycle while z <| 0: [ z = z + 5 ]
+write("zero_iters", str(z))
+cycle while z <| 1: [ z = z + 5 ]
+write("one_iter", str(z))
+cycle while z <| 2: [ z = z + 5 ]
+write("two_iters", str(z))
+
+// float loop counter, 0 and 1 iterations
+letx w: 0.0
+cycle while w <| 0.0: [ w = w + 1.0 ]
+write("float_zero_iters", str(w))
+cycle while w <| 1.5: [ w = w + 0.5 ]
+write("float_three_iters", str(w))
+
+// NaN is truthy in the VM (NaN != 0.0); -0.0 is falsy
+letx inf: 1.0e308 * 10.0
+letx nan: inf - inf
+letx a: 0
+cycle while a <| 3 and nan: [ a = a + 1 ]
+write("nan_truthy", str(a))
+letx nz: -0.0
+letx c: 100
+cycle while nz: [ c = c + 1 ]
+write("neg_zero_falsy", str(c))
+letx pz: 0.0
+cycle while pz: [ c = c + 1 ]
+write("zero_falsy", str(c))

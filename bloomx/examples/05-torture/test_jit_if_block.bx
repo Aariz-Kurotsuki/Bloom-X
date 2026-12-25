@@ -1,0 +1,101 @@
+// test_jit_if_block.bx — JIT A2 (B3): top-level if/elif/else blocks run
+// natively.  Output must be identical to the pure VM (BLOOMX_JIT_FASTPATH=0);
+// BLOOMX_JIT_BLOCK_STATS=1 prints the block-site counters (see
+// tools/run_cli_tests.sh).  Shapes outside the native subset (user calls,
+// string variables, ...) simply decline to the VM and give the same output.
+
+// 1. simple if / else with int + float variables
+letx a: 7
+letx b: 3.5
+letx r: 0
+if a |> 3: [
+    r = a * 2 + 1
+    b = b + 1.5
+] else: [
+    r = -1
+]
+write("simple", r, b)
+
+// 2. elif chain: only the matching branch runs, later branches are skipped
+letx k: 3
+letx tag: 0
+if k == 1: [ tag = 10 ] elif k == 2: [ tag = 20 ] elif k == 3: [
+    tag = 30 + k * k
+] elif k == 4: [ tag = 40 ] else: [ tag = -1 ]
+write("elif", tag)
+
+// 3. bool variables: condition read, assignment, `not`
+letx flag: true
+letx hits: 0
+if flag: [ hits = hits + 1 flag = false ] else: [ hits = hits + 100 ]
+if not flag: [ hits = hits + 10 ]
+if flag: [ hits = hits + 1000 ]
+write("bool", hits, flag)
+
+// 4. branch-local letx: private to the branch, shadows an outer name for the
+//    rest of the branch, and the outer variable is unchanged afterwards
+letx t: 100
+if k == 3: [
+    letx t: a * b
+    letx u: a + 2
+    r = r + int(t) + u
+] else: [ r = 0 ]
+write("scope", t, r)
+
+// 5. nested if/elif/else inside a branch (the whole tree runs natively)
+letx n: 0
+if a == 7: [
+    if b <| 0.0: [ n = 1 ] elif b == 5.0: [ n = 2 ] else: [ n = 7 * 6 ]
+] else: [ n = -1 ]
+write("nested", n)
+
+// 6. float condition and float arithmetic in the branches
+letx f: 2.5
+if f * 2.0 >= 5.0: [ f = f / 2.0 + 0.25 ] else: [ f = 0.0 ]
+write("float", f)
+
+// 7. modulo / comparisons / negative numbers; `and` declines to the VM
+letx m: -9
+letx sign: 0
+if m <| 0 and a % 2 == 1: [ sign = -1 ] else: [ sign = 2 ]
+if m % 2 != 0: [ sign = sign - 5 ]
+write("mod", sign)
+
+// 8. string comparison: outside the native subset, so the if declines to
+//    the VM at compile time (shape) and still produces the VM result
+letx s: "hello"
+letx sl: 0
+if s == "hello": [ sl = 11 ] else: [ sl = 22 ]
+write("str", sl)
+
+// 9. an if with a user-function call declines at compile time (shape) and
+//    runs as ordinary bytecode
+func dbl(x: int) -> int: [ <~ x * 2 ]
+letx d: 0
+if a |> 0: [ d = dbl(a) ] else: [ d = 0 ]
+write("call", d)
+
+// 10. a loop whose body is an if: the if is part of the loop site (the
+//     loop-jit counters count it, the block-jit counters do not)
+letx i: 0
+letx ev: 0
+cycle while i <| 20: [
+    if i % 2 == 0: [ ev = ev + i ] else: [ ev = ev - 1 ]
+    i = i + 1
+]
+write("loop", ev)
+
+// 11. an if inside a function body belongs to the function site
+func pick(x: int) -> int: [
+    letx v: 0
+    if x |> 0: [ v = x + 5 ] else: [ v = -x ]
+    <~ v
+]
+write("func", pick(3), pick(-4))
+
+// 12. a branch that changes a variable's type (`q` is int, `q + 2.5` is
+//     float): no native specialization matches, so the block falls back to
+//     the VM at run time and still gives the VM result
+letx q: 4
+if q == 4: [ q = q + 2.5 ] else: [ q = 0 ]
+write("typechange", q)

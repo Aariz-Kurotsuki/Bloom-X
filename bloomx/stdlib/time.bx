@@ -1,0 +1,34 @@
+// stdlib/time.bx — timing utilities
+// resonate "stdlib/time.bx"
+
+// now() — current monotonic timestamp in ms
+func now() -> int: [
+    <~ sys.time_ms()
+]
+
+// elapsed(start) — ms since start timestamp
+func elapsed(start: int) -> int: [
+    <~ sys.time_ms() - start
+]
+
+// bench(f) — call f(), return how long it took in ms
+func bench(f: func) -> int: [
+    letx t: sys.time_ms()
+    f()
+    <~ sys.time_ms() - t
+]
+
+// fmt(ms) — human readable duration string
+func fmt(ms: int) -> str: [
+    if ms <| 1000: [
+        <~ str.from(ms) + "ms"
+    ]
+    letx secs: ms / 1000
+    letx rem: ms % 1000
+    <~ str.from(secs) + "." + str.from(rem / 100) + "s"
+]
+
+// sleep(ms) — pause for N milliseconds (wraps sys.sleep)
+func sleep(ms: int): [
+    sys.sleep(ms)
+]

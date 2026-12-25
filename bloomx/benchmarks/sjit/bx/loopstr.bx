@@ -1,0 +1,12 @@
+letx i: 0
+letx s: "ab"
+cycle while i <| 120000: [
+    letx piece: str.upper("az")
+    if i == 60000: [
+        s = str.lower(piece + "C")
+    ] else: [
+        s = str.trim(piece + "b")
+    ]
+    i = i + 1
+]
+write(s)

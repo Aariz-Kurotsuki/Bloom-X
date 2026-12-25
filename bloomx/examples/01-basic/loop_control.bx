@@ -1,0 +1,51 @@
+// loop_control.bx — regression: break/continue work in "cycle while"
+
+letx i: 0
+letx total: 0
+cycle while i <| 10: [
+    i = i + 1
+    if i == 3: [ continue ]
+    if i == 6: [ break ]
+    total = total + i
+]
+assert(total == 1 + 2 + 4 + 5)
+assert(i == 6)
+
+// break/continue only affect the innermost loop.
+letx outer: 0
+letx inner_sum: 0
+cycle while outer <| 3: [
+    outer = outer + 1
+    letx j: 0
+    cycle while true: [
+        j = j + 1
+        if j == 2: [ continue ]
+        if j == 5: [ break ]
+        inner_sum = inner_sum + j
+    ]
+    assert(j == 5)
+]
+assert(outer == 3)
+assert(inner_sum == 3 * (1 + 3 + 4))
+
+// Early continue/break paths in while must not leak scopes.
+letx leaked: false
+letx k: 0
+cycle while true: [
+    k = k + 1
+    if k == 1: [
+        letx inner_v: 7
+        continue
+    ]
+    if k == 2: [
+        letx inner_b: 8
+        break
+    ]
+]
+try: [ eval("inner_v") ] catch e: [ leaked = true ]
+assert(leaked)
+leaked = false
+try: [ eval("inner_b") ] catch e: [ leaked = true ]
+assert(leaked)
+
+write("loop control ok")

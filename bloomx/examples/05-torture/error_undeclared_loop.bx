@@ -1,0 +1,8 @@
+// error_undeclared_loop.bx — expected-fail: an undeclared name used inside a
+// loop body is rejected before the loop runs.
+write("EXECUTED")
+letx n: 3
+cycle while n |> 0: [
+    write(missing_in_loop)
+    n = n - 1
+]

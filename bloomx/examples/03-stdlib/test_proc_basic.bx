@@ -1,0 +1,61 @@
+// test_proc_basic.bx — built-in proc.run() and stdlib/proc.bx wrappers.
+//
+// Run-and-wait subprocesses: the program and its argument list are separate
+// values (never a command-line string), no shell is involved, and the result
+// is #{"stdout": str, "stderr": str, "exit_code": int}.
+resonate proc
+
+// ── direct built-in: result shape ──
+letx r: proc.run("echo", /["hello", "proc"])
+assert(type(r) == "map")
+assert(type(r["stdout"]) == "str")
+assert(type(r["stderr"]) == "str")
+assert(type(r["exit_code"]) == "int")
+assert(r["stdout"] == "hello proc\n")
+assert(r["stderr"] == "")
+assert(r["exit_code"] == 0)
+
+// stderr is kept separate from stdout; a non-zero exit is a normal result
+letx f: proc.run("sh", /["-c", "printf out; printf err >&2; exit 3"])
+assert(f["stdout"] == "out")
+assert(f["stderr"] == "err")
+assert(f["exit_code"] == 3)
+
+// no output at all
+letx q: proc.run("true", /[])
+assert(q["stdout"] == "")
+assert(q["stderr"] == "")
+assert(q["exit_code"] == 0)
+
+// arguments are passed literally: no shell ever sees them
+letx m: proc.run("echo", /["a; echo INJECTED", "*", "$HOME", "|", "`id`"])
+assert(m["stdout"] == "a; echo INJECTED * $HOME | `id`\n")
+assert(m["exit_code"] == 0)
+
+// a missing program is a catchable error, not a crash
+letx caught: ""
+try: [ proc.run("bx-no-such-program-12345", /[]) ] catch e: [ caught = e ]
+assert(str.has(caught, "cannot run"))
+assert(str.has(caught, "bx-no-such-program-12345"))
+
+// the interpreter keeps working normally after that error
+assert(proc.run("echo", /["still here"])["stdout"] == "still here\n")
+write("proc builtin ok")
+
+// ── stdlib/proc.bx wrappers ──
+letx w: proc_run("sh", /["-c", "echo wrapped; echo oops >&2; exit 4"])
+assert(w["stdout"] == "wrapped\n")
+assert(w["stderr"] == "oops\n")
+assert(w["exit_code"] == 4)
+assert(proc_ok(w) == false)
+
+letx good: proc.run("echo", /["fine"])
+assert(proc_ok(good))
+assert(proc_output(good) == "fine\n")
+
+// proc_output refuses to pass a failed run off as empty output
+letx refused: false
+try: [ proc_output(w) ] catch e: [ refused = true ]
+assert(refused)
+
+write("proc wrappers ok")

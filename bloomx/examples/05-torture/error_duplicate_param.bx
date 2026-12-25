@@ -1,0 +1,3 @@
+// duplicate parameter names must be a parser error
+func f(a, a) -> int: [ <~ a ]
+write(f(1, 2))

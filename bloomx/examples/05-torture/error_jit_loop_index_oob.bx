@@ -1,0 +1,11 @@
+// error_jit_loop_index_oob.bx — expected-fail: list index out of range on
+// line 6 inside a loop that runs natively.  Message, line and column (the
+// `[` bracket) must be byte-identical to the pure VM.
+letx a: /[10, 20, 30]
+letx i: 0
+letx i2: 0
+cycle while i2 <| 5: [
+    i = i + a[i2]
+    i2 = i2 + 1
+]
+write(str(i))

@@ -1,0 +1,179 @@
+// realistic.bx — small "utility script" shaped workload for the .bxc cache
+// benchmark: 20 short functions with branches/loops, then a short driver.
+// Same algorithm in realistic.py / realistic.js / realistic.c (outputs match).
+
+func mix(a: int, b: int) -> int: [ <~ (a * 31 + b) % 1000003 ]
+
+func clampv(x: int, lo: int, hi: int) -> int: [
+    if x <| lo: [ <~ lo ]
+    if x |> hi: [ <~ hi ]
+    <~ x
+]
+
+func classify(n: int) -> str: [
+    if n % 15 == 0: [ <~ "fizzbuzz" ]
+    if n % 3 == 0: [ <~ "fizz" ]
+    if n % 5 == 0: [ <~ "buzz" ]
+    <~ "num"
+]
+
+func collatz(n: int) -> int: [
+    letx steps: 0
+    cycle while n != 1: [
+        if n % 2 == 0: [ n = n / 2 ] else: [ n = 3 * n + 1 ]
+        steps = steps + 1
+    ]
+    <~ steps
+]
+
+func gcd(a: int, b: int) -> int: [
+    cycle while b != 0: [
+        letx t: b
+        b = a % b
+        a = t
+    ]
+    <~ a
+]
+
+func lcm(a: int, b: int) -> int: [ <~ a / gcd(a, b) * b ]
+
+func is_prime(n: int) -> bool: [
+    if n <| 2: [ <~ false ]
+    letx d: 2
+    cycle while d * d <= n: [
+        if n % d == 0: [ <~ false ]
+        d = d + 1
+    ]
+    <~ true
+]
+
+func sum_sq(n: int) -> int: [
+    letx s: 0
+    letx i: 1
+    cycle while i <= n: [
+        s = (s + i * i) % 1000003
+        i = i + 1
+    ]
+    <~ s
+]
+
+func digit_sum(n: int) -> int: [
+    letx s: 0
+    cycle while n |> 0: [
+        s = s + n % 10
+        n = n / 10
+    ]
+    <~ s
+]
+
+func rev_num(n: int) -> int: [
+    letx r: 0
+    cycle while n |> 0: [
+        r = r * 10 + n % 10
+        n = n / 10
+    ]
+    <~ r
+]
+
+func fact(n: int) -> int: [
+    letx r: 1
+    letx k: 2
+    cycle while k <= n: [
+        r = r * k % 1000003
+        k = k + 1
+    ]
+    <~ r
+]
+
+func fib(n: int) -> int: [
+    letx a: 0
+    letx b: 1
+    letx k: 0
+    cycle while k <| n: [
+        letx t: a + b
+        a = b
+        b = t
+        k = k + 1
+    ]
+    <~ a
+]
+
+func tri(n: int) -> int: [ <~ n * (n + 1) / 2 ]
+
+func is_pal(n: int) -> bool: [ <~ rev_num(n) == n ]
+
+func pow_mod(a: int, e: int, m: int) -> int: [
+    letx r: 1
+    letx base: a % m
+    cycle while e |> 0: [
+        if e % 2 == 1: [ r = r * base % m ]
+        base = base * base % m
+        e = e / 2
+    ]
+    <~ r
+]
+
+func abs_diff(a: int, b: int) -> int: [
+    if a |> b: [ <~ a - b ]
+    <~ b - a
+]
+
+func max3(a: int, b: int, c: int) -> int: [
+    letx m: a
+    if b |> m: [ m = b ]
+    if c |> m: [ m = c ]
+    <~ m
+]
+
+func min3(a: int, b: int, c: int) -> int: [
+    letx m: a
+    if b <| m: [ m = b ]
+    if c <| m: [ m = c ]
+    <~ m
+]
+
+func bump(x: int) -> int: [ <~ (x + 17) % 1000003 ]
+
+func step_kind(n: int) -> int: [
+    switch n % 4: [
+        case 0: [ <~ 3 ]
+        case 1: [ <~ 7 ]
+        case 2: [ <~ 11 ]
+        else: [ <~ 13 ]
+    ]
+]
+
+func weighted(n: int) -> int: [ <~ (n * n + n * 3 + 5) % 997 ]
+
+letx acc: 0
+letx fb: 0
+letx primes: 0
+letx pals: 0
+letx i: 0
+cycle while i <| 300: [
+    acc = mix(acc, i)
+    acc = (acc + clampv(i * 7 - 100, 0, 500)) % 1000003
+    if classify(i) == "fizzbuzz": [ fb = fb + 1 ]
+    acc = (acc + collatz((i % 50) + 1)) % 1000003
+    acc = (acc + gcd((i % 97) + 1, 48)) % 1000003
+    acc = (acc + lcm((i % 23) + 1, 6)) % 1000003
+    if is_prime((i % 60) + 1): [ primes = primes + 1 ]
+    acc = (acc + sum_sq(i % 30)) % 1000003
+    acc = (acc + digit_sum(i * 13 + 7)) % 1000003
+    acc = (acc + rev_num(i * 17 + 3)) % 1000003
+    acc = (acc + fact(i % 12)) % 1000003
+    acc = (acc + fib(i % 20)) % 1000003
+    acc = (acc + tri(i % 40)) % 1000003
+    if is_pal(i * 37 + 11): [ pals = pals + 1 ]
+    acc = (acc + pow_mod((i % 11) + 2, (i % 9) + 1, 1009)) % 1000003
+    acc = mix(acc, abs_diff(i, 500))
+    acc = mix(acc, max3(i, i * 2, i + 7) - min3(i, i * 2, i + 7))
+    acc = bump(acc)
+    acc = mix(acc, step_kind(i))
+    acc = (acc + weighted(i)) % 1000003
+    i = i + 1
+]
+write(acc)
+write(fb)
+write(primes)
+write(pals)

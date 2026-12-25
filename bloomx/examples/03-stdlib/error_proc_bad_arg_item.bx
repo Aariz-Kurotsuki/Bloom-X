@@ -1,0 +1,4 @@
+// error_proc_bad_arg_item.bx — every element of the argument list must be a
+// string; a non-string element is a clean runtime error (expected-fail test).
+letx r: proc.run("echo", /["ok", 7])
+write("unreachable")

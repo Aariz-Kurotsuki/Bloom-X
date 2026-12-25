@@ -1,0 +1,150 @@
+// list.at / list.type / list.typed / walk — safe indexing, type reporting,
+// type checks, and "what comes after what" walking.
+
+// ── list.at: element or none, never an error ───────────────────────────────
+letx toks: /["1", "+", "1", "+"]
+assert(list.at(toks, 0) == "1")
+assert(list.at(toks, 3) == "+")
+assert(list.at(toks, 4) == none)
+assert(list.at(toks, -1) == "+")
+assert(list.at(toks, -9) == none)
+assert(list.at(/[], 0) == none)
+
+letx e: ""
+try: [ list.at("not a list", 0) ] catch err: [ e = err ]
+assert(e == "list.at() requires a list")
+try: [ list.at(toks, "x") ] catch err: [ e = err ]
+assert(e == "list.at() requires an integer index")
+
+// ── list.type: "empty" | shared item type | "mixed" ────────────────────────
+letx fs: /[func(x) -> any: [ <~ x * 2 ]]
+assert(list.type(fs) == "func")
+assert(list.type(/[func(x) -> any: [ <~ x ], 1]) == "mixed")
+assert(list.type(/[]) == "empty")
+assert(list.type(/[1, 2, 3]) == "int")
+assert(list.type(/[1.5, 2.0]) == "float")
+assert(list.type(/["a", "b"]) == "str")
+assert(list.type(/[true, false]) == "bool")
+assert(list.type(/[1, 2.5]) == "mixed")
+assert(list.type(/[1, "+"]) == "mixed")
+assert(list.type(/[/[1], /[2]]) == "list")
+assert(list.type(/[#{ "k": 1 }]) == "map")
+try: [ list.type("nope") ] catch err: [ e = err ]
+assert(e == "list.type() requires a list")
+
+// ── list.typed: declare the type, get a clear error when it does not match ─
+assert(list.typed(/[1, 2], "int") == /[1, 2])
+assert(list.typed(/[], "int") == /[])
+assert(list.typed(/[1, 2.5], "any") == /[1, 2.5])
+assert(list.typed(/[1, 2.5], "mixed") == /[1, 2.5])
+assert(list.typed(/[1, 2], "int") == /[1, 2])
+
+try: [ list.typed(/[1, "x"], "int") ] catch err: [ e = err ]
+assert(e == "list.typed(): expected int, got str at index 1")
+try: [ list.typed(/[1, 2], "mixed") ] catch err: [ e = err ]
+assert(e == "list.typed(): expected mixed, got int at index 0")
+try: [ list.typed(/[1, 2], "float") ] catch err: [ e = err ]
+assert(e == "list.typed(): expected float, got int at index 0")
+try: [ list.typed(/[1], "nope") ] catch err: [ e = err ]
+assert(str.has(e, "unknown type name 'nope'"))
+
+// a list of functions is type "func" and can be declared as such
+letx fgot: list.typed(fs, "func")
+assert(list.type(fgot) == "func")
+letx ff: fgot[0]
+assert(ff(3) == 6)
+try: [ list.typed(/[1], "func") ] catch err: [ e = err ]
+assert(e == "list.typed(): expected func, got int at index 0")
+try: [ list.typed("x", "int") ] catch err: [ e = err ]
+assert(e == "list.typed() requires a list")
+try: [ list.typed(/[1], 5) ] catch err: [ e = err ]
+assert(e == "list.typed() requires a type name string")
+
+// ── walk(lst, f): f(cur, next, i); next is none on the last item ───────────
+letx seen: /[]
+letx last_idx: -1
+walk(toks, func(cur, nxt, i): [
+    letx after: "end"
+    if nxt != none: [ after = nxt ]
+    list.push(seen, str.from(i) + ":" + cur + "|" + after)
+    if nxt == none: [ last_idx = i ]
+])
+assert(seen == /["0:1|+", "1:+|1", "2:1|+", "3:+|end"])
+assert(last_idx == 3)
+
+// the calculator case: operator with nothing after it
+letx bad: false
+walk(/["1", "+", "1", "+"], func(cur, nxt, i): [
+    if cur == "+" and nxt == none: [ bad = true ]
+])
+assert(bad)
+
+letx empty_calls: 0
+walk(/[], func(cur, nxt, i): [ empty_calls = empty_calls + 1 ])
+assert(empty_calls == 0)
+
+// guard errors (assert messages carry the condition values too, so use str.has)
+letx we: ""
+try: [ walk("abc", func(a, b, c): [ <~ none ]) ] catch err: [ we = err ]
+assert(str.has(we, "walk() requires a list"))
+try: [ walk(/[1], 5) ] catch err: [ we = err ]
+assert(str.has(we, "walk() requires a function"))
+try: [ walk(/[], 5) ] catch err: [ we = err ]
+assert(str.has(we, "walk() requires a function"))
+
+// mutating cur/nxt in the callback leaves the caller's list alone
+letx rows: /[/[1], /[2]]
+walk(rows, func(cur, nxt, i): [
+    list.push(cur, 99)
+    if nxt != none: [ list.push(nxt, 77) ]
+])
+assert(rows == /[/[1], /[2]])
+
+// list.at inside a hot loop (native loop-JIT path when the list has one
+// element type; out-of-range indices return none, negative indices count
+// from the end)
+func sum_at(lst: list, n: int, off: int) -> int: [
+    letx s: 0
+    letx i: 0
+    cycle while i <| n: [
+        letx v: list.at(lst, i % 8 + off)
+        if v != none: [ s = s + v ]
+        i = i + 1
+    ]
+    <~ s
+]
+letx small8: /[0, 1, 2, 3, 4, 5, 6, 7]
+letx smallf: /[0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0]
+assert(sum_at(small8, 1000, 0) == 3500)        // 125 cycles of 0..7 (sum 28)
+assert(sum_at(small8, 100, 8) == 0)             // every index (8..15) is out of range
+assert(sum_at(small8, 100, 0 - 8) == 342)       // negative indices count from the end: 12*28 + 6
+assert(sum_at(small8, 136, 0 - 12) == 102)      // 17 cycles: 5 OOB (-12..-8) + 3 valid (sum 6)
+letx fs: func(lst: list, n: int) -> float: [
+    letx s: 0.0
+    letx i: 0
+    cycle while i <| n: [
+        letx v: list.at(lst, i % 8)
+        if v != none: [ s = s + v ]
+        i = i + 1
+    ]
+    <~ s
+]
+assert(fs(smallf, 1000) == 2250.0)              // 125 cycles of 0.5..4.0 (sum 18)
+// a list.push next to list.at in the same loop must not double-push
+letx pushed: /[]
+func mixed_loop(lst: list, n: int) -> int: [
+    letx s: 0
+    letx i: 0
+    cycle while i <| n: [
+        list.push(pushed, i)
+        letx v: list.at(lst, i % 9)
+        if v != none: [ s = s + v ]
+        i = i + 1
+    ]
+    <~ s
+]
+assert(mixed_loop(small8, 90) == 280)           // 10 cycles: 8 valid (sum 28) + 1 OOB
+assert(list.len(pushed) == 90)
+assert(pushed[0] == 0 and pushed[89] == 89)
+
+write("list.at / list.type / list.typed / walk: all checks passed")

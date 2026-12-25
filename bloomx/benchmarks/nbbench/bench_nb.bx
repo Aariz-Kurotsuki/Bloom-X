@@ -1,0 +1,10 @@
+letx i: 0
+letx a: 0
+letx f: 0.0
+cycle 2000000: [
+    i = i + 1
+    a = a + abs(i - 1000000) + num.round(i % 17 + 0.5) + floor(i % 13 + 0.25)
+    f = f + sqrt(i) + abs(-i * 0.5)
+    if i % 16 == 0: [ f = f + pow(1.5, 2) ]
+]
+write(a, f, i)

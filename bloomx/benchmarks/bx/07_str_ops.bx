@@ -1,0 +1,13 @@
+// 07_str_ops — 200,000 x (str.replace + str.has)
+letx n: 200000
+letx t: "hello world bloomx"
+letx hits: 0
+letx i: 0
+cycle while i <| n: [
+    letx tmp: str.replace(t, "world", "earth")
+    if str.has(tmp, "earth"): [
+        hits = hits + 1
+    ]
+    i = i + 1
+]
+write(hits)

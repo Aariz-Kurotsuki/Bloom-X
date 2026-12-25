@@ -1,0 +1,18 @@
+resonate "stdlib/math.bx"
+func imax(a: int, b: int) -> int: [
+    if a |> b: [ <~ a ]
+    <~ b
+]
+func imin(a: int, b: int) -> int: [
+    if a <| b: [ <~ a ]
+    <~ b
+]
+letx i: 0
+letx s: 0
+letx f: 0.0
+cycle 2000000: [
+    i = i + 1
+    s = s + imax(i, 1000000) + imin(i * 2, 1500000)
+    f = f + max(float(i) * 0.5, 100000.0) + min(float(i), 250000.0) + sq(1.5) + clamp(float(i) * 0.25, 0.0, 100000.0)
+]
+write(s, f, i)

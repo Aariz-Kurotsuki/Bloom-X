@@ -1,0 +1,84 @@
+// gfx_play.bx — interactive demo: external C libraries doing the work.
+//
+//   window, input events, pixels  ->  SDL2 via shim/libbxgfx.so  (FFI)
+//   moving shapes / pulsing size  ->  C libm sin()/cos()        (FFI)
+//   time                          ->  io.time()
+//   BloomX                        ->  just the loop that glues them
+//
+// Controls: hold left mouse button and move to paint; Space clears the
+// canvas; Esc or the window close button quits.
+//
+// Build the shim first:   make -C shim
+// Run from bloomx dir:    ./bloomx examples/06-ffi/gfx_play.bx
+resonate "gfx_bridge.bx"
+resonate "libm_bridge.bx"
+
+letx win: create_window(640, 480, "BloomX + SDL2 + libm — drag to paint, Space clears, Esc quits")
+if win == none: [
+    write("could not create window (is SDL2 available and shim built?)")
+    exit(1)
+]
+
+letx bg: 1054752            // 0x101820
+letx running: true
+letx down: false
+letx kind: 0
+letx a: 0
+letx b: 0
+letx strokes: /[ ]         // each entry is /[x, y, colour]
+
+clear(win, bg)
+present(win)
+
+cycle while running: [
+    // drain every pending SDL event from the shim
+    cycle while poll_event(win, &kind, &a, &b) == 1: [
+        if kind == 6: [ running = false ]                    // close
+        if kind == 1: [
+            if a == 27: [ running = false ]                  // Esc
+            if a == 32: [ strokes = /[ ] ]                   // Space clears
+        ]
+        if kind == 4: [
+            down = true
+            if list.len(strokes) <| 3000: [
+                letx pt: /[ a, b, 16763955 ]                 // 0xFFCC33
+                (pt) :> strokes
+            ]
+        ]
+        if kind == 5: [ down = false ]
+        if kind == 3: [
+            if down: [
+                if list.len(strokes) <| 3000: [
+                    letx pt: /[ a, b, 16763955 ]
+                    (pt) :> strokes
+                ]
+            ]
+        ]
+    ]
+
+    // animate with C libm trig, driven by wall-clock time
+    letx t: io.time() * 1.7
+    letx cx: 320 + num.int(cos(t) * 230.0)
+    letx cy: 240 + num.int(sin(t * 1.3) * 160.0)
+    letx cx2: 320 - num.int(cos(t) * 230.0)
+    letx cy2: 240 - num.int(sin(t * 1.3) * 160.0)
+    letx size: 26 + num.int(sin(t * 4.0) * 12.0)
+
+    // redraw canvas from the stored stroke list
+    clear(win, bg)
+    cycle each p in strokes: [
+        fill_rect(win, p[0] - 2, p[1] - 2, 5, 5, p[2])
+    ]
+
+    // two orbiting shapes (positions from libm), centre cross from shim
+    fill_rect(win, cx - size, cy - size, size * 2, size * 2, 43690)   // 0x00AAAA
+    fill_rect(win, cx2 - 14, cy2 - 14, 28, 28, 16755200)                  // 0xFFAA00
+    fill_rect(win, 320 - 1, 0, 2, 480, 4210752)                           // 0x404040
+    fill_rect(win, 0, 240 - 1, 640, 2, 4210752)
+    present(win)
+
+    sys.sleep(16)
+]
+
+destroy_window(win)
+write("closed")

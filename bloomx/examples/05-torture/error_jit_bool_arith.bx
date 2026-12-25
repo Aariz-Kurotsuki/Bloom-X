@@ -1,0 +1,6 @@
+// JIT A4 — bool used in arithmetic: the VM's error text and line must be
+// reported identically on the native path.
+letx a: 1
+letx b: 2
+letx x: (a <| b) + 1
+write(str(x))

@@ -1,0 +1,8 @@
+// error_undeclared_try.bx — expected-fail: both the try body and the catch
+// body are compiled under the same declare-before-use rule.
+write("EXECUTED")
+try: [
+    write("in try")
+] catch e: [
+    write(missing_in_catch)
+]

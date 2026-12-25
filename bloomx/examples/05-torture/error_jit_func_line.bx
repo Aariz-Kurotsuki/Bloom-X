@@ -1,0 +1,10 @@
+// error_jit_func_line.bx — expected-fail: integer overflow on the second
+// `<~` path of a multi-line native body, after an earlier early return was
+// not taken; the reported line:column must be the failing node's.
+func pick(a: int) -> int: [
+    if a <| 0: [ <~ -a ]
+    letx big: 9223372036854775807
+    <~ big + a
+]
+write("before")
+write("unreachable", pick(5))

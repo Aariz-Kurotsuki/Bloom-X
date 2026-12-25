@@ -1,0 +1,63 @@
+// tools/procbench/bench_proc.bx — BloomX driver for the cross-language
+// subprocess benchmark (see tools/procbench/run.sh).
+//
+// Usage: bloomx bench_proc.bx <iters> <cat_iters> <bigfile> <bigfile_bytes>
+//
+// Measures the full cost of one proc.run() call — spawn, wait, capture stdout
+// and stderr, build the result map — for three workloads:
+//   SPAWN  proc.run("/bin/true", [])
+//   ECHO   proc.run("/bin/echo", ["hello"])      stdout checked
+//   CAT    proc.run("/bin/cat", [bigfile])       1 MiB stdout checked
+// Prints one machine-readable line per workload:
+//   SPAWN <n> <seconds>
+//   ECHO <n> <seconds>
+//   CAT <n> <bytes> <seconds>
+
+letx a: sys.args()
+letx iters: num.int(a[0])
+letx citers: num.int(a[1])
+letx big: a[2]
+letx want: num.int(a[3])
+
+func bench_spawn(n: int) -> float: [
+    letx i: 0
+    letx t0: time()
+    cycle while i <| n: [
+        letx r: proc.run("/bin/true", /[])
+        if r["exit_code"] != 0: [ exit(2) ]
+        i = i + 1
+    ]
+    <~ time() - t0
+]
+
+func bench_echo(n: int) -> float: [
+    letx i: 0
+    letx t0: time()
+    cycle while i <| n: [
+        letx r: proc.run("/bin/echo", /["hello"])
+        if r["exit_code"] != 0 or r["stdout"] != "hello\n" or r["stderr"] != "": [ exit(3) ]
+        i = i + 1
+    ]
+    <~ time() - t0
+]
+
+func bench_cat(n: int, bytes: int) -> float: [
+    letx i: 0
+    letx t0: time()
+    cycle while i <| n: [
+        letx r: proc.run("/bin/cat", /[big])
+        if r["exit_code"] != 0 or str.bytes(r["stdout"]) != bytes or str.bytes(r["stderr"]) != 0: [ exit(4) ]
+        i = i + 1
+    ]
+    <~ time() - t0
+]
+
+// Warm-up: JIT tiers, page cache, first-call costs — not timed.
+proc.run("/bin/true", /[])
+proc.run("/bin/echo", /["hello"])
+letx w: proc.run("/bin/cat", /[big])
+if w["exit_code"] != 0 or str.bytes(w["stdout"]) != want: [ exit(5) ]
+
+write("SPAWN " + str(iters) + " " + str(bench_spawn(iters)))
+write("ECHO " + str(iters) + " " + str(bench_echo(iters)))
+write("CAT " + str(citers) + " " + str(want) + " " + str(bench_cat(citers, want)))

@@ -1,0 +1,26 @@
+// stdlib/json.bx — thin wrappers around the built-in JSON engine.
+//
+// The real work is done by the built-ins json.parse(text [, strict]) and
+// json.stringify(value) (scalar C99 parser/stringifier in src/json.c).  These
+// aliases are merged into the caller's scope by `resonate json`, so existing
+// code that expects json_parse/json_stringify keeps working.
+//
+// Duplicate keys: json.parse() keeps every occurrence under
+// "~bx_json_dup_<n>_<key>" keys and prints a warning; pass true as the second
+// argument (json_parse_strict) to raise a catchable error instead.
+
+func json_parse(text: str) -> any: [
+    <~ json.parse(text)
+]
+
+func json_parse_strict(text: str) -> any: [
+    <~ json.parse(text, true)
+]
+
+func json_stringify(value: any) -> str: [
+    <~ json.stringify(value)
+]
+
+func json_roundtrip(value: any) -> any: [
+    <~ json.parse(json.stringify(value))
+]

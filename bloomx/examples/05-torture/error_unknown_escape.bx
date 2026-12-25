@@ -1,0 +1,2 @@
+// error_unknown_escape.bx — an unknown string escape must be a lexer error
+write("bad \q escape")

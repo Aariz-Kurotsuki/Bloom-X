@@ -1,0 +1,69 @@
+// test_jit_loop_capture_write.bx — regression: a native loop whose body
+// assigns a global that one of its native callees captures must decline to
+// the VM.  The M4 capture snapshot is filled once per native loop entry
+// (jit_loop_runner.c / bx_call_graph_fill_captures), so a callee reading a
+// global the loop body rewrites would otherwise see the loop-entry value
+// for the rest of the loop while the VM sees every update:
+//   letx jit gb=2; loop gb=gb+1 twice; rec(3) in the loop read gb=2 both
+//   times in the JIT build, gb=3 then gb=4 in the VM (1007 vs 1307).
+// The fix (jit_callgraph.c: loop_writes_graph_capture) declines the loop
+// when any non-local JOP_ASSIGN target is a capture of any call-graph node.
+// The second loop is the negative control: it assigns a global no callee
+// captures, stays native, and must give the VM's answer.
+
+letx gb: 2
+
+func rec(n: int) -> int: [
+    if n <= 0: [ <~ 0 ]
+    <~ n + rec(n - 1) + gb
+]
+
+func via(n: int) -> int: [
+    <~ rec(n) + gb
+]
+
+// direct capture: rec reads gb, the loop body writes gb
+letx acc: 0
+letx c: 0
+cycle while c <| 3: [
+    gb = gb + 1
+    acc = acc + rec(3) * 100 + gb
+    c = c + 1
+]
+
+// transitive capture: via -> rec, both read gb, the loop writes gb
+letx acc2: 0
+letx d: 0
+cycle while d <| 2: [
+    gb = gb + 2
+    acc2 = acc2 + via(2)
+    d = d + 1
+]
+
+// negative control: the callee has no captures, the loop still writes a
+// global (other), so this loop keeps running natively
+letx other: 1
+func dbl(x: int) -> int: [ <~ x * 2 ]
+letx s: 0
+letx i: 0
+cycle while i <| 5: [
+    other = other + i
+    s = s + dbl(i)
+    i = i + 1
+]
+
+write("loop_capture_write", acc, acc2, gb, rec(3), s, other)
+
+// self-check (the VM's answers, recorded when the regression was found)
+letx ok: acc == 5412
+if acc2 != 54: [ ok = false ]
+if gb != 9: [ ok = false ]
+if rec(3) != 33: [ ok = false ]
+if s != 20: [ ok = false ]
+if other != 11: [ ok = false ]
+if ok: [
+    write("PASS loop_capture_write")
+] else: [
+    write("FAIL loop_capture_write")
+    exit(1)
+]

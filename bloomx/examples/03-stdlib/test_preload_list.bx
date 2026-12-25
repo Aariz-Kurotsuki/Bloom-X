@@ -1,0 +1,37 @@
+// The 13 list helpers load lazily (on first use) in every script and module
+// and in -e / REPL: no `resonate list` needed. A repeated `resonate list` is
+// a no-op, and a conflicting plain `resonate` fails cleanly without a partial
+// merge.
+
+letx nums: /[1, 2, 3, 4]
+assert(sum(nums) == 10)
+assert(range(1, 4) == /[1, 2, 3])
+assert(has_deep(/[1, /[2, 3]], /[2, 3]))
+assert(map(nums, func(x) -> any: [ <~ x * 2 ]) == /[2, 4, 6, 8])
+assert(filter(nums, func(x) -> any: [ <~ x % 2 == 0 ]) == /[2, 4])
+assert(reduce(nums, func(a, b) -> any: [ <~ a + b ], 0) == 10)
+assert(any(nums, func(x) -> any: [ <~ x |> 3 ]))
+assert(all(nums, func(x) -> any: [ <~ x |> 0 ]))
+assert(min_val(nums) == 1)
+assert(max_val(nums) == 4)
+assert(zip(/[1, 2], /["a", "b"]) == /[/[1, "a"], /[2, "b"]])
+assert(flatten(/[1, /[2, /[3]]]) == /[1, 2, /[3]])
+assert(reverse(nums) == /[4, 3, 2, 1])
+
+// a second `resonate list` (same definitions) is accepted as a no-op
+resonate list
+assert(sum(nums) == 10)
+
+// io.sleep(seconds) vs time.sleep(ms): a catchable conflict, and nothing from
+// the failing module is written into the scope
+resonate io
+letx conflict: ""
+try: [ resonate time ] catch e: [ conflict = e ]
+assert(str.has(conflict, "resonate conflict"))
+assert(str.has(conflict, "'sleep'"))
+
+letx missing: ""
+try: [ now() ] catch e: [ missing = e ]
+assert(str.has(missing, "undefined variable"))
+
+write("preloaded list helpers ok")

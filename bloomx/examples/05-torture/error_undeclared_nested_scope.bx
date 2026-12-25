@@ -1,0 +1,8 @@
+// error_undeclared_nested_scope.bx — expected-fail: using a name in a
+// nested scope before the outer scope declares it is still an error.
+write("EXECUTED")
+letx flag: true
+if flag: [
+    write(outer_name)
+]
+letx outer_name: 5

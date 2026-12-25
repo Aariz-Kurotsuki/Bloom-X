@@ -1,0 +1,105 @@
+// tools/netbench/bench_net.bx — BloomX driver for the cross-language TCP
+// benchmark (see tools/netbench/run.sh).  Uses the real net.* framed layer.
+//
+// Usage:
+//   bloomx bench_net.bx server <port>
+//   bloomx bench_net.bx client <port> <bytes> <rounds>
+resonate net
+
+letx args: sys.args()
+letx mode: args[0]
+letx port: num.int(args[1])
+
+if mode == "server": [
+    letx srv: net.bind("127.0.0.1", port)
+    net.listen(srv, 1)
+    net.settimeout(srv, 60)
+    letx acc: net.accept(srv)
+    net.settimeout(acc, 120)
+
+    // Phase 1: count a byte stream until the end marker arrives, then ACK.
+    // The client's net.send() calls queue PACKAGE frames (no per-package
+    // ACKs); each net.recv() returns the next contiguous user bytes, and its
+    // tail pump answers the client's DONE + PACKAGE_LIST with TRANSFER_OK.
+    letx total: 0
+    cycle while true: [
+        letx part: net.recv(acc, 65536)
+        if type(part) != "str": [ break ]
+        if str.len(part) == 0: [ break ]
+        total = total + str.len(part)
+        if part == "K": [ break ]
+    ]
+    net.flush(acc)
+    net.send(acc, "K")
+    net.flush(acc)
+
+    // Phase 2: echo every message back unchanged until the client says "Q".
+    cycle while true: [
+        letx msg: net.recv(acc, 4096)
+        if type(msg) != "str": [ break ]
+        if str.len(msg) == 0: [ continue ]
+        net.send(acc, msg)
+        net.flush(acc)
+        if msg == "Q": [ break ]
+    ]
+    net.close(acc)
+    net.close(srv)
+    write("server done", total)
+] else: [
+    letx nbytes: num.int(args[2])
+    letx rounds: num.int(args[3])
+
+    letx cli: net.connect("127.0.0.1", port)
+    net.settimeout(cli, 120)
+    net.flush(cli)
+    assert(net.chunk(cli) == 65536)
+
+    // Phase 1: stream nbytes in 64 KiB writes using the negotiated chunk size.
+    // net.send() only queues packages; the single net.flush() at the end sends
+    // DONE + PACKAGE_LIST and waits for the server's TRANSFER_OK.
+    letx blk: str.repeat("0123456789abcdef", 4096)  // 65536 bytes
+    letx t0: time()
+    letx sent: 0
+    cycle while sent <| nbytes: [
+        net.send(cli, blk)
+        sent = sent + 65536
+    ]
+    net.send(cli, "K")
+    net.flush(cli)
+    // wait for the server's ACK ("K") — it arrives as DATA
+    letx ack: ""
+    cycle while ack != "K": [
+        ack = ack + net.recv(cli, 10)
+    ]
+    letx t1: time()
+    write("THROUGHPUT", nbytes, t1 - t0)
+
+    // Phase 2: request/response round trips on the same connection.  Each
+    // 64-byte message fits one package, so flush() uses the SINGLE fast path
+    // (DONE with the SINGLE flag, no PACKAGE_LIST) and the server echoes it
+    // the same way.
+    letx msg: "ping " + str.repeat("x", 59)         // 64 bytes
+    letx t2: time()
+    letx i: 0
+    cycle while i <| rounds: [
+        net.send(cli, msg)
+        net.flush(cli)
+        letx r: net.recv(cli, 64)
+        if type(r) != "str": [ break ]
+        if str.len(r) == 0: [ break ]
+        i = i + 1
+    ]
+    letx t3: time()
+    write("LATENCY", i, t3 - t2)
+
+    net.send(cli, "Q")
+    net.flush(cli)
+    // Consume the server's echoed "Q" and give its transfer a moment to be
+    // confirmed (the echo's DONE arrives right after the message), so the
+    // server's flush() finishes cleanly before the connection closes.
+    letx qecho: net.recv(cli, 10)
+    net.settimeout(cli, 0.5)
+    letx qtail: net.recv(cli, 1)
+    net.close(cli)
+    write("client done")
+]

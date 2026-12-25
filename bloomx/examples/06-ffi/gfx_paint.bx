@@ -1,0 +1,48 @@
+// gfx_paint.bx — interactive mouse painter using the SDL2 graphics shim.
+// Hold the left mouse button and move to paint; Esc or the window close
+// button quits.  Needs a real display (not SDL_VIDEODRIVER=dummy).
+//
+// Build the shim first:   make -C shim
+// Run from bloomx dir:    ./bloomx examples/06-ffi/gfx_paint.bx
+resonate "gfx_bridge.bx"
+
+letx win: create_window(640, 480, "BloomX paint — Esc or close to quit")
+if win == none: [
+    write("could not create window (is SDL2 available and shim built?)")
+    exit(1)
+]
+clear(win, 0)
+present(win)
+
+letx running: true
+letx down: false
+letx kind: 0
+letx a: 0
+letx b: 0
+
+cycle while running: [
+    letx painted: false
+    cycle while poll_event(win, &kind, &a, &b) == 1: [
+        if kind == 6: [ running = false ]
+        if kind == 1: [
+            if a == 27: [ running = false ]
+        ]
+        if kind == 4: [
+            down = true
+            fill_rect(win, a - 4, b - 4, 8, 8, 16763955)  // 0xFFCC33
+            painted = true
+        ]
+        if kind == 5: [ down = false ]
+        if kind == 3: [
+            if down: [
+                fill_rect(win, a - 4, b - 4, 8, 8, 16763955)  // 0xFFCC33
+                painted = true
+            ]
+        ]
+    ]
+    if painted: [ present(win) ]
+    sys.sleep(16)
+]
+
+destroy_window(win)
+write("closed")

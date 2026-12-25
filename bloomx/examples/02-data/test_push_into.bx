@@ -1,0 +1,35 @@
+// test_push_into.bx — ':>' smart push: append, insert at (index, value),
+// and map key-value set ("key", value).
+
+letx l: /[1, 2, 3]
+(4) :> l
+assert(l == /[1, 2, 3, 4])
+
+// Two-argument list form is (index, value), like maps' (key, value)
+(0, 99) :> l
+assert(l == /[99, 1, 2, 3, 4])
+(2, 7) :> l
+assert(l == /[99, 1, 7, 2, 3, 4])
+(-1, 8) :> l
+assert(l == /[99, 1, 7, 2, 3, 8, 4])
+
+// index == len appends; out of range is a catchable error
+letx n: list.len(l)
+(n, 5) :> l
+assert(list.last(l) == 5)
+letx caught: ""
+try: [ (999, 0) :> l ] catch e: [ caught = e ]
+assert(str.has(caught, "out of range"))
+
+// map form stays ("key", value)
+letx m: #{}
+("name", "Kuro") :> m
+("n", 3) :> m
+assert(m["name"] == "Kuro")
+assert(m["n"] == 3)
+
+// map single value form sets none
+("flag") :> m
+assert(m["flag"] == none)
+
+write("push_into ok")

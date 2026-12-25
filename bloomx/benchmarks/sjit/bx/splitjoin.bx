@@ -1,0 +1,10 @@
+func rejoin(s, d) -> str: [
+    <~ str.join(str.split(s, d), "|")
+]
+letx i: 0
+letx acc: 0
+cycle while i <| 80000: [
+    acc = acc + str.len(rejoin("a,b,c,d,e", ","))
+    i = i + 1
+]
+write(acc)

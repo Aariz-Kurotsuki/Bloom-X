@@ -1,0 +1,82 @@
+// SJIT Stage 1 torture: string functions (no loops inside SJIT-owned
+// functions; loop kernels stay on the VM/JIT path in Stage 1).
+func greet(name) -> str: [
+    letx out: "Hello, "
+    out = out + str.upper(name)
+    if str.len(name) |> 3: [
+        out = out + "!"
+    ]
+    <~ out
+]
+func shout(s) -> str: [ <~ str.upper(str.trim(s)) + str.lower(s) ]
+func cmp_lt(a, b) -> bool: [ <~ a <| b ]
+func cmp_ge(a, b) -> bool: [ <~ a >= b ]
+func eq3(a, b, c) -> bool: [ <~ (a == b) == (b == c) ]
+func noteq(a, b) -> bool: [ <~ a != b ]
+func conv(i, f, b) -> str: [ <~ str.from(i) + "/" + str.from(f) + "/" + str.from(b) ]
+func starts(s, p) -> bool: [ <~ str.starts_with(s, p) ]
+func ends(s, p) -> bool: [ <~ str.ends_with(s, p) ]
+func has(s, p) -> bool: [ <~ str.has(s, p) ]
+func find(s, p) -> int: [ <~ str.index(s, p) ]
+func rep(s, n) -> str: [ <~ str.repeat(s, n) ]
+func rejoin(s, d) -> str: [ <~ str.join(str.split(s, d), "|") ]
+func nested(s) -> str: [
+    if str.has(s, ","): [
+        <~ str.upper(str.join(str.split(s, ","), "+"))
+    ] elif str.has(s, ":"): [
+        <~ str.lower(s)
+    ] else: [
+        <~ str.trim(s)
+    ]
+]
+func pick(b) -> str: [
+    if b == true: [
+        <~ "yes"
+    ]
+    <~ "no"
+]
+func pick2(b) -> str: [
+    if b != true: [
+        <~ "not-yet"
+    ] else: [
+        <~ "done"
+    ]
+]
+
+write(greet("al"))
+write(greet("alice"))
+write(shout("  MiXeD  "))
+write(cmp_lt("abc", "abd"))
+write(cmp_lt("abd", "abc"))
+write(cmp_ge("same", "same"))
+write(eq3("x", "x", "x"))
+write(eq3("x", "x", "y"))
+write(noteq("a", "b"))
+write(noteq("a", "a"))
+write(conv(42, 1.5, true))
+write(conv(-7, 0.25, false))
+write(starts("bloom-x", "bloom"))
+write(starts("bloom-x", "x"))
+write(ends("bloom-x", "-x"))
+write(has("bloom-x", "oom"))
+write(has("bloom-x", "zzz"))
+write(find("héllo", "l"))
+write(find("héllo", "z"))
+write(rep("ab", 3))
+write(rep("x", 0))
+write(rejoin("a,b,,c", ","))
+write(nested("a,b,c"))
+write(nested("A:B"))
+write(nested("  pad  "))
+write(pick(true))
+write(pick(false))
+write(pick2(true))
+write(pick2(false))
+write(str.len(greet("alice")))
+write(str.len(conv(1, 2.0, true)))
+
+// Caught runtime errors take the native error path and must match the VM.
+try: [ write(rep("ab", -1)) ] catch e: [ write("e1: " + str.from(e)) ]
+try: [ write(rep("ab", 50000000)) ] catch e: [ write("e2: " + str.from(e)) ]
+try: [ write(rep("", 1000000)) ] catch e: [ write("unexpected") ]
+write("done")

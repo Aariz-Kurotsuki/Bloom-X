@@ -1,0 +1,15 @@
+// 15_dispatch — 1,000,000 indirect calls through a map of functions
+func f0(x: int) -> int: [ <~ x + 1 ]
+func f1(x: int) -> int: [ <~ x * 2 ]
+func f2(x: int) -> int: [ <~ x + 7 ]
+letx table: #{"a": f0, "b": f1, "c": f2}
+letx keys: "abc"
+letx n: 1000000
+letx acc: 1
+letx i: 0
+cycle while i <| n: [
+    letx fn: table[str.char(keys, i % 3)]
+    acc = fn(acc % 1009) % 1000003
+    i = i + 1
+]
+write(acc)

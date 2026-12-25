@@ -1,0 +1,3 @@
+// error_int_literal_range.bx — expected-fail: integer literal outside 64-bit range
+letx big: 9223372036854775808
+write(big)

@@ -1,0 +1,90 @@
+// test_jit_truthy_cond.bx — JIT A4 (item 7): non-numeric truthiness in an
+// `if`/`elif` condition.  A condition that is only tested for truthiness may
+// be a string local (the catch variable of a try/catch inside a loop or
+// function body) or a list variable / list parameter; the native code
+// applies the VM's value_truthy rules (string non-empty, list len > 0) and
+// `not` of either.  Every other use of those values (comparisons, str(),
+// numeric arithmetic, expression statements) still declines the site to the
+// VM.  Output must match the pure VM (BLOOMX_JIT_FASTPATH=0) and the stats
+// below must show these sites running natively.
+
+// catch variable in `if`/`if not` inside a native loop (always non-empty)
+letx i: 0
+letx s: 0
+cycle while i <| 3: [
+    i = i + 1
+    try: [
+        s = s + 10 / (i - 2)
+    ] catch e: [
+        if e: [ s = s + 100 ] else: [ s = s + 1 ]
+        if not e: [ s = s + 1000 ]
+    ]
+]
+write("catch_truthy", str(s))
+
+// list variable truthiness in a native loop (non-empty list)
+letx xs: /[4, 5]
+letx k: 0
+letx t: 0
+cycle while k <| 2: [
+    k = k + 1
+    if xs: [ t = t + xs[0] ] else: [ t = t + 99 ]
+    if not xs: [ t = t + 1000 ]
+    if xs: [ t = t + 1 ] elif k == 9: [ t = t + 500 ] else: [ t = t + 7 ]
+]
+write("loop_list", str(t))
+
+// empty list: the loop declines and the VM evaluates the same conditions
+letx le: /[]
+letx m: 0
+letx u: 0
+cycle while m <| 2: [
+    m = m + 1
+    if le: [ u = u + 1 ] else: [ u = u + 10 ]
+    if not le: [ u = u + 100 ]
+]
+write("empty_list", str(u))
+
+// list parameter truthiness in a native function body, incl. a cycle N
+func fl(lp: list, n: int) -> int: [
+    letx r: 0
+    if lp: [ r = r + 1 ] else: [ r = r + 50 ]
+    if not lp: [ r = r + 100 ]
+    cycle n: [ if lp: [ r = r + lp[0] ] else: [ r = r + 7 ] ]
+    <~ r
+]
+letx a: /[4, 5]
+letx b: /[]
+write("func_list", str(fl(a, 2)) + " " + str(fl(b, 2)))
+
+// a float list parameter uses the same len > 0 test
+func ff(lp: list) -> int: [
+    letx r: 0
+    if lp: [ r = r + 3 ]
+    if not lp: [ r = r + 70 ]
+    <~ r
+]
+letx fl_: /[1.5, 2.5]
+write("func_flist", str(ff(fl_)))
+
+// a string/list comparison is not a truthiness test: the loop declines
+letx q: 0
+letx w: 0
+cycle while q <| 2: [
+    q = q + 1
+    try: [
+        w = w + 1 / (q - 1)
+    ] catch e: [
+        if e == "x": [ w = w + 100 ] else: [ w = w + 5 ]
+    ]
+]
+write("str_cmp_decl", str(w))
+
+// `not not` and an else branch on a list in a function body
+func fn2(lp: list) -> int: [
+    letx r: 0
+    if not not lp: [ r = r + 2 ]
+    if lp: [ r = r + 1 ] else: [ r = r + 20 ]
+    <~ r
+]
+write("notnot", str(fn2(a)))

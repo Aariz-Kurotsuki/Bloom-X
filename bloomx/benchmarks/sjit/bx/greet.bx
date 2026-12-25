@@ -1,0 +1,15 @@
+func greet(name) -> str: [
+    letx out: "Hello, "
+    out = out + str.upper(name)
+    if str.len(name) |> 3: [
+        out = out + "!"
+    ]
+    <~ out
+]
+letx i: 0
+letx acc: 0
+cycle while i <| 200000: [
+    acc = acc + str.len(greet("world"))
+    i = i + 1
+]
+write(acc)

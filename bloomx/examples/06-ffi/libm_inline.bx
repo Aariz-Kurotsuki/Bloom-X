@@ -1,0 +1,21 @@
+// libm_inline.bx — inline single-file FFI: declare C functions at the top
+// of a script and call them directly. Run: ./bloomx examples/06-ffi/libm_inline.bx
+// Safety: foreign code runs in-process. A broken or crashing C library can
+// crash BloomX (there is no process isolation); only bind libraries you trust.
+foreign "libm.so": [
+    func cos(x: float64) -> float64
+    func sin(x: float64) -> float64
+    func sqrt(x: float64) -> float64
+    func pow(x: float64, y: float64) -> float64
+]
+
+write(cos(0.0))            // 1.0
+write(sin(0.0))            // 0.0
+write(sqrt(16.0))          // 4.0
+write(pow(2.0, 10.0))      // 1024.0
+
+try: [
+    write(cos("zero"))
+] catch err: [
+    write("caught: " + err)
+]

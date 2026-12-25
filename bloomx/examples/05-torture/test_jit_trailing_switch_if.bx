@@ -1,0 +1,28 @@
+// Functions ending in a switch or if/else where every branch returns now
+// compile natively (BLOOMX_JIT_FUNC_STATS=1 shows native entries).
+
+func classify(n: int) -> int: [
+    switch n: [
+        case 0: [ <~ 10 ]
+        case 1: [ <~ 20 ]
+        else: [ <~ 30 ]
+    ]
+]
+
+func pick(flag: bool, a: int, b: int) -> int: [
+    if flag: [ <~ a ] else: [ <~ b ]
+]
+
+func sum_to(n: int) -> int: [
+    letx s: 0
+    letx i: 0
+    cycle while i <| n: [
+        s = s + i
+        i = i + 1
+    ]
+    <~ s
+]
+
+write(classify(0), classify(1), classify(2))
+write(pick(true, 1, 2), pick(false, 1, 2))
+write(sum_to(100))

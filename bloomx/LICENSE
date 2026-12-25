@@ -1,0 +1,218 @@
+Bloom-X Community License (BXL-1.0)
+
+Version 1.0 — 26 December 2026
+
+Copyright (c) 2025-2026 BloomX Project.
+
+This is a custom source-available license, not an OSI-approved open-source license.
+
+PREAMBLE
+
+This License sets out the terms under which the Work may be used, copied, modified and
+distributed. It is intended to be permissive for use, modification, internal business use,
+and development of commercial software, applications, games and services, while requiring
+the Copyright Holder's prior written permission to sell or commercially distribute the Work
+itself on a standalone basis.
+
+1. DEFINITIONS
+
+1.1 "Work" means the software project, source code, documentation, examples, standard
+library, build scripts, assets and other materials distributed under this License,
+excluding Third-Party Components.
+
+1.2 "Copyright Holder" means the copyright holder identified in the copyright notice
+accompanying the Work.
+
+1.3 "You" means any individual or legal entity exercising rights under this License.
+
+1.4 "Third-Party Components" means software, libraries, fonts, icons, tools or other
+materials included with or distributed alongside the Work that are owned by third parties
+and governed by their own licenses, as identified in the Work or its notices.
+
+1.5 "Modification" means any change to, addition to, deletion from, or translation of the
+Work.
+
+1.6 "Derivative Work" means a work that modifies, adapts, translates or extends the Work,
+or that incorporates a substantial portion of the Work's source code, in a way that would
+be a derivative work under applicable copyright law.
+
+1.7 "Application" means separate software, scripts, programs, games, services or other
+works created using the Work or designed to run on, be executed by, be compiled by or
+interoperate with the Work. An Application is not a Derivative Work merely because it is
+written in, executed by, compiled by or run using the Work.
+
+1.8 "Standalone Commercial Offering" means offering, selling, licensing, renting or
+otherwise commercially distributing the Work itself, or a Derivative Work, as a standalone
+language, runtime, interpreter, compiler, package, language distribution, developer tool,
+or product that competes with or substitutes for the Work, for a fee or other commercial
+consideration. The following are expressly NOT Standalone Commercial Offerings:
+  (a) building, using, testing, compiling, executing or distributing Applications,
+      including commercial Applications, games and services;
+  (b) selling, licensing or charging for Applications, games, services or other software
+      developed using the Work;
+  (c) integrating or bundling the Work, in whole or in part, as a component of a larger
+      paid product, application, game or service, provided the commercial offering is the
+      larger product and not the Work itself as a standalone language, runtime, package,
+      language distribution or competing product; and
+  (d) internal organisational or commercial business use of the Work.
+
+2. GRANT OF RIGHTS
+
+Subject to Your compliance with this License, the Copyright Holder grants You a
+worldwide, non-exclusive, royalty-free, revocable license to:
+
+2.1 use, copy, store, run, display and perform the Work, in whole or in part;
+
+2.2 inspect, read, study and learn from the Work and its source code;
+
+2.3 modify the Work and create Derivative Works;
+
+2.4 use the Work for personal, educational and research purposes, free of charge;
+
+2.5 use the Work for internal organisational and commercial business purposes, including
+within for-profit companies, free of charge;
+
+2.6 use the Work to build, develop, test, compile, interpret, execute, host and distribute
+Applications and other software, including commercial software, applications, games and
+services, and to charge for those Applications and services;
+
+2.7 integrate or bundle the Work, in whole or in part, as a component of a larger product,
+including a paid product, subject to Section 3; and
+
+2.8 reproduce and distribute copies of the Work and Derivative Works for non-commercial
+purposes, free of charge, subject to Sections 3 and 4.
+
+3. COMMERCIAL USE AND STANDALONE COMMERCIAL RESTRICTIONS
+
+3.1 Commercial use permitted. You may use the Work commercially as described in Sections
+1.8 and 2, including building and selling commercial software, applications, games and
+services that use the Work, and integrating or bundling the Work into a larger paid product.
+You do not need prior permission for those activities. You may charge for Your Application,
+product or service, provided the fee is for that Application, product or service and not for
+the Work itself as a Standalone Commercial Offering.
+
+3.2 Prior written permission required. You must obtain the prior written permission of the
+Copyright Holder before engaging in any Standalone Commercial Offering, including:
+  (a) selling the Work itself as a standalone product;
+  (b) selling or commercially redistributing a modified standalone version of the Work;
+  (c) commercially offering the Work itself as a standalone package, language
+      distribution, runtime, developer tool or competing product.
+
+3.3 No implied permission. Silence, failure to respond, the absence of enforcement, or a
+public statement does not grant permission under Section 3.2. Permission is valid only if
+given in writing by the Copyright Holder.
+
+3.4 How to request permission. Requests for commercial permission should be sent to the
+Copyright Holder through a contact method published in the Work's public repository (for
+example, the repository issue tracker) or any other method designated by the Copyright
+Holder in writing.
+
+3.5 Free redistribution. Non-commercial redistribution of the Work and Derivative Works is
+permitted free of charge, subject to Section 4. You may not charge a fee for a right that
+this License grants free of charge except as part of a permitted Application or larger
+product under Section 3.1, or under a separate written commercial permission.
+
+4. CONDITIONS FOR REDISTRIBUTION AND MODIFICATIONS
+
+When You distribute copies of the Work or a Derivative Work, You must:
+
+4.1 preserve all copyright notices, license notices, attribution notices and third-party
+notices, and include a copy of this License with the distribution (for example in a
+LICENSE or NOTICE file or in the product's about/license display);
+
+4.2 give clear attribution to the Copyright Holder and the project identity in the Work's
+notices, without suggesting endorsement by the Copyright Holder;
+
+4.3 identify significant modifications You made to the Work and the approximate date of
+those changes in a prominent notice (for example a CHANGES or NOTICE file, or an
+in-product about screen);
+
+4.4 not use the names, logos or trademarks of the Copyright Holder or the project to
+endorse or promote Your Derivative Work without prior written permission;
+
+4.5 comply with the licenses of all Third-Party Components included with or distributed
+alongside the Work, and not remove or alter their notices; and
+
+4.6 not impose additional terms that restrict a recipient's ability to exercise the rights
+granted by this License in the Work or a Derivative Work.
+
+5. FORKS AND OFFICIAL STATUS
+
+5.1 Independent forks and Derivative Works are permitted under this License, subject to
+Section 4.
+
+5.2 A fork or Derivative Work must not be represented as an official release of the Work
+or its project, or as being endorsed by or affiliated with the Copyright Holder or the
+official maintainer of the Work, unless You have prior written permission. You may
+accurately state that Your work is based on or derived from the Work.
+
+6. TERM AND TERMINATION
+
+6.1 This License is effective from the date You first exercise a right under it and
+continues until terminated as provided in this Section.
+
+6.2 Your rights under this License terminate automatically if You materially breach any
+term of this License and fail to cure the breach within thirty (30) days after receiving
+written notice of the breach from the Copyright Holder. A Standalone Commercial Offering
+without prior written permission is a material breach.
+
+6.3 On termination, You must stop exercising the rights granted by this License.
+Termination does not affect the rights of recipients who received copies from You in
+compliance with this License before termination, and does not release You from liability
+for breaches that occurred before termination.
+
+7. DISCLAIMER OF WARRANTY
+
+THE WORK IS PROVIDED "AS IS" AND "AS AVAILABLE", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE, TITLE, NON-INFRINGEMENT, ACCURACY AND UNINTERRUPTED OR ERROR-FREE
+OPERATION. THE COPYRIGHT HOLDER AND CONTRIBUTORS DO NOT WARRANT THAT THE WORK WILL MEET
+YOUR REQUIREMENTS OR THAT DEFECTS WILL BE CORRECTED. YOU BEAR THE ENTIRE RISK OF USING
+THE WORK. SOME JURISDICTIONS DO NOT ALLOW THE EXCLUSION OF IMPLIED WARRANTIES, SO PARTS OF
+THIS SECTION MAY NOT APPLY TO YOU.
+
+8. LIMITATION OF LIABILITY
+
+TO THE MAXIMUM EXTENT PERMITTED BY APPLICABLE LAW, IN NO EVENT SHALL THE COPYRIGHT HOLDER
+OR ANY CONTRIBUTOR BE LIABLE FOR ANY INDIRECT, INCIDENTAL, SPECIAL, CONSEQUENTIAL OR
+PUNITIVE DAMAGES, OR FOR LOSS OF PROFITS, REVENUE, DATA, GOODWILL OR BUSINESS
+INTERRUPTION, ARISING OUT OF OR RELATED TO THIS LICENSE OR THE USE OF OR INABILITY TO USE
+THE WORK, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGES. TO THE MAXIMUM EXTENT
+PERMITTED BY APPLICABLE LAW, THE TOTAL AGGREGATE LIABILITY OF THE COPYRIGHT HOLDER AND
+CONTRIBUTORS UNDER THIS LICENSE SHALL NOT EXCEED THE AMOUNT YOU PAID TO THE COPYRIGHT
+HOLDER FOR THE WORK (IF ANY) IN THE TWELVE MONTHS BEFORE THE CLAIM AROSE. NOTHING IN THIS
+LICENSE EXCLUDES LIABILITY THAT CANNOT BE EXCLUDED UNDER APPLICABLE LAW.
+
+9. GENERAL PROVISIONS
+
+9.1 This License grants copyright permissions only. It does not grant any right to use the
+Copyright Holder's names, logos or trademarks except for factual attribution under Section
+4 and as otherwise permitted in writing.
+
+9.2 If any provision of this License is held unenforceable, it shall be limited or removed
+to the minimum extent necessary, and the remaining provisions stay in force.
+
+9.3 A failure or delay in enforcing any provision of this License is not a waiver of that
+provision or any other right.
+
+9.4 You may not assign or transfer rights under this License except as part of a permitted
+transfer of the Work or a Derivative Work that complies with this License.
+
+9.5 This License is the entire agreement between You and the Copyright Holder regarding
+free use of the Work and supersedes prior discussions on the same subject. A separate
+written commercial permission governs the commercial activity it covers and prevails over
+this License to the extent of any conflict for that activity.
+
+9.6 This License is written in English. Translations are for convenience only; the English
+text governs.
+
+9.7 Third-Party Components remain governed solely by their own licenses. This License does
+not impose any term on Third-Party Components or their authors, and if a Third-Party
+Component's license conflicts with this License for that component, the Third-Party
+Component's license governs that component to the extent of the conflict.
+
+9.8 This License is a custom source-available license. It is not approved by the Open
+Source Initiative and must not be described as "open source" or "OSI-approved". There is no
+SPDX identifier for this License; do not present "BXL-1.0" as an SPDX identifier.
+
+END OF BLOOM-X COMMUNITY LICENSE (BXL-1.0)

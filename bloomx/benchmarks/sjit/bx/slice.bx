@@ -1,0 +1,12 @@
+func sl(xs, a, b) -> int: [
+    letx ys: list.slice(xs, a, b)
+    <~ ys[0] + list.len(ys)
+]
+letx xs: /[10, 20, 30, 40, 50, 60]
+letx i: 0
+letx acc: 0
+cycle while i <| 100000: [
+    acc = acc + sl(xs, 1, 5)
+    i = i + 1
+]
+write(acc)

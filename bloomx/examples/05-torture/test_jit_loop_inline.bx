@@ -1,0 +1,220 @@
+// test_jit_loop_inline.bx — JIT loop-body batch, item 9b: calls to pure
+// user functions in a native loop body are inlined (the callee's body is
+// resolved at the loop's first native entry from the function value bound in
+// the live env, so functions imported at run time such as min/max from
+// stdlib/math.bx are inlined too).  Output must be identical to the pure VM
+// (BLOOMX_JIT_FASTPATH=0):
+//   - int helpers (if/return bodies, letx locals) in while / cycle N loops
+//   - float helpers and bool-returning helpers in conditions
+//   - max/min/clamp/sign/sq/cube/degrees from the math module (int + float)
+//   - a callee reading a global or recursing or calling another user function
+//     declines to the VM and still produces the VM's exact result
+//   - a runtime error inside a callee (division by zero) is catchable with
+//     the VM's exact message
+//   - redefining a function between loops: each loop uses the binding that
+//     is live when it runs
+// BLOOMX_JIT_LOOP_STATS=1 / native-codegen checks live in
+// tools/run_cli_tests.sh; error-line/column checks live in the
+// error_jit_loop_inline_*.bx examples.
+
+resonate "stdlib/math.bx"
+
+func dbl(x: int) -> int: [ <~ x * 2 ]
+
+func add3(a: int, b: int, c: int) -> int: [ <~ a + b + c ]
+
+func clamp4(x: int) -> int: [
+    if x <| 0: [ <~ 0 ]
+    if x |> 4: [ <~ 4 ]
+    <~ x
+]
+
+func sqf(x: float) -> float: [ <~ x * x ]
+
+func is_pos(x: float) -> bool: [
+    if x |> 0.0: [ <~ true ]
+    <~ false
+]
+
+func is_even(x: int) -> bool: [
+    if x % 2 == 0: [ <~ true ]
+    <~ false
+]
+
+func inl_sec_int() -> int: [
+    letx i: 0
+    letx s: 0
+    letx t: 0
+    cycle while i <| 6: [
+        i = i + 1
+        s = s + dbl(i) + add3(i, 2, 3) + clamp4(i - 2)
+        t = t + clamp4(dbl(i) - 5)
+    ]
+    // dbl 2..12 -> 42; clamp4(-1,0,1,2,3,4) -> 10; add3 -> 6+7+8+9+10+11 = 51
+    // t: dbl(i)-5 = -3,-1,1,3,5,7 -> 0,0,1,3,4,4 -> 12
+    assert(s == 103)
+    assert(t == 12)
+    write("int", s, t)
+    <~ 0
+]
+
+func inl_sec_float() -> int: [
+    letx i: 0
+    letx a: 0.0
+    letx b: 0.0
+    letx n: 0
+    cycle while i <| 8: [
+        i = i + 1
+        a = a + sqf(1.5) + max(float(i), 4.5) + min(float(i) * 0.5, 3.0)
+        b = b + degrees(1.0) * 0.0 + clamp(float(i) * 0.25, 0.0, 1.0)
+        if is_pos(float(i) - 4.5): [ n = n + 1 ]
+    ]
+    // a: 8*2.25 + (4.5*4 + 5+6+7+8) + (0.5+1+1.5+2+2.5+3+3+3) = 18+44+16.5
+    assert(a == 78.5)
+    // b: 0.25+0.5+0.75 + 1*5
+    assert(b == 6.5)
+    assert(n == 4)
+    write("float", str(a), str(b), n)
+    <~ 0
+]
+
+func inl_sec_math_int() -> int: [
+    letx i: 0
+    letx s: 0
+    cycle while i <| 6: [
+        i = i + 1
+        s = s + max(i, 4) + min(i, 3) + sign(i - 3) + sq(2) + cube(2)
+    ]
+    // max: 4,4,4,4,5,6 = 27; min: 1,2,3,3,3,3 = 15; sign: -1,-1,0,1,1,1 = 1
+    // sq(2)=4, cube(2)=8 -> 12 per iteration = 72
+    assert(s == 115)
+    write("math-int", s)
+    <~ 0
+]
+
+func inl_sec_cond() -> int: [
+    letx i: 0
+    letx s: 0
+    cycle while is_even(i): [
+        i = i + 1
+    ]
+    cycle while not is_even(i): [
+        i = i + 1
+        s = s + dbl(1)
+    ]
+    assert(i == 2)
+    assert(s == 2)
+    cycle 4: [
+        s = s + clamp4(9)
+    ]
+    assert(s == 18)
+    write("cond", s, i)
+    <~ 0
+]
+
+// ── declines: the VM runs the loop and produces its exact result ────────────
+letx g_bias: 5
+
+func reads_global(x: int) -> int: [ <~ x + g_bias ]
+
+func fact(n: int) -> int: [
+    if n <| 2: [ <~ 1 ]
+    <~ n * fact(n - 1)
+]
+
+func inner(x: int) -> int: [ <~ x + 1 ]
+func outer(x: int) -> int: [ <~ inner(x) * 2 ]
+
+func with_default(x: int, y: int = 10) -> int: [ <~ x + y ]
+
+func inl_sec_declines() -> int: [
+    letx i: 0
+    letx a: 0
+    letx b: 0
+    letx c: 0
+    letx d: 0
+    cycle while i <| 4: [
+        i = i + 1
+        a = a + reads_global(i)
+        b = b + fact(i)
+        c = c + outer(i)
+        d = d + with_default(i)
+    ]
+    // a: 6+7+8+9 = 30; b: 1+2+6+24 = 33; c: (2+3+4+5)*2 = 28; d: 11+12+13+14 = 50
+    assert(a == 30)
+    assert(b == 33)
+    assert(c == 28)
+    assert(d == 50)
+    write("declines", a, b, c, d)
+    <~ 0
+]
+
+// ── a runtime error inside an inlined callee is catchable ───────────────────
+func inv(x: int) -> int: [ <~ 12 / x ]
+
+func inl_sec_error() -> int: [
+    letx i: 0
+    letx s: 0
+    letx msg: ""
+    try: [
+        cycle while i <| 6: [
+            i = i + 1
+            s = s + inv(4 - i)
+        ]
+    ] catch e: [
+        msg = e
+    ]
+    // i=1: 12/3=4, i=2: 12/2=6, i=3: 12/1=12, i=4: 12/0 -> error
+    assert(s == 22)
+    assert(i == 4)
+    assert(msg == "division by zero")
+    write("error", s, i, msg)
+    <~ 0
+]
+
+// ── a function redefined between loops: each loop uses its own binding ──────
+// (top-level loops, because a `func` definition is a statement that binds
+// the name when it runs)
+func pick(x: int) -> int: [ <~ x + 1 ]
+
+// ── a function value stored in a variable and called through it ─────────────
+func inl_sec_fnvar() -> int: [
+    letx h: dbl
+    letx i: 0
+    letx s: 0
+    cycle while i <| 4: [
+        i = i + 1
+        s = s + h(i)
+    ]
+    assert(s == 20)
+    write("fnvar", s)
+    <~ 0
+]
+
+inl_sec_int()
+inl_sec_float()
+inl_sec_math_int()
+inl_sec_cond()
+inl_sec_declines()
+inl_sec_error()
+inl_sec_fnvar()
+
+letx re_i: 0
+letx re_s: 0
+cycle while re_i <| 3: [
+    re_i = re_i + 1
+    re_s = re_s + pick(re_i)
+]
+assert(re_s == 9)
+write("redef1", re_s)
+
+func pick(x: int) -> int: [ <~ x * 10 ]
+
+letx re_j: 0
+letx re_t: 0
+cycle while re_j <| 3: [
+    re_j = re_j + 1
+    re_t = re_t + pick(re_j)
+]
+assert(re_t == 60)
+write("redef2", re_t)

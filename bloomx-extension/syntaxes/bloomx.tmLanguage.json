@@ -1,0 +1,158 @@
+{
+  "scopeName": "source.bloomx",
+  "name": "BloomX",
+  "fileTypes": [
+    "bx"
+  ],
+  "patterns": [
+    {
+      "name": "comment.block.bloomx",
+      "begin": "///",
+      "beginCaptures": {
+        "0": {
+          "name": "punctuation.definition.comment.begin.bloomx"
+        }
+      },
+      "end": "///",
+      "endCaptures": {
+        "0": {
+          "name": "punctuation.definition.comment.end.bloomx"
+        }
+      }
+    },
+    {
+      "name": "comment.line.double-slash.bloomx",
+      "match": "//(?!/).*?(?://|$)"
+    },
+    {
+      "name": "string.interpolated.bloomx",
+      "begin": "</\"",
+      "beginCaptures": {
+        "0": {
+          "name": "punctuation.definition.string.begin.bloomx"
+        }
+      },
+      "end": "\"/>",
+      "endCaptures": {
+        "0": {
+          "name": "punctuation.definition.string.end.bloomx"
+        }
+      },
+      "patterns": [
+        {
+          "match": "\\\\[nt\"\\\\]",
+          "name": "constant.character.escape.bloomx"
+        },
+        {
+          "begin": "\\{",
+          "end": "\\}",
+          "name": "meta.interpolation.bloomx",
+          "patterns": [
+            {
+              "include": "$self"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "string.quoted.double.bloomx",
+      "begin": "\"",
+      "captures": {
+        "0": {
+          "name": "punctuation.definition.string.begin.bloomx"
+        }
+      },
+      "end": "\"",
+      "endCaptures": {
+        "0": {
+          "name": "punctuation.definition.string.end.bloomx"
+        }
+      },
+      "patterns": [
+        {
+          "match": "\\\\[nt\"\\\\]",
+          "name": "constant.character.escape.bloomx"
+        }
+      ]
+    },
+    {
+      "match": "\\bfunc\\s+([A-Za-z_][A-Za-z0-9_]*)\\b",
+      "captures": {
+        "0": {
+          "name": "meta.function.declaration.bloomx"
+        },
+        "1": {
+          "name": "entity.name.function.bloomx"
+        }
+      }
+    },
+    {
+      "match": "\\b(resonate)(\\s+)([A-Za-z_][A-Za-z0-9_]*)\\b",
+      "captures": {
+        "1": {
+          "name": "keyword.control.bloomx"
+        },
+        "3": {
+          "name": "support.function.bloomx"
+        }
+      }
+    },
+    {
+      "match": "\\b(if|elif|else|switch|case|cycle|while|each|in|break|continue|resonate|foreign|probe|pulse|as|from|try|catch|letx)\\b",
+      "name": "keyword.control.bloomx"
+    },
+    {
+      "match": "@throttle\\b",
+      "name": "keyword.control.bloomx"
+    },
+    {
+      "match": "\\b(and|or|not)\\b",
+      "name": "keyword.operator.logical.bloomx"
+    },
+    {
+      "match": "\\b(true|false|none)\\b",
+      "name": "constant.language.bloomx"
+    },
+    {
+      "match": "\\b(int|float|str|bool|void|any|list|func|map)\\b",
+      "name": "storage.type.bloomx"
+    },
+    {
+      "match": "\\b(num|list|io|sys|map|json|str|net|proc|ffi|write|read|help|type)\\b",
+      "name": "support.function.bloomx"
+    },
+    {
+      "match": "</>",
+      "name": "keyword.control.exit.bloomx"
+    },
+    {
+      "match": "<~",
+      "name": "keyword.control.return.bloomx"
+    },
+    {
+      "match": "->",
+      "name": "keyword.operator.arrow.bloomx"
+    },
+    {
+      "match": "<\\||\\|>|:>|==|!=|<=|>=|=|\\+|-|\\*|/|%|\\?\\?",
+      "name": "keyword.operator.bloomx"
+    },
+    {
+      "match": "#(?=\\{)",
+      "name": "punctuation.definition.map.bloomx"
+    },
+    {
+      "match": "\\.",
+      "name": "punctuation.accessor.dot.bloomx"
+    },
+    {
+      "match": "\\b[0-9]+(\\.[0-9]+)?\\b",
+      "name": "constant.numeric.bloomx"
+    },
+    {
+      "match": "\\b[a-zA-Z_][a-zA-Z0-9_]*\\b",
+      "name": "variable.other.bloomx"
+    }
+  ]
+}

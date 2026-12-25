@@ -1,0 +1,254 @@
+// tools/stressbench/bench_stress.bx — multi-workload BloomX stress driver.
+//
+// Usage: bloomx bench_stress.bx <workload> [n]
+// Prints one line per workload: "<label> <n> <seconds> <checksum...>"
+// Workloads:
+//   ffi_libm     heavy libm FFI mix (1- and 2-argument calls)
+//   ffi_mixed    custom stresslib.so: all FFI types, 6 mixed arguments
+//   float_kernel pure float arithmetic, 10 hot locals, branch, polynomial
+//   int_kernel   integer mixing with %, / and branches, 6 locals
+//   calls        inline-eligible function calls + nested loops in a function
+//   rec_fib      recursive Fibonacci (function call / VM stress)
+//   errors       error storm: caught div0 + caught FFI int32 range errors
+//   list_mem     list push/pop/sort churn (allocator stress)
+foreign "libm.so": [
+    func cos(x: float64) -> float64
+    func sin(x: float64) -> float64
+    func sqrt(x: float64) -> float64
+    func exp(x: float64) -> float64
+    func log(x: float64) -> float64
+    func pow(x: float64, y: float64) -> float64
+    func atan2(y: float64, x: float64) -> float64
+    func fmod(x: float64, y: float64) -> float64
+    func hypot(x: float64, y: float64) -> float64
+]
+
+foreign "./stresslib.so": [
+    func sl_mix6(a: int32, b: int64, x: float64, y: float32, flag: bool, c: int64) -> int64
+    func sl_fmix4(a: float64, b: float64, c: float64, d: float64) -> float64
+    func sl_imix3(a: int32, b: int32, c: int32) -> int32
+    func sl_pred2(a: int32, b: int32) -> bool
+    func sl_f32mix2(a: float32, b: float32) -> float32
+]
+
+func fib(n: int) -> int: [
+    if n <| 2: [ <~ n ]
+    <~ fib(n - 1) + fib(n - 2)
+]
+
+func mix4(a: int, b: int, c: int, d: int) -> int: [
+    <~ (a * 7 + b * 13 + c * 17 + d * 19) % 1000003
+]
+
+// Nested loops inside a native function body, with break/continue.
+func grid(nn: int) -> int: [
+    letx t: 0
+    letx i: 0
+    cycle while i <| nn: [
+        letx j: 0
+        cycle while j <| nn: [
+            if j == nn - 1: [
+                t = t + i
+                j = j + 1
+                continue
+            ]
+            t = t + (i * 3 + j * 5) % 1009
+            if t |> 900000000: [ break ]
+            j = j + 1
+        ]
+        i = i + 1
+    ]
+    <~ t % 1000000007
+]
+
+func w_ffi_libm(n: int) -> float: [
+    letx x: 0.5
+    letx y: 1.25
+    letx acc: 0.0
+    letx t0: time()
+    cycle n: [
+        acc = acc + cos(x) + sin(y) + sqrt(x + 1.0) + exp(y * 0.01) + log(x + 2.0)
+        acc = acc + pow(x + 0.5, 1.5) + atan2(y, x + 1.0) + fmod(x * 7.0, 1.25) + hypot(x, y)
+        x = x + 0.000001
+        y = y + 0.0000005
+    ]
+    letx dt: time() - t0
+    write("bloomx_ffi_libm", n, dt, acc)
+    <~ dt
+]
+
+func w_ffi_mixed(n: int) -> float: [
+    letx i: 0
+    letx fx: 0.5
+    letx fy: 0.25
+    letx ai: 0
+    letx af: 0.0
+    letx hits: 0
+    letx t0: time()
+    cycle n: [
+        letx flag: (i % 2) == 0
+        letx m: sl_mix6(i, i * 3, fx, fy, flag, i + 7)
+        letx f: sl_fmix4(fx, fy, 1.5, 0.25)
+        letx q: sl_imix3(i, i + 1, i + 2)
+        letx p: sl_pred2(i, i + 3)
+        letx r: sl_f32mix2(fx, fy)
+        ai = (ai + m + q) % 1000000007
+        af = af + f + r
+        if p: [ hits = hits + 1 ]
+        i = i + 1
+        fx = fx + 0.0000005
+        fy = fy + 0.00000025
+    ]
+    letx dt: time() - t0
+    write("bloomx_ffi_mixed", n, dt, ai, af, hits)
+    <~ dt
+]
+
+func w_float_kernel(n: int) -> float: [
+    letx a: 0.1
+    letx b: 0.2
+    letx c: 0.3
+    letx d: 0.4
+    letx e: 0.5
+    letx f: 0.6
+    letx g: 0.7
+    letx h: 0.8
+    letx x: 0.5
+    letx acc: 0.0
+    letx i: 0
+    letx t0: time()
+    cycle while i <| n: [
+        a = a + 0.000001 * (b - a)
+        b = b + 0.000001 * (c - b)
+        c = c + 0.000001 * (d - c)
+        d = d + 0.000001 * (e - d)
+        e = e + 0.000001 * (f - e)
+        f = f + 0.000001 * (g - f)
+        g = g + 0.000001 * (h - g)
+        h = h + 0.000001 * (a - h)
+        x = x * 0.999999 + 0.0000005
+        letx p: ((((a * x + b) * x + c) * x + d) * x + e) * x + f
+        if p |> g: [ acc = acc + p + h ] else: [ acc = acc - p * 0.5 ]
+        i = i + 1
+    ]
+    letx dt: time() - t0
+    write("bloomx_float_kernel", n, dt, acc)
+    <~ dt
+]
+
+func w_int_kernel(n: int) -> float: [
+    letx a: 1
+    letx b: 2
+    letx c: 3
+    letx d: 4
+    letx e: 5
+    letx f: 6
+    letx acc: 0
+    letx i: 0
+    letx t0: time()
+    cycle while i <| n: [
+        a = (a * 48271 + 11) % 1000003
+        b = (b * 16807 + 7) % 1000033
+        c = (c * 69621 + 13) % 1000037
+        d = (a + b) / 7
+        e = (c + d) % 997
+        if a |> b: [ f = f + e + 1 ] else: [ f = (f + a) % 999983 ]
+        acc = (acc + a + b + c + d + e + f) % 1000000007
+        i = i + 1
+    ]
+    letx dt: time() - t0
+    write("bloomx_int_kernel", n, dt, acc)
+    <~ dt
+]
+
+func w_calls(n: int) -> float: [
+    letx acc: 0
+    letx i: 0
+    letx t0: time()
+    cycle while i <| n: [
+        acc = (acc + mix4(i, i + 1, i + 2, i + 3)) % 1000000007
+        if (i % 100000) == 0: [ acc = (acc + grid(12)) % 1000000007 ]
+        i = i + 1
+    ]
+    letx dt: time() - t0
+    write("bloomx_calls", n, dt, acc)
+    <~ dt
+]
+
+func w_rec_fib(n: int) -> float: [
+    letx t0: time()
+    letx r: fib(n)
+    letx dt: time() - t0
+    write("bloomx_rec_fib", n, dt, r)
+    <~ dt
+]
+
+func w_errors(n: int) -> float: [
+    letx ok: 0
+    letx caught: 0
+    letx i: 0
+    letx t0: time()
+    cycle while i <| n: [
+        try: [
+            letx q: 10 / (i % 7 - 3)
+            ok = (ok + q) % 1000000007
+        ] catch e: [
+            caught = caught + 1
+        ]
+        if (i % 3) == 0: [
+            try: [
+                letx z: sl_imix3(2147483640 + i, i, 5)
+                ok = (ok + z) % 1000000007
+            ] catch e2: [
+                caught = caught + 1
+            ]
+        ]
+        i = i + 1
+    ]
+    letx dt: time() - t0
+    write("bloomx_errors", n, dt, ok, caught)
+    <~ dt
+]
+
+func w_list_mem(n: int) -> float: [
+    letx lst: /[]
+    letx acc: 0
+    letx i: 0
+    letx t0: time()
+    cycle while i <| n: [
+        list.push(lst, (i * 31 + 7) % 1000003)
+        i = i + 1
+    ]
+    cycle while list.len(lst) |> 0: [
+        acc = (acc + list.pop(lst)) % 1000000007
+    ]
+    i = 0
+    cycle while i <| n: [
+        list.push(lst, (i * 131 + 17) % 999983)
+        i = i + 1
+    ]
+    list.sort(lst)
+    letx k: 0
+    cycle while k <| list.len(lst): [
+        if (k % 997) == 0: [ acc = (acc + lst[k]) % 1000000007 ]
+        k = k + 1
+    ]
+    letx dt: time() - t0
+    write("bloomx_list_mem", n, dt, acc)
+    <~ dt
+]
+
+letx args: sys.args()
+letx wl: "ffi_libm"
+letx n: 1000000
+if str.len(args) |> 0: [ wl = args[0] ]
+if str.len(args) |> 1: [ n = num.int(args[1]) ]
+
+if wl == "ffi_libm": [ w_ffi_libm(n) ]
+if wl == "ffi_mixed": [ w_ffi_mixed(n) ]
+if wl == "float_kernel": [ w_float_kernel(n) ]
+if wl == "int_kernel": [ w_int_kernel(n) ]
+if wl == "calls": [ w_calls(n) ]
+if wl == "rec_fib": [ w_rec_fib(n) ]
+if wl == "errors": [ w_errors(n) ]
+if wl == "list_mem": [ w_list_mem(n) ]

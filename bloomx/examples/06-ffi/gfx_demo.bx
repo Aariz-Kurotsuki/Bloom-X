@@ -1,0 +1,57 @@
+// gfx_demo.bx — Gate 3a + the SDL2 shim: a real window, drawn pixels and
+// rectangles, flattened events, and clean teardown.
+//
+// Build the shim first:   make -C shim
+// Run from bloomx dir:    ./bloomx examples/06-ffi/gfx_demo.bx
+// Headless:               SDL_VIDEODRIVER=dummy ./bloomx examples/06-ffi/gfx_demo.bx
+//
+// The window stays on screen only for a moment: this is a smoke demo that
+// also proves the results with get_pixel().  See gfx_paint.bx for an
+// interactive sketch.
+resonate "gfx_bridge.bx"
+
+letx win: create_window(320, 200, "BloomX gfx_demo")
+if win == none: [
+    write("could not create window (is SDL2 available and shim built?)")
+    exit(1)
+]
+
+write("type: ", type(win))          // handle
+clear(win, 1054752)          // 0x101820
+fill_rect(win, 20, 20, 280, 160, 2109504)  // 0x203040
+
+// diagonal line, one pixel at a time
+letx i: 0
+cycle while i <| 120: [
+    draw_pixel(win, 20 + i, 20 + i, 16755200)  // 0xFFAA00
+    i = i + 1
+]
+
+fill_rect(win, 200, 40, 60, 40, 43622)      // 0x00AA66
+present(win)
+
+write("corner=", get_pixel(win, 0, 0))
+write("inside=", get_pixel(win, 30, 30))
+write("rect=", get_pixel(win, 230, 60))
+write("oob=", get_pixel(win, -1, 0))
+
+// Events are flattened into out-parameters.  Here a synthetic key event
+// stands in for a real key press; with a display attached, keyboard and
+// mouse events arrive the same way.
+letx kind: 0
+letx a: 0
+letx b: 0
+inject_event(win, 1, 27, 0)
+write("poll=", poll_event(win, &kind, &a, &b), " kind=", kind, " a=", a)
+write("empty=", poll_event(win, &kind, &a, &b), " kind=", kind)
+
+// `destroy_window` is declared `consumes`: after it runs, the handle token
+// is retired in BloomX's handle table and a second use is a catchable error.
+destroy_window(win)
+try: [
+    draw_pixel(win, 0, 0, 16777215)
+    write("unexpected: draw after destroy ran")
+] catch err: [
+    write("caught: ", err)
+]
+write("done")

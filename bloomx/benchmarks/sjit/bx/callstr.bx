@@ -1,0 +1,14 @@
+func shout(s) -> str: [
+    letx t: str.upper(s)
+    <~ t + "!"
+]
+func wrap(s) -> str: [
+    <~ shout(s) + "?" + shout(str.lower(s))
+]
+letx i: 0
+letx acc: 0
+cycle while i <| 120000: [
+    acc = acc + str.len(wrap("hi"))
+    i = i + 1
+]
+write(acc)

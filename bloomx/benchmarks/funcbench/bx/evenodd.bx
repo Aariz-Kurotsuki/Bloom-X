@@ -1,0 +1,18 @@
+// M2 benchmark: mutual recursion (forward declaration + two call-graph
+// nodes), called from a native loop body (loop native_call).
+letx od: none
+func ev(n: int) -> int: [
+    if n <| 1: [ <~ 1 ]
+    <~ 1 + od(n - 1)
+]
+func od(n: int) -> int: [
+    if n <| 1: [ <~ 0 ]
+    <~ 1 + ev(n - 1)
+]
+letx i: 0
+letx s: 0
+cycle while i <| 2000: [
+    s = s + ev(60)
+    i = i + 1
+]
+write(s)

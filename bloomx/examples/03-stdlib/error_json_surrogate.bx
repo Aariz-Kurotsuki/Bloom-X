@@ -1,0 +1,2 @@
+// Uncaught parse error: lone high surrogate in a JSON string escape.
+write(json.parse("\"\\ud800\""))

@@ -1,0 +1,1039 @@
+// gfx_aurora.bx — AURORA: a generative, interactive light field rendered
+// entirely through BloomX's SDL2 graphics shim.
+//
+// Every pixel on screen goes through the Gate 3a FFI boundary:
+//   SDL2 window, software framebuffer, events   -> shim/libbxgfx.so (FFI)
+//   waves, ray shimmer, palette drift, rings    -> C libm sin/cos (FFI)
+//   moon glow falloff and distance              -> C libm sqrt/pow (FFI)
+//   snapshot export                             -> io.write_file / io.append_file
+//
+// The visible scene: an aurora curtain reflected in a mirror lake, a ringed
+// moon, twinkling stars, a lantern-lit boat, drifting fireflies and
+// click-driven ripples. All nine shim functions are used: create_window,
+// clear, fill_rect, draw_pixel, present, poll_event, inject_event,
+// get_pixel and destroy_window (consumes).
+//
+// Build the shim first:   make -C shim
+// Run from the bloomx dir: ./bloomx examples/06-ffi/gfx_aurora.bx
+// Headless snapshot:       SDL_VIDEODRIVER=dummy ./bloomx \
+//     examples/06-ffi/gfx_aurora.bx --save aurora.ppm --t 2.4
+// Faster rendering:        add --quality balanced (80x50) or --quality fast
+//                          (40x25); default high is 160x100 tiles of 4x4 px.
+// Fine tuning:             add --step N (1..20) for a custom tile step, e.g.
+//                          --step 3 gives 54x34 tiles of 12x12 px. --step
+//                          overrides --quality regardless of flag order.
+//
+// Controls (interactive window):
+//   Space        pause / resume
+//   C            next palette (Emerald -> Solar -> Cryo)
+//   R            clear ripples
+//   Click        drop a ripple at the mouse (it flattens on the lake)
+//   Esc / close  quit
+//
+// The startup line reports the effective render grid; the HUD shows quality
+// letter (H/B/F, or S<N> for --step), grid and measured FPS. There is no
+// silent adaptive scaling.
+//
+// Honest limits: the shim is a software 2D framebuffer (no fonts, audio or
+// 3D). Hot-loop draw/read calls (fill_rect, clear, draw_pixel, present,
+// get_pixel, inject_event) are lifted into the native JIT in loop sites;
+// out-parameter/consumes/str+handle calls (poll_event, destroy_window,
+// create_window) run in the VM. Full detail is 160x100 logical
+// tiles of 4x4 pixels; balanced/fast sample sky and water on coarser tiles
+// while the moon, stars, boat, ripples, title and HUD stay at full detail.
+resonate "gfx_bridge.bx"
+resonate "libm_bridge.bx"
+
+// ── scene constants ────────────────────────────────────────────────────────
+letx W: 640
+letx H: 400
+letx CELL: 4
+letx GW: 160                 // logical columns  (160 * 4 = 640 px)
+letx GH: 100                 // logical rows     (100 * 4 = 400 px)
+letx HORIZON: 72             // lake starts at this logical row
+letx TAU: 6.283185307179586
+letx MOON_X: 134.0
+letx MOON_Y: 16.0
+letx MOON_R: 5.6
+letx MOON_HALO: 15.0
+
+// 5x7 pixel font for the title lockup (only the letters used on screen).
+letx FONT: #{
+    "A": /["01110", "10001", "10001", "11111", "10001", "10001", "10001"],
+    "B": /["11110", "10001", "10001", "11110", "10001", "10001", "11110"],
+    "L": /["10000", "10000", "10000", "10000", "10000", "10000", "11111"],
+    "M": /["10001", "11011", "10101", "10101", "10001", "10001", "10001"],
+    "O": /["01110", "10001", "10001", "10001", "10001", "10001", "01110"],
+    "R": /["11110", "10001", "10001", "11110", "10100", "10010", "10001"],
+    "U": /["10001", "10001", "10001", "10001", "10001", "10001", "01110"],
+    "X": /["10001", "10001", "01010", "00100", "01010", "10001", "10001"],
+    "H": /["10001", "10001", "10001", "11111", "10001", "10001", "10001"],
+    "F": /["11111", "10000", "10000", "11110", "10000", "10000", "10000"],
+    "P": /["11110", "10001", "10001", "11110", "10000", "10000", "10000"],
+    "S": /["01111", "10000", "10000", "01110", "00001", "00001", "11110"],
+    "0": /["01110", "10001", "10011", "10101", "11001", "10001", "01110"],
+    "1": /["00100", "01100", "00100", "00100", "00100", "00100", "01110"],
+    "2": /["01110", "10001", "00001", "00010", "00100", "01000", "11111"],
+    "3": /["11110", "00001", "00001", "01110", "00001", "00001", "11110"],
+    "4": /["00010", "00110", "01010", "10010", "11111", "00010", "00010"],
+    "5": /["11111", "10000", "11110", "00001", "00001", "10001", "01110"],
+    "6": /["00110", "01000", "10000", "11110", "10001", "10001", "01110"],
+    "7": /["11111", "00001", "00010", "00100", "01000", "01000", "01000"],
+    "8": /["01110", "10001", "10001", "01110", "10001", "10001", "01110"],
+    "9": /["01110", "10001", "10001", "01111", "00001", "00010", "01100"]
+}
+
+func pack_rgb(r: float, g: float, b: float) -> int: [
+    letx rr: r
+    letx gg: g
+    letx bb: b
+    if rr <| 0.0: [ rr = 0.0 ]
+    if gg <| 0.0: [ gg = 0.0 ]
+    if bb <| 0.0: [ bb = 0.0 ]
+    if rr |> 255.0: [ rr = 255.0 ]
+    if gg |> 255.0: [ gg = 255.0 ]
+    if bb |> 255.0: [ bb = 255.0 ]
+    <~ num.round(rr) * 65536 + num.round(gg) * 256 + num.round(bb)
+]
+
+// ── palette table ──────────────────────────────────────────────────────────
+// [ar, ag, ab, acr, acg, acb,  br, bg, bb, bcr, bcg, bcb]
+// A = main curtain + core, B = high violet curtain + core.
+func palette_weights(p: int) -> list: [
+    if p == 1: [
+        // Solar: gold ribbon + rose counter-curtain
+        <~ /[200.0, 120.0, 18.0, 55.0, 90.0, 110.0,
+              190.0, 35.0, 105.0, 50.0, 70.0, 75.0]
+    ]
+    if p == 2: [
+        // Cryo: ice-cyan ribbon + lavender counter-curtain
+        <~ /[18.0, 150.0, 220.0, 110.0, 75.0, 35.0,
+              135.0, 55.0, 225.0, 65.0, 60.0, 30.0]
+    ]
+    // Emerald: mint-green ribbon + violet counter-curtain
+    <~ /[16.0, 195.0, 125.0, 110.0, 55.0, 80.0,
+          140.0, 45.0, 195.0, 80.0, 60.0, 45.0]
+]
+
+// ── static backdrop tables ─────────────────────────────────────────────────
+// Returns [skyR, skyG, skyB, waterR, waterG, waterB] as per-row floats.
+func build_rows() -> list: [
+    letx sr: /[]
+    letx sg: /[]
+    letx sb: /[]
+    letx wr: /[]
+    letx wg: /[]
+    letx wb: /[]
+    letx y: 0
+    cycle while y <| HORIZON: [
+        letx u: y * 1.0 / (HORIZON - 1)
+        letx glow: u * u * u
+        list.push(sr, 4.0 + 8.0 * u + 4.0 * u * u + 10.0 * glow)
+        list.push(sg, 6.0 + 11.0 * u + 11.0 * u * u + 6.0 * glow)
+        list.push(sb, 22.0 + 28.0 * u + 22.0 * u * u + 16.0 * glow)
+        y = y + 1
+    ]
+    y = 0
+    cycle while y <| GH: [
+        letx k: y - HORIZON
+        if k <| 0: [
+            list.push(wr, 0.0)
+            list.push(wg, 0.0)
+            list.push(wb, 0.0)
+        ] else: [
+            letx depth: k * 1.0 / (GH - HORIZON - 1)
+            // thin bright line right at the horizon, then deep water
+            letx line: 1.0 - depth * 6.0
+            if line <| 0.0: [ line = 0.0 ]
+            list.push(wr, 3.0 + 2.0 * depth + 20.0 * line)
+            list.push(wg, 8.0 + 5.0 * depth + 34.0 * line)
+            list.push(wb, 22.0 + 8.0 * depth + 30.0 * line)
+        ]
+        y = y + 1
+    ]
+    <~ /[sr, sg, sb, wr, wg, wb]
+]
+
+// Mountain ridge as rounded logical row per column (61..70).
+func build_ridge() -> list: [
+    letx ridge: /[]
+    letx x: 0
+    cycle while x <| GW: [
+        letx fx: x * 1.0
+        letx v: 65.5 + 2.4 * sin(fx * 0.075 + 0.4) + 1.4 * sin(fx * 0.17 + 2.1) + 0.7 * sin(fx * 0.39 + 0.9)
+        letx rv: num.round(v)
+        if rv <| 60: [ rv = 60 ]
+        if rv |> 70: [ rv = 70 ]
+        list.push(ridge, rv)
+        x = x + 1
+    ]
+    <~ ridge
+]
+
+// Deterministic star field: [cell_x, cell_y, phase, speed, kind 0..1, ox, oy].
+func build_stars() -> list: [
+    letx stars: /[]
+    letx seed: 20261223
+    letx tries: 0
+    cycle while list.len(stars) <| 104 and tries <| 400: [
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        letx sx: num.int(seed / 65536) % GW
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        letx sy: 2 + num.int(seed / 65536) % 54
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        letx phase: (seed % 628) / 100.0
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        letx speed: 0.6 + (seed % 170) / 100.0
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        letx kind: (seed % 100) / 100.0
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        letx ox: num.int(seed / 4096) % 3
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        letx oy: num.int(seed / 4096) % 3
+        // keep the moon's halo clear
+        letx near_moon: sx >= 114 and sx <= 154 and sy <= 33
+        if not near_moon: [
+            list.push(stars, /[sx, sy, phase, speed, kind, ox, oy])
+        ]
+        tries = tries + 1
+    ]
+    <~ stars
+]
+
+// Deterministic fireflies: [cell_x, cell_y, phase, speed].
+func build_fireflies() -> list: [
+    letx flies: /[]
+    letx seed: 7331
+    letx i: 0
+    cycle while i <| 12: [
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        letx fx: 8 + num.int(seed / 65536) % (GW - 20)
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        letx fy: 75 + num.int(seed / 65536) % 20
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        letx phase: (seed % 628) / 100.0
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        letx speed: 0.5 + (seed % 120) / 100.0
+        list.push(flies, /[fx, fy, phase, speed])
+        i = i + 1
+    ]
+    <~ flies
+]
+
+// ── animated fields ────────────────────────────────────────────────────────
+// Returns [edgeA, edgeB, heightA, heightB, rayA, rayB] per logical column.
+func build_columns(t: float) -> list: [
+    letx ea: /[]
+    letx eb: /[]
+    letx ha: /[]
+    letx hb: /[]
+    letx ra: /[]
+    letx rb: /[]
+    letx x: 0
+    cycle while x <| GW: [
+        letx fx: x * 1.0
+        letx a: 38.0 + 8.5 * sin(fx * 0.045 + 0.8 * t) + 3.5 * sin(fx * 0.105 - 1.1 * t + 1.0) + 1.8 * sin(fx * 0.021 + 0.4 * t + 2.0)
+        letx b: 49.0 + 6.5 * sin(fx * 0.058 - 0.6 * t + 2.2) + 2.8 * sin(fx * 0.13 + 0.95 * t + 0.3)
+        letx ah: 17.0 + 5.0 * sin(fx * 0.09 - 0.5 * t + 1.3)
+        letx bh: 11.0 + 3.0 * sin(fx * 0.11 + 0.7 * t + 2.0)
+        letx ar: 0.62 + 0.38 * num.abs(sin(fx * 0.52 + 2.4 * t + 0.35 * cos(fx * 0.07 + 0.3 * t)))
+        letx br: 0.55 + 0.45 * num.abs(sin(fx * 0.37 - 1.8 * t + 0.7))
+        list.push(ea, a)
+        list.push(eb, b)
+        list.push(ha, ah)
+        list.push(hb, bh)
+        list.push(ra, ar)
+        list.push(rb, br)
+        x = x + 1
+    ]
+    <~ /[ea, eb, ha, hb, ra, rb]
+]
+
+// ── sky + aurora + mountains ───────────────────────────────────────────────
+func draw_sky(win: handle, wt: list, ea: list, eb: list, ha: list, hb: list,
+              ra: list, rb: list, sr: list, sg: list, sb: list,
+              ridge: list, step: int) -> int: [
+    letx ar: wt[0]
+    letx ag: wt[1]
+    letx ab: wt[2]
+    letx acr: wt[3]
+    letx acg: wt[4]
+    letx acb: wt[5]
+    letx br: wt[6]
+    letx bg: wt[7]
+    letx bb: wt[8]
+    letx bcr: wt[9]
+    letx bcg: wt[10]
+    letx bcb: wt[11]
+    letx gw: GW
+    letx hor: HORIZON
+    letx cell: CELL
+    // Conservative vertical band per column: outside these bounds both
+    // ribbons contribute exactly 0, so the aurora maths can be skipped.
+    letx blo: /[]
+    letx bhi: /[]
+    letx bi: 0
+    cycle while bi <| GW: [
+        letx alo: ea[bi] - ha[bi]
+        letx blo_v: eb[bi] - hb[bi]
+        letx lo: alo
+        if blo_v <| lo: [ lo = blo_v ]
+        letx ahi: ea[bi] + 3.5
+        letx bhi_v: eb[bi] + 2.8
+        letx hi: ahi
+        if bhi_v |> hi: [ hi = bhi_v ]
+        list.push(blo, lo - 1.0)
+        list.push(bhi, hi + 1.0)
+        bi = bi + 1
+    ]
+    letx drawn: 0
+    letx cy: 0
+    cycle while cy <| hor: [
+        letx px_row: cy * cell
+        letx tile: cell * step
+        letx base_r: sr[cy]
+        letx base_g: sg[cy]
+        letx base_b: sb[cy]
+        letx yf: cy * 1.0
+        letx base_col: pack_rgb(base_r, base_g, base_b)
+        letx cx: 0
+        cycle while cx <| gw: [
+            letx col: base_col
+            letx rv: 0.0
+            letx gv: 0.0
+            letx bv: 0.0
+            letx rg: ridge[cx]
+            if cy >= rg: [
+                letx below: cy - rg
+                if below == 0: [
+                    // moonlit rim on the ridge line
+                    letx rim: ra[cx]
+                    letx rim2: rb[cx]
+                    rv = 18.0 + 22.0 * rim + 12.0 * rim2
+                    gv = 30.0 + 54.0 * rim + 14.0 * rim2
+                    bv = 58.0 + 38.0 * rim + 44.0 * rim2
+                ] else: [
+                    rv = 5.0 + 0.2 * below
+                    gv = 8.0 + 0.5 * below
+                    bv = 23.0 + 0.9 * below
+                ]
+                col = pack_rgb(rv, gv, bv)
+            ] else: [
+                letx gA: 0.0
+                letx gB: 0.0
+                // Only rows inside the column's aurora band can contribute.
+                if yf |> blo[cx] and yf <| bhi[cx]: [
+                    letx eav: ea[cx]
+                    letx hav: ha[cx]
+                    letx rav: ra[cx]
+                    letx ebv: eb[cx]
+                    letx hbv: hb[cx]
+                    letx rbv: rb[cx]
+                    if yf <= eav: [
+                        letx d: (eav - yf) / hav
+                        if d <| 1.0: [
+                            letx k: 1.0 - d
+                            gA = k * k * rav
+                        ]
+                    ] else: [
+                        letx d: (yf - eav) / 3.5
+                        if d <| 1.0: [
+                            letx k: 1.0 - d
+                            gA = k * k * rav
+                        ]
+                    ]
+                    if yf <= ebv: [
+                        letx d: (ebv - yf) / hbv
+                        if d <| 1.0: [
+                            letx k: 1.0 - d
+                            gB = k * k * rbv
+                        ]
+                    ] else: [
+                        letx d: (yf - ebv) / 2.8
+                        if d <| 1.0: [
+                            letx k: 1.0 - d
+                            gB = k * k * rbv
+                        ]
+                    ]
+                ]
+                // Outside both ribbon bands nothing is added to the base
+                // sky, so reuse the row's pre-rounded base colour.
+                if gA != 0.0 or gB != 0.0: [
+                    letx gA2: gA * gA
+                    letx gB2: gB * gB
+                    letx rA3: gA2 * gA
+                    letx rB3: gB2 * gB
+                    rv = base_r + ar * gA + acr * rA3 + br * gB + bcr * rB3
+                    gv = base_g + ag * gA + acg * rA3 + bg * gB + bcg * rB3
+                    bv = base_b + ab * gA + acb * rA3 + bb * gB + bcb * rB3
+                    // small cool highlight on the very top of the ribbon cores
+                    if gA |> 0.72: [
+                        letx hi: (gA - 0.72) * 3.2
+                        rv = rv + 26.0 * hi
+                        gv = gv + 20.0 * hi
+                        bv = bv + 18.0 * hi
+                    ]
+                    col = pack_rgb(rv, gv, bv)
+                ]
+            ]
+            fill_rect(win, cx * cell, px_row, tile, tile, col)
+            drawn = drawn + 1
+            cx = cx + step
+        ]
+        cy = cy + step
+    ]
+    <~ drawn
+]
+
+// ── mirror lake ────────────────────────────────────────────────────────────
+func draw_water(win: handle, wt: list, ea: list, eb: list, ha: list, hb: list,
+                ra: list, rb: list, wr: list, wg: list, wb: list,
+                t: float, step: int) -> int: [
+    letx ar: wt[0]
+    letx ag: wt[1]
+    letx ab: wt[2]
+    letx acr: wt[3]
+    letx acg: wt[4]
+    letx acb: wt[5]
+    letx br: wt[6]
+    letx bg: wt[7]
+    letx bb: wt[8]
+    letx bcr: wt[9]
+    letx bcg: wt[10]
+    letx bcb: wt[11]
+    letx gw: GW
+    letx hor: HORIZON
+    letx cell: CELL
+    letx gh: GH
+    letx rows: gh - hor
+    letx sh: /[]
+    letx wob: /[]
+    letx k: 0
+    cycle while k <| rows: [
+        letx fk: k * 1.0
+        list.push(sh, 0.74 + 0.20 * sin(fk * 0.85 + 2.1 * t) + 0.08 * cos(fk * 2.2 - 1.4 * t))
+        list.push(wob, num.round(2.1 * sin(fk * 0.72 + 1.9 * t)))
+        k = k + 1
+    ]
+    // Mirror-image of the sky's conservative band, indexed by source column
+    // sx (the lake wobble shifts sx away from cx).
+    letx wlo: /[]
+    letx whi: /[]
+    letx wi: 0
+    cycle while wi <| GW: [
+        letx alo: ea[wi] - ha[wi]
+        letx blo_v: eb[wi] - hb[wi]
+        letx lo: alo
+        if blo_v <| lo: [ lo = blo_v ]
+        letx ahi: ea[wi] + 3.5
+        letx bhi_v: eb[wi] + 2.8
+        letx hi: ahi
+        if bhi_v |> hi: [ hi = bhi_v ]
+        list.push(wlo, lo - 1.0)
+        list.push(whi, hi + 1.0)
+        wi = wi + 1
+    ]
+    letx drawn: 0
+    letx cy: hor
+    letx moon_cx: num.round(MOON_X)
+    cycle while cy <| gh: [
+        letx krow: cy - hor
+        letx px_row: cy * cell
+        letx tile: cell * step
+        letx mir_y: hor - (krow + 1) * 1.45
+        letx fade: 1.0 - 0.52 * krow / (rows - 1)
+        letx row_sh: sh[krow]
+        letx refl: 0.48 * row_sh * fade
+        letx wobble: wob[krow]
+        letx base_r: wr[cy]
+        letx base_g: wg[cy]
+        letx base_b: wb[cy]
+        letx base_col: pack_rgb(base_r, base_g, base_b)
+        letx cx: 0
+        cycle while cx <| gw: [
+            letx sx: cx + wobble
+            if sx <| 0: [ sx = 0 ]
+            if sx >= gw: [ sx = gw - 1 ]
+            letx gA: 0.0
+            letx gB: 0.0
+            // shimmering moon road down the lake
+            letx dm: num.abs(cx - moon_cx)
+            letx has_road: dm <| 7.0
+            // Skip the aurora maths when the mirrored row is outside both
+            // ribbon bands; those cells then reuse the row base colour.
+            if mir_y |> wlo[sx] and mir_y <| whi[sx]: [
+                letx eav: ea[sx]
+                letx hav: ha[sx]
+                letx rav: ra[sx]
+                letx ebv: eb[sx]
+                letx hbv: hb[sx]
+                letx rbv: rb[sx]
+                if mir_y <= eav: [
+                    letx d: (eav - mir_y) / hav
+                    if d <| 1.0: [
+                        letx kk: 1.0 - d
+                        gA = kk * kk * rav
+                    ]
+                ] else: [
+                    letx d: (mir_y - eav) / 3.5
+                    if d <| 1.0: [
+                        letx kk: 1.0 - d
+                        gA = kk * kk * rav
+                    ]
+                ]
+                if mir_y <= ebv: [
+                    letx d: (ebv - mir_y) / hbv
+                    if d <| 1.0: [
+                        letx kk: 1.0 - d
+                        gB = kk * kk * rbv
+                    ]
+                ] else: [
+                    letx d: (mir_y - ebv) / 2.8
+                    if d <| 1.0: [
+                        letx kk: 1.0 - d
+                        gB = kk * kk * rbv
+                    ]
+                ]
+            ]
+            letx col: base_col
+            if gA != 0.0 or gB != 0.0 or has_road: [
+                letx rv: base_r
+                letx gv: base_g
+                letx bv: base_b
+                if gA != 0.0 or gB != 0.0: [
+                    letx gA2: gA * gA
+                    letx gB2: gB * gB
+                    letx rA3: gA2 * gA
+                    letx rB3: gB2 * gB
+                    rv = base_r + (ar * gA + acr * rA3 + br * gB + bcr * rB3) * refl
+                    gv = base_g + (ag * gA + acg * rA3 + bg * gB + bcg * rB3) * refl
+                    bv = base_b + (ab * gA + acb * rA3 + bb * gB + bcb * rB3) * refl
+                ]
+                if has_road: [
+                    letx mw: (7.0 - dm) / 7.0
+                    letx path: mw * mw * row_sh * fade
+                    rv = rv + 135.0 * path
+                    gv = gv + 118.0 * path
+                    bv = bv + 78.0 * path
+                ]
+                col = pack_rgb(rv, gv, bv)
+            ]
+            fill_rect(win, cx * cell, px_row, tile, tile, col)
+            drawn = drawn + 1
+            cx = cx + step
+        ]
+        cy = cy + step
+    ]
+    <~ drawn
+]
+
+// ── moon, stars, boat, fireflies ───────────────────────────────────────────
+func draw_moon(win: handle, sr: list, sg: list, sb: list) -> int: [
+    letx drawn: 0
+    letx y: 2
+    cycle while y <= 34: [
+        letx x: 116
+        cycle while x <= 152: [
+            letx dx: x - MOON_X
+            letx dy: y - MOON_Y
+            letx d: sqrt(dx * dx + dy * dy)
+            if d <= MOON_R: [
+                // limb-darkened disc with two soft craters
+                letx limb: d / MOON_R
+                letx lum: 1.0 - 0.24 * limb * limb
+                letx rr: 248.0 * lum
+                letx gg: 240.0 * lum
+                letx bb: 212.0 * lum
+                letx c1: (x - 132.0) * (x - 132.0) + (y - 14.5) * (y - 14.5)
+                if c1 <| 2.2: [
+                    rr = rr - 20.0
+                    gg = gg - 18.0
+                    bb = bb - 15.0
+                ]
+                letx c2: (x - 136.0) * (x - 136.0) + (y - 17.5) * (y - 17.5)
+                if c2 <| 1.4: [
+                    rr = rr - 15.0
+                    gg = gg - 13.0
+                    bb = bb - 11.0
+                ]
+                fill_rect(win, x * CELL, y * CELL, CELL, CELL, pack_rgb(rr, gg, bb))
+                drawn = drawn + 1
+            ] else: [
+                if d <| MOON_HALO: [
+                    letx k: 1.0 - (d - MOON_R) / (MOON_HALO - MOON_R)
+                    letx glow: pow(k, 2.2)
+                    letx rr: sr[y] + 72.0 * glow + 16.0 * glow * glow
+                    letx gg: sg[y] + 88.0 * glow + 10.0 * glow * glow
+                    letx bb: sb[y] + 118.0 * glow + 4.0 * glow * glow
+                    fill_rect(win, x * CELL, y * CELL, CELL, CELL, pack_rgb(rr, gg, bb))
+                    drawn = drawn + 1
+                ]
+            ]
+            x = x + 1
+        ]
+        y = y + 1
+    ]
+    <~ drawn
+]
+
+func draw_stars(win: handle, stars: list, t: float) -> int: [
+    letx drawn: 0
+    letx cell: CELL
+    letx i: 0
+    cycle while i <| list.len(stars): [
+        letx s: stars[i]
+        letx tw: 0.55 + 0.45 * sin(t * s[3] + s[2])
+        if tw |> 0.16: [
+            letx kind: s[4]
+            letx cr: 200.0
+            letx cg: 224.0
+            letx cb: 255.0
+            if kind |> 0.34: [
+                cr = 255.0
+                cg = 234.0
+                cb = 198.0
+            ]
+            if kind |> 0.68: [
+                cr = 198.0
+                cg = 255.0
+                cb = 232.0
+            ]
+            letx col: pack_rgb(cr * tw, cg * tw, cb * tw)
+            letx px: s[0] * cell + s[5]
+            letx py: s[1] * cell + s[6]
+            draw_pixel(win, px, py, col)
+            if kind |> 0.84: [
+                // the brightest stars get a tiny 2x2 glint
+                draw_pixel(win, px + 1, py, col)
+                draw_pixel(win, px, py + 1, col)
+                draw_pixel(win, px + 1, py + 1, col)
+            ]
+            drawn = drawn + 1
+        ]
+        i = i + 1
+    ]
+    <~ drawn
+]
+
+// A small lantern-lit boat; `bob` is the vertical rock in pixels (+-2).
+func draw_boat(win: handle, bob: int) -> int: [
+    letx px: 150
+    letx py: 310 + bob
+    letx ink: 14 * 65536 + 19 * 256 + 44
+    letx ink2: 9 * 65536 + 13 * 256 + 32
+    letx ink3: 6 * 65536 + 9 * 256 + 23
+    letx rim: 36 * 65536 + 48 * 256 + 86
+    // hull: stepped rows with a cool moonlit rim on top
+    fill_rect(win, px - 22, py, 44, 4, ink)
+    fill_rect(win, px - 22, py, 44, 1, rim)
+    fill_rect(win, px - 15, py + 4, 30, 4, ink2)
+    fill_rect(win, px - 8, py + 8, 16, 2, ink3)
+    // mast and a stepped, moonlit sail
+    fill_rect(win, px + 1, py - 31, 2, 31, ink)
+    fill_rect(win, px + 3, py - 30, 18, 4, 27 * 65536 + 40 * 256 + 86)
+    fill_rect(win, px + 3, py - 26, 14, 4, 21 * 65536 + 33 * 256 + 74)
+    fill_rect(win, px + 3, py - 22, 10, 4, 16 * 65536 + 26 * 256 + 62)
+    fill_rect(win, px + 3, py - 18, 6, 4, 12 * 65536 + 20 * 256 + 50)
+    fill_rect(win, px + 3, py - 14, 3, 4, 9 * 65536 + 15 * 256 + 40)
+    // hanging arm + lantern glow (outer, mid, core), then the cap
+    fill_rect(win, px - 15, py - 31, 16, 2, ink)
+    fill_rect(win, px - 14, py - 29, 2, 6, ink)
+    fill_rect(win, px - 20, py - 24, 16, 16, 68 * 65536 + 46 * 256 + 17)
+    fill_rect(win, px - 18, py - 22, 12, 12, 112 * 65536 + 74 * 256 + 26)
+    fill_rect(win, px - 16, py - 20, 8, 8, 182 * 65536 + 122 * 256 + 42)
+    fill_rect(win, px - 15, py - 19, 6, 6, 255 * 65536 + 226 * 256 + 138)
+    fill_rect(win, px - 16, py - 25, 8, 2, ink)
+    // broken golden reflection under the lantern
+    fill_rect(win, px - 13, py + 14, 11, 2, 132 * 65536 + 88 * 256 + 34)
+    fill_rect(win, px - 8, py + 19, 7, 2, 98 * 65536 + 64 * 256 + 26)
+    fill_rect(win, px - 12, py + 24, 6, 2, 68 * 65536 + 44 * 256 + 20)
+    <~ 26
+]
+
+func draw_fireflies(win: handle, flies: list, t: float) -> int: [
+    letx drawn: 0
+    letx cell: CELL
+    letx i: 0
+    cycle while i <| list.len(flies): [
+        letx f: flies[i]
+        letx fx: f[0] + sin(t * f[3] * 0.7 + f[2]) * 4.5
+        letx fy: f[1] + cos(t * f[3] * 0.5 + f[2] * 1.3) * 2.2
+        letx pul: 0.5 + 0.5 * sin(t * 2.1 + f[2] * 2.0)
+        letx px: num.round(fx * cell)
+        letx py: num.round(fy * cell)
+        if pul |> 0.22: [
+            fill_rect(win, px - 2, py - 2, 5, 5, pack_rgb(26.0 * pul, 52.0 * pul, 18.0 * pul))
+            fill_rect(win, px - 1, py - 1, 3, 3, pack_rgb(120.0 * pul, 170.0 * pul, 48.0 * pul))
+            draw_pixel(win, px, py, pack_rgb(228.0 * pul, 255.0 * pul, 142.0 * pul))
+            drawn = drawn + 1
+        ]
+        i = i + 1
+    ]
+    <~ drawn
+]
+
+// Click ripples: flattened ellipses of light that fade over 2.4 s.
+func draw_ripples(win: handle, ripples: list, t: float, wt: list) -> int: [
+    letx drawn: 0
+    letx i: 0
+    cycle while i <| list.len(ripples): [
+        letx rp: ripples[i]
+        letx age: t - rp[2]
+        if age >= 0.0 and age <| 2.4: [
+            letx alpha: 1.0 - age / 2.4
+            letx rad: 6.0 + age * 56.0
+            letx ry: rad * 0.58
+            letx segs: 80
+            letx j: 0
+            cycle while j <| segs: [
+                letx ang: j * TAU / segs
+                letx px: num.round(rp[0] + cos(ang) * rad)
+                letx py: num.round(rp[1] + sin(ang) * ry)
+                letx tw: 0.55 + 0.45 * sin(j * 0.9 + t * 4.0)
+                letx a: alpha * tw
+                letx col: pack_rgb((wt[0] + wt[3] + 60.0) * a,
+                                   (wt[1] + wt[4] + 60.0) * a,
+                                   (wt[2] + wt[5] + 60.0) * a)
+                draw_pixel(win, px, py, col)
+                draw_pixel(win, px + 1, py, col)
+                if age <| 1.2: [ draw_pixel(win, px, py + 1, col) ]
+                drawn = drawn + 1
+                j = j + 1
+            ]
+        ]
+        i = i + 1
+    ]
+    <~ drawn
+]
+
+// Pixel-font label using a 5x7 map; returns how many font cells were lit.
+func draw_label(win: handle, text: str, x0: int, y0: int, col: int,
+                scale: int) -> int: [
+    letx drawn: 0
+    letx i: 0
+    cycle while i <| str.len(text): [
+        letx ch: str.char(text, i)
+        if ch != " ": [
+            letx rows: FONT[ch]
+            letx ry: 0
+            cycle while ry <| 7: [
+                letx line: rows[ry]
+                letx rx: 0
+                cycle while rx <| 5: [
+                    if line[rx] == "1": [
+                        fill_rect(win, x0 + i * 12 + rx * scale, y0 + ry * scale,
+                                  scale, scale, col)
+                        drawn = drawn + 1
+                    ]
+                    rx = rx + 1
+                ]
+                ry = ry + 1
+            ]
+        ]
+        i = i + 1
+    ]
+    <~ drawn
+]
+
+func draw_title(win: handle) -> int: [
+    letx ink: 5 * 65536 + 8 * 256 + 23
+    letx glow: 8 * 65536 + 16 * 256 + 38
+    letx cool: 186 * 65536 + 240 * 256 + 232
+    letx accent: 46 * 65536 + 196 * 256 + 156
+    letx sub: 122 * 65536 + 188 * 256 + 200
+    // soft drop shadow, then the title, accent bar and small wordmark
+    draw_label(win, "AURORA", 18, 14, glow, 2)
+    letx n: draw_label(win, "AURORA", 16, 12, cool, 2)
+    fill_rect(win, 16, 28, 26, 2, accent)
+    fill_rect(win, 44, 28, 8, 2, 22 * 65536 + 84 * 256 + 86)
+    n = n + draw_label(win, "BLOOMX", 16, 33, sub, 1)
+    n = n + draw_label(win, "BLOOMX", 17, 34, ink, 1)
+    <~ n
+]
+
+// Full frame: about 16 000 fill_rect calls plus a few hundred pixel calls.
+func draw_frame(win: handle, t: float, palette: int, ripples: list,
+                stars: list, flies: list, rows: list, ridge: list,
+                step: int, hud: str) -> int: [
+    letx cols: build_columns(t)
+    letx ea: cols[0]
+    letx eb: cols[1]
+    letx ha: cols[2]
+    letx hb: cols[3]
+    letx ra: cols[4]
+    letx rb: cols[5]
+    letx wt: palette_weights(palette)
+    letx sr: rows[0]
+    letx sg: rows[1]
+    letx sb: rows[2]
+    letx wr: rows[3]
+    letx wg: rows[4]
+    letx wb: rows[5]
+
+    letx n: draw_sky(win, wt, ea, eb, ha, hb, ra, rb, sr, sg, sb, ridge, step)
+    n = n + draw_water(win, wt, ea, eb, ha, hb, ra, rb, wr, wg, wb, t, step)
+    n = n + draw_moon(win, sr, sg, sb)
+    n = n + draw_stars(win, stars, t)
+    n = n + draw_boat(win, num.round(sin(t * 1.25) * 2.0))
+    n = n + draw_fireflies(win, flies, t)
+    n = n + draw_ripples(win, ripples, t, wt)
+    n = n + draw_title(win)
+    // HUD: active quality letter, effective render grid and measured FPS.
+    n = n + draw_label(win, hud, 16, H - 26, 122 * 65536 + 188 * 256 + 200, 1)
+    <~ n
+]
+
+// Read the real framebuffer back through get_pixel and write a P3 PPM.
+// Returns the number of pixels exported (or -1 on a failed write).
+func save_ppm(win: handle, path: str, w: int, h: int) -> int: [
+    letx header: "P3\n" + str.from(w) + " " + str.from(h) + "\n255\n"
+    try: [
+        io.write_file(path, header)
+    ] catch err: [
+        <~ -1
+    ]
+    letx written: 0
+    letx y: 0
+    cycle while y <| h: [
+        letx chunk: ""
+        letx in_chunk: 0
+        letx x: 0
+        cycle while x <| w: [
+            letx c: get_pixel(win, x, y)
+            if c <| 0: [ c = 0 ]
+            chunk = chunk + str.from(c / 65536) + " " + str.from((c / 256) % 256) + " " + str.from(c % 256) + " "
+            in_chunk = in_chunk + 1
+            if in_chunk == 32: [
+                io.append_file(path, chunk + "\n")
+                chunk = ""
+                in_chunk = 0
+                written = written + 32
+            ]
+            x = x + 1
+        ]
+        if in_chunk |> 0: [
+            io.append_file(path, chunk + "\n")
+            written = written + in_chunk
+        ]
+        y = y + 1
+    ]
+    <~ written
+]
+
+// ── main ───────────────────────────────────────────────────────────────────
+letx args: sys.args()
+letx snapshot: false
+letx save_path: ""
+letx snap_t: 2.4
+letx quality: "high"
+letx step_override: 0
+letx ai: 0
+cycle while ai <| list.len(args): [
+    letx arg: args[ai]
+    if arg == "--save": [
+        ai = ai + 1
+        if ai <| list.len(args): [
+            snapshot = true
+            save_path = args[ai]
+        ]
+    ] else: [
+        if arg == "--t": [
+            ai = ai + 1
+            if ai <| list.len(args): [ snap_t = num.float(args[ai]) ]
+        ] else: [
+            if arg == "--quality": [
+                ai = ai + 1
+                if ai <| list.len(args): [
+                    letx q: args[ai]
+                    if q == "high" or q == "balanced" or q == "fast": [
+                        quality = q
+                    ] else: [
+                        write("unknown quality: ", q, " (use high, balanced or fast)")
+                        exit(2)
+                    ]
+                ] else: [
+                    write("--quality needs a value (high, balanced or fast)")
+                    exit(2)
+                ]
+            ] else: [
+                if arg == "--step": [
+                    ai = ai + 1
+                    if ai <| list.len(args): [
+                        letx sv: 0
+                        letx sok: 1
+                        try: [
+                            sv = num.int(args[ai])
+                        ] catch e: [
+                            sok = 0
+                        ]
+                        if sok == 1 and sv >= 1 and sv <| 21: [
+                            step_override = sv
+                        ] else: [
+                            write("--step needs an integer from 1 to 20 (got ", args[ai], ")")
+                            exit(2)
+                        ]
+                    ] else: [
+                        write("--step needs a value (1 to 20)")
+                        exit(2)
+                    ]
+                ] else: [
+                if arg == "--help" or arg == "-h": [
+                    write("usage: bloomx examples/06-ffi/gfx_aurora.bx [--quality high|balanced|fast] [--step 1..20] [--save out.ppm] [--t seconds]")
+                    write("  quality: high = 160x100 tiles (default), balanced = 80x50, fast = 40x25")
+                    write("  step: custom tile step 1..20 (overrides --quality; 1 = finest, 20 = coarsest)")
+                    write("  interactive: Space pause, C palette, R clear ripples, click ripple, Esc quit")
+                    exit(0)
+                ]
+            ]
+            ]
+        ]
+    ]
+    ai = ai + 1
+]
+
+letx qname: quality
+letx qstep: 1
+letx qtag: "H"
+if quality == "balanced": [
+    qstep = 2
+    qtag = "B"
+]
+if quality == "fast": [
+    qstep = 4
+    qtag = "F"
+]
+if step_override |> 0: [
+    qstep = step_override
+    qtag = "S" + str.from(step_override)
+    qname = "step " + str.from(step_override)
+]
+// Ceil so a step that does not divide the grid reports every tile drawn.
+letx gtw: (GW + qstep - 1) / qstep
+letx gth: (GH + qstep - 1) / qstep
+write("quality: ", qname, "  render grid: ", gtw, "x", gth,
+      " tiles of ", CELL * qstep, "x", CELL * qstep, " px")
+
+letx title: "BloomX AURORA - Space pause | C palette | R clear | click ripple | Esc quit"
+if snapshot: [ title = "BloomX AURORA - snapshot" ]
+letx win: create_window(W, H, title)
+if win == none: [
+    write("could not create window (is SDL2 available and shim built? try: make -C shim)")
+    exit(1)
+]
+
+letx rows: build_rows()
+letx ridge: build_ridge()
+letx stars: build_stars()
+letx flies: build_fireflies()
+letx ripples: /[]
+letx palette: 0
+letx paused: false
+letx sim_t: 0.0
+letx last_ms: sys.time_ms()
+letx running: true
+letx snap_frame: 0
+letx frames: 0
+letx events_seen: 0
+letx clicks: 0
+letx injected: 0
+letx saved_pixels: 0
+letx last_cells: 0
+letx fps: 0
+letx fps_t0: sys.time_ms()
+letx fps_frames: 0
+
+// Snapshot mode: queue synthetic input (move, click on the lake, release)
+// via inject_event, then poll_event drains it in the first frame.
+if snapshot: [
+    if inject_event(win, 3, 356, 332) == 1: [ injected = injected + 1 ]
+    if inject_event(win, 4, 360, 332) == 1: [ injected = injected + 1 ]
+    if inject_event(win, 5, 360, 332) == 1: [ injected = injected + 1 ]
+]
+
+letx kind: 0
+letx ev_a: 0
+letx ev_b: 0
+
+cycle while running: [
+    letx now_ms: sys.time_ms()
+    if not snapshot: [
+        fps_frames = fps_frames + 1
+        letx fdt: now_ms - fps_t0
+        if fdt >= 500: [
+            fps = num.round(fps_frames * 1000.0 / fdt)
+            fps_t0 = now_ms
+            fps_frames = 0
+        ]
+    ]
+    letx t: sim_t
+    if snapshot: [
+        if snap_frame == 0: [
+            t = snap_t - 0.55
+            if t <| 0.0: [ t = 0.0 ]
+        ] else: [
+            t = snap_t
+        ]
+    ] else: [
+        if not paused: [
+            sim_t = sim_t + (now_ms - last_ms) / 1000.0
+            t = sim_t
+        ]
+    ]
+    last_ms = now_ms
+
+    // Drain the flattened SDL event queue (out parameters + int32 result).
+    cycle while poll_event(win, &kind, &ev_a, &ev_b) == 1: [
+        events_seen = events_seen + 1
+        if kind == 6: [ running = false ]
+        if kind == 1: [
+            if ev_a == 27: [ running = false ]
+            if ev_a == 32: [ paused = not paused ]
+            if ev_a == 99 or ev_a == 67: [ palette = (palette + 1) % 3 ]
+            if ev_a == 114: [ ripples = /[] ]
+        ]
+        if kind == 4: [
+            if list.len(ripples) |> 7: [
+                ripples = list.slice(ripples, 1, list.len(ripples))
+            ]
+            list.push(ripples, /[ ev_a, ev_b, t ])
+            clicks = clicks + 1
+        ]
+    ]
+
+    // clear() wipes the shim's private buffer before each animated frame;
+    // the scene itself is painted with fill_rect / draw_pixel.
+    clear(win, 0)
+    letx hud: qtag + " " + str.from(gtw) + "X" + str.from(gth) + " " + str.from(fps) + "FPS"
+    last_cells = draw_frame(win, t, palette, ripples, stars, flies, rows, ridge, qstep, hud)
+    present(win)
+    frames = frames + 1
+
+    if snapshot: [
+        if snap_frame == 0: [
+            snap_frame = 1
+        ] else: [
+            saved_pixels = save_ppm(win, save_path, W, H)
+            letx center_px: get_pixel(win, 360, 332)
+            letx corner: get_pixel(win, 0, 0)
+            letx moon_px: get_pixel(win, 536, 64)
+            if saved_pixels == W * H: [
+                write("snapshot: ", save_path, " ", W, "x", H, " pixels=", saved_pixels)
+            ] else: [
+                write("snapshot: write failed (", saved_pixels, ")")
+            ]
+            write("events=", events_seen, " injected=", injected, " clicks=", clicks,
+                  " frames=", frames, " cells=", last_cells)
+            write("readback: center=", center_px, " corner=", corner, " moon=", moon_px)
+            running = false
+        ]
+    ] else: [
+        sys.sleep(12)
+    ]
+]
+
+// `destroy_window` is declared `consumes`: this retires the handle token.
+destroy_window(win)
+
+if not snapshot: [
+    write("closed: frames=", frames, " clicks=", clicks, " events=", events_seen)
+]

@@ -1,0 +1,92 @@
+// test_jit_builtins.bx — A7: more native builtins.  num.log, num.exp,
+// num.sigmoid, num.tanh, num.relu (int or float arguments, float result,
+// num.log raises the VM's domain error for x <= 0), bool(x) (value_truthy of
+// a number, bool, catch-variable string or list) and len(xs) / list.len(xs)
+// of a list variable or list parameter (int result).  Everything else still
+// declines to the VM (len of a string, bool of nothing, string builtins).
+// Output must match the pure VM (BLOOMX_JIT_FASTPATH=0).
+
+// 1. float builtins in a native loop, mixed int and float arguments
+letx i: 0
+letx s: 0.0
+letx rel: 0
+cycle while i <| 8: [
+    s = s + num.exp(float(i) * 0.25) + num.sigmoid(i) + num.tanh(float(i) * 0.5)
+    s = s + num.log(float(i) + 1.0) + num.relu(float(i) - 3.5) + num.log(i + 1)
+    rel = rel + int(num.relu(float(i) - 2.0)) + int(num.relu(2.0 - float(i)))
+    i = i + 1
+]
+write("math", s, rel)
+
+// 2. num.log domain errors (x <= 0): caught in a native loop, message is the
+//    VM's exact "num.log() requires x > 0, got %g"
+letx j: 0
+letx r: 0.0
+letx nerr: 0
+cycle while j <| 6: [
+    try: [
+        r = r + num.log(float(j) - 2.0)
+    ] catch e: [
+        nerr = nerr + 1
+        if str.has(e, "requires x > 0"): [ r = r - 1.0 ]
+    ]
+    j = j + 1
+]
+write("logerr", r, nerr)
+
+// 3. bool() on numbers, bools and the catch-variable string
+letx k: 0
+letx bc: 0
+cycle while k <| 5: [
+    letx nz: k != 2
+    letx fz: float(k) - 2.5
+    try: [
+        letx q: 10 / (k - 3)
+        if bool(q): [ bc = bc + 1 ]
+        if bool(nz): [ bc = bc + 2 ]
+        if bool(fz): [ bc = bc + 30 ]
+        if not bool(k - 4): [ bc = bc + 100 ]
+    ] catch e: [
+        if bool(e): [ bc = bc + 1000 ]
+        if bool(0.0 - 0.0): [ bc = bc + 5000 ] else: [ bc = bc + 7 ]
+    ]
+    k = k + 1
+]
+write("bool", bc)
+
+// 4. len() and list.len() of a list variable in a native loop, and bool(list)
+letx xs: /[3, 1, 4, 1, 5, 9]
+letx m: 0
+letx tot: 0
+cycle while m <| 3: [
+    letx n: len(xs)
+    tot = tot + n + list.len(xs)
+    if bool(xs): [ tot = tot + 1 ]
+    m = m + 1
+]
+write("lenloop", tot)
+
+// 5. list parameters in a function body: len, list.len, bool(list) and float
+//    builtins of list elements
+func lsum(a: list, b: list) -> int: [
+    letx n: len(a)
+    letx t: 0
+    cycle each v in a: [ t = t + v ]
+    if bool(b): [ t = t + 1 ]
+    if not b: [ t = t + 1000 ]
+    <~ t + n + list.len(a)
+]
+func fsum(fs: list) -> float: [
+    letx t: 0.0
+    cycle each v in fs: [ t = t + num.sigmoid(v) + num.relu(v - 1.0) ]
+    <~ t + float(len(fs))
+]
+write("lenfunc", lsum(/[10, 20, 30], /[1]), lsum(/[1, 2], /[5, 6]))
+write("fsum", fsum(/[0.5, 1.5, 2.5]))
+
+// 6. erroring argument to a builtin fires its own error first
+try: [
+    letx z: 0
+    letx never: num.exp(1 / z)
+    write("never", never)
+] catch e: [ write("caught", e) ]

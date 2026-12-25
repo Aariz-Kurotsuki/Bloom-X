@@ -1,0 +1,11 @@
+letx i: 0
+letx s: 0
+cycle while i <| 2000000: [
+    switch i % 3: [
+        case 0: [ s = s + 1 ]
+        case 1: [ s = s + 2 ]
+        else: [ s = s + 3 ]
+    ]
+    i = i + 1
+]
+write(str(s))

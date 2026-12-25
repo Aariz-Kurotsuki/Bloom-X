@@ -1,0 +1,19 @@
+// M2 benchmark: nested calls inside argument lists, called from a native
+// loop body (9b inlining first, then native_call): `outer` is itself a
+// native callee whose body nests inc/dbl calls in noinline4's arguments.
+func inc(x: int) -> int: [ <~ x + 1 ]
+func dbl(x: int) -> int: [ <~ x * 2 ]
+func noinline4(a: int, b: int, c: int, d: int) -> int: [
+    <~ a * 2 + b * 3 + c * 5 + d * 7
+]
+func outer(x: int) -> int: [
+    <~ noinline4(inc(x), dbl(x), inc(dbl(x)), dbl(inc(x)))
+]
+letx i: 0
+letx s: 0
+letx n: 200000
+cycle while i <| n: [
+    s = s + outer(i)
+    i = i + 1
+]
+write(s)

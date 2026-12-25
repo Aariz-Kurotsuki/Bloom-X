@@ -1,0 +1,13 @@
+letx xs: /[]
+letx k: 0
+cycle while k <| 1000: [
+    k = k + 1
+    (k) :> xs
+]
+letx s: 0
+letx r: 0
+cycle 2000: [
+    r = r + 1
+    cycle each x in xs: [ s = s + x ]
+]
+write(str(s), str(r))

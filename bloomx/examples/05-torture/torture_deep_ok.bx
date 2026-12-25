@@ -1,0 +1,207 @@
+// torture_deep_ok.bx — 100 nested parens/blocks, safely under limits
+letx x: ((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((1))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))
+assert(x == 1)
+letx y: 0
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+if true: [
+y = 5
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+]
+assert(y == 5)
+write("deep ok")

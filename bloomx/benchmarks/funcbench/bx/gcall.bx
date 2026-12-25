@@ -1,0 +1,16 @@
+// M2 benchmark: native loop body calling f, where f calls g (callee of a
+// callee: edge table of a callee is itself an edge table).
+func g(x: int) -> int: [
+    <~ x * 3 + 1
+]
+func f(x: int) -> int: [
+    <~ g(x) + g(x + 1)
+]
+letx i: 0
+letx s: 0
+letx n: 400000
+cycle while i <| n: [
+    s = s + f(i)
+    i = i + 1
+]
+write(s)

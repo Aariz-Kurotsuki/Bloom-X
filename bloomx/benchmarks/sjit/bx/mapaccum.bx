@@ -1,0 +1,8 @@
+letx i: 0
+letx m: #{}
+cycle while i <| 150000: [
+    m["a"] = i
+    m["b"] = i * 2 + 1
+    i = i + 1
+]
+write(map.get(m, "a") + map.get(m, "b"))

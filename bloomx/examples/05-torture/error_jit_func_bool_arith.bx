@@ -1,0 +1,9 @@
+// error_jit_func_bool_arith.bx — expected-fail: arithmetic on a bool inside
+// a native function body (item 9c, M1).  The specialization declines, the
+// VM runs the body and raises its own type-mismatch error.
+func bad(flag: bool, n: int) -> int: [
+    if flag: [ <~ n + flag ]
+    <~ n
+]
+write("before")
+write(bad(true, 1))

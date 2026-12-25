@@ -1,0 +1,116 @@
+// test_sjit_lists.bx — SJIT Stage 3: list functions run natively.
+// Output and exit status must be byte-identical to the pure VM
+// (BLOOMX_JIT_FASTPATH=0), to the JIT-only build (BLOOMX_SJIT=0) and to
+// JIT+SJIT (BLOOMX_SJIT=1).  Exercises:
+//   - homogeneous list literals, /[] fixed by a first push, str.split
+//   - list.push, list.pop, list.sort, list.first, list.last, len,
+//     index read/write (including a negative index)
+//   - copy-on-write aliasing: a local copy split from its source, mutated
+//     through one side while traces verify the other side is unchanged
+//   - returning a list to the VM caller, then mutating it there
+//   - if/else joins where both branches keep the same element type
+//   - functions with a str parameter so the JIT declines and SJIT owns the
+//     call; runtime errors (OOR read/write, empty pop/first/last, bool
+//     sort len-2) are caught here with the VM's exact wording.
+// Uncaught error parity lives in tools/sjit_cow_corpus.py and
+// tools/sjit_fault_corpus.py; CLI checks live in tools/run_cli_tests.sh.
+
+func build(tag) -> list: [
+    letx a: /[3, 1, 2]
+    letx b: a
+    list.push(b, 4)
+    list.sort(b)
+    <~ b
+]
+
+func traced(tag) -> str: [
+    letx out: ""
+    letx a: /[3, 1, 2]
+    letx b: a
+    list.push(b, 4)
+    out = out + str.join(a, ",") + " | " + str.join(b, ",") + "\n"
+    list.sort(b)
+    out = out + str.join(a, ",") + " | " + str.join(b, ",") + "\n"
+    a[0] = 9
+    out = out + str.join(a, ",") + " | " + str.join(b, ",") + "\n"
+    letx p: list.pop(b)
+    out = out + str.join(a, ",") + " | " + str.join(b, ",") + " | " + str.from(p) + "\n"
+    out = out + str.from(list.first(a)) + " " + str.from(list.last(a)) + "\n"
+    <~ out
+]
+
+func fresh(n, tag) -> list: [
+    letx a: /[]
+    list.push(a, n)
+    list.push(a, 7)
+    a[-1] = 5
+    <~ a
+]
+
+func branches(flag, tag) -> str: [
+    letx a: /[5, 2]
+    letx b: a
+    if flag: [
+        list.push(b, 9)
+    ] else: [
+        list.sort(b)
+    ]
+    <~ str.join(a, ",") + " / " + str.join(b, ",")
+]
+
+func from_split(s, tag) -> str: [
+    letx a: str.split(s, ",")
+    list.sort(a)
+    if len(a) |> 0: [
+        <~ list.first(a) + ":" + list.last(a) + ":" + str.join(a, "|")
+    ]
+    <~ "empty"
+]
+
+func guarded(tag) -> str: [
+    letx a: /[10, 20]
+    letx b: a
+    letx p: list.pop(a)
+    <~ str.join(a, ",") + ":" + str.join(b, ",") + ":" + str.from(p)
+]
+
+write(build("t"))
+write(traced("t"))
+write(fresh(4, "t"))
+write(branches(true, "t"))
+write(branches(false, "t"))
+write(from_split("pear,apple,fig", "t"))
+write(from_split("", "t"))
+write(guarded("t"))
+
+// VM caller mutations on a returned list
+letx r: build("t")
+list.push(r, 5)
+write(r)
+letx q: r
+r[0] = 99
+write(q)
+write(r)
+
+// Caught errors: exact VM wording, read vs write, empty pop/first/last
+try: [
+    write(guarded("t") + ":")
+    letx z: /[1, 2]
+    write(z[5])
+] catch e: [
+    write("read: " + str.from(e))
+]
+try: [
+    letx z: /[1, 2]
+    z[5] = 1
+] catch e: [
+    write("write: " + str.from(e))
+]
+
+func two_bools(tag) -> list: [
+    letx b: /[true, false]
+    list.sort(b)
+    <~ b
+]
+
+try: [ write(two_bools("t")) ] catch e: [ write("sort: " + str.from(e)) ]

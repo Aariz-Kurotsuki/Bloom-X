@@ -1,0 +1,4 @@
+// error_default_params_arity.bx — expected-fail: too few arguments
+
+func add(a: int, b: int = 2) -> int: [ <~ a + b ]
+write(add())

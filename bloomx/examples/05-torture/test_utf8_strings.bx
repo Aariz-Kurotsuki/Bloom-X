@@ -1,0 +1,52 @@
+// test_utf8_strings.bx — strings are UTF-8; character operations count code
+// points, str.bytes counts bytes (used by networking/binary data).
+
+letx s: "héllo"
+assert(str.len(s) == 5)              // code points
+assert(str.bytes(s) == 6)            // bytes (é is 2 bytes)
+assert(str.char(s, 1) == "é")
+assert(str.char(s, 4) == "o")
+assert(str.char(s, -1) == "o")
+assert(str.char(s, -5) == "h")
+assert(s[1] == "é")                  // string indexing follows characters
+assert(s[-2] == "l")
+
+// str.index returns a character index, consistent with str.char
+assert(str.index(s, "l") == 2)
+assert(str.index(s, "é") == 1)
+assert(str.index(s, "z") == -1)
+assert(str.index(s, "") == 0)
+
+// emoji / multi-byte outside the BMP
+letx e: "a😀b"
+assert(str.len(e) == 3)
+assert(str.bytes(e) == 6)
+assert(str.char(e, 1) == "😀")
+assert(e[1] == "😀")
+assert(str.index(e, "b") == 2)
+
+// escapes that produce multi-byte UTF-8
+assert(str.len("\u00e9") == 1)
+assert(str.bytes("\u00e9") == 2)
+assert(str.len("\u20ac") == 1)
+assert(str.bytes("\u20ac") == 3)
+assert(str.char("\u20ac", 0) == "€")
+
+// ASCII is unchanged
+assert(str.len("hello") == 5)
+assert(str.bytes("hello") == 5)
+assert(str.char("hello", 0) == "h")
+
+// out-of-range still errors
+letx caught: ""
+try: [ write(str.char("héllo", 5)) ] catch err: [ caught = err ]
+assert(str.has(caught, "out of range"))
+caught = ""
+try: [ write("héllo"[5]) ] catch err: [ caught = err ]
+assert(str.has(caught, "out of range"))
+
+// stdlib helpers built on str.len/str.char follow characters too
+assert(str.upper("héllo") == "HéLLO")     // ASCII-only case mapping, as before
+assert(str.has(s, "éll"))
+
+write("utf8 ok")

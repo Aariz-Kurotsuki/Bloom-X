@@ -1,0 +1,475 @@
+// tools/gfxbench/bench_aurora.bx — BloomX driver for the AURORA sky+water
+// benchmark. The scene functions below are copied verbatim from
+// examples/06-ffi/gfx_aurora.bx (build_rows, build_ridge, build_columns,
+// draw_sky, draw_water, palette_weights, pack_rgb); keep them in sync.
+//
+// Usage: bloomx bench_aurora.bx [label]
+// Draws 20 full-detail sky+water frames (16,000 fill_rect calls per frame,
+// t = 2.4 + 0.016*i) into the same 640x400 shim window as the other drivers
+// and prints "<label> aurora <frames> <seconds> <checksum>".
+// Headless: SDL_VIDEODRIVER=dummy (the runner sets it).
+// Run from the bloomx directory (bridge paths are relative to cwd).
+resonate "examples/06-ffi/gfx_bridge.bx"
+resonate "examples/06-ffi/libm_bridge.bx"
+
+func pack_rgb(r: float, g: float, b: float) -> int: [
+    letx rr: r
+    letx gg: g
+    letx bb: b
+    if rr <| 0.0: [ rr = 0.0 ]
+    if gg <| 0.0: [ gg = 0.0 ]
+    if bb <| 0.0: [ bb = 0.0 ]
+    if rr |> 255.0: [ rr = 255.0 ]
+    if gg |> 255.0: [ gg = 255.0 ]
+    if bb |> 255.0: [ bb = 255.0 ]
+    <~ num.round(rr) * 65536 + num.round(gg) * 256 + num.round(bb)
+]
+
+// ── palette table ──────────────────────────────────────────────────────────
+// [ar, ag, ab, acr, acg, acb,  br, bg, bb, bcr, bcg, bcb]
+// A = main curtain + core, B = high violet curtain + core.
+func palette_weights(p: int) -> list: [
+    if p == 1: [
+        // Solar: gold ribbon + rose counter-curtain
+        <~ /[200.0, 120.0, 18.0, 55.0, 90.0, 110.0,
+              190.0, 35.0, 105.0, 50.0, 70.0, 75.0]
+    ]
+    if p == 2: [
+        // Cryo: ice-cyan ribbon + lavender counter-curtain
+        <~ /[18.0, 150.0, 220.0, 110.0, 75.0, 35.0,
+              135.0, 55.0, 225.0, 65.0, 60.0, 30.0]
+    ]
+    // Emerald: mint-green ribbon + violet counter-curtain
+    <~ /[16.0, 195.0, 125.0, 110.0, 55.0, 80.0,
+          140.0, 45.0, 195.0, 80.0, 60.0, 45.0]
+]
+
+// ── static backdrop tables ─────────────────────────────────────────────────
+// Returns [skyR, skyG, skyB, waterR, waterG, waterB] as per-row floats.
+func build_rows() -> list: [
+    letx sr: /[]
+    letx sg: /[]
+    letx sb: /[]
+    letx wr: /[]
+    letx wg: /[]
+    letx wb: /[]
+    letx y: 0
+    cycle while y <| HORIZON: [
+        letx u: y * 1.0 / (HORIZON - 1)
+        letx glow: u * u * u
+        list.push(sr, 4.0 + 8.0 * u + 4.0 * u * u + 10.0 * glow)
+        list.push(sg, 6.0 + 11.0 * u + 11.0 * u * u + 6.0 * glow)
+        list.push(sb, 22.0 + 28.0 * u + 22.0 * u * u + 16.0 * glow)
+        y = y + 1
+    ]
+    y = 0
+    cycle while y <| GH: [
+        letx k: y - HORIZON
+        if k <| 0: [
+            list.push(wr, 0.0)
+            list.push(wg, 0.0)
+            list.push(wb, 0.0)
+        ] else: [
+            letx depth: k * 1.0 / (GH - HORIZON - 1)
+            // thin bright line right at the horizon, then deep water
+            letx line: 1.0 - depth * 6.0
+            if line <| 0.0: [ line = 0.0 ]
+            list.push(wr, 3.0 + 2.0 * depth + 20.0 * line)
+            list.push(wg, 8.0 + 5.0 * depth + 34.0 * line)
+            list.push(wb, 22.0 + 8.0 * depth + 30.0 * line)
+        ]
+        y = y + 1
+    ]
+    <~ /[sr, sg, sb, wr, wg, wb]
+]
+
+// Mountain ridge as rounded logical row per column (61..70).
+func build_ridge() -> list: [
+    letx ridge: /[]
+    letx x: 0
+    cycle while x <| GW: [
+        letx fx: x * 1.0
+        letx v: 65.5 + 2.4 * sin(fx * 0.075 + 0.4) + 1.4 * sin(fx * 0.17 + 2.1) + 0.7 * sin(fx * 0.39 + 0.9)
+        letx rv: num.round(v)
+        if rv <| 60: [ rv = 60 ]
+        if rv |> 70: [ rv = 70 ]
+        list.push(ridge, rv)
+        x = x + 1
+    ]
+    <~ ridge
+]
+
+// ── animated fields ────────────────────────────────────────────────────────
+// Returns [edgeA, edgeB, heightA, heightB, rayA, rayB] per logical column.
+func build_columns(t: float) -> list: [
+    letx ea: /[]
+    letx eb: /[]
+    letx ha: /[]
+    letx hb: /[]
+    letx ra: /[]
+    letx rb: /[]
+    letx x: 0
+    cycle while x <| GW: [
+        letx fx: x * 1.0
+        letx a: 38.0 + 8.5 * sin(fx * 0.045 + 0.8 * t) + 3.5 * sin(fx * 0.105 - 1.1 * t + 1.0) + 1.8 * sin(fx * 0.021 + 0.4 * t + 2.0)
+        letx b: 49.0 + 6.5 * sin(fx * 0.058 - 0.6 * t + 2.2) + 2.8 * sin(fx * 0.13 + 0.95 * t + 0.3)
+        letx ah: 17.0 + 5.0 * sin(fx * 0.09 - 0.5 * t + 1.3)
+        letx bh: 11.0 + 3.0 * sin(fx * 0.11 + 0.7 * t + 2.0)
+        letx ar: 0.62 + 0.38 * num.abs(sin(fx * 0.52 + 2.4 * t + 0.35 * cos(fx * 0.07 + 0.3 * t)))
+        letx br: 0.55 + 0.45 * num.abs(sin(fx * 0.37 - 1.8 * t + 0.7))
+        list.push(ea, a)
+        list.push(eb, b)
+        list.push(ha, ah)
+        list.push(hb, bh)
+        list.push(ra, ar)
+        list.push(rb, br)
+        x = x + 1
+    ]
+    <~ /[ea, eb, ha, hb, ra, rb]
+]
+
+// ── sky + aurora + mountains ───────────────────────────────────────────────
+func draw_sky(win: handle, wt: list, ea: list, eb: list, ha: list, hb: list,
+              ra: list, rb: list, sr: list, sg: list, sb: list,
+              ridge: list, step: int) -> int: [
+    letx ar: wt[0]
+    letx ag: wt[1]
+    letx ab: wt[2]
+    letx acr: wt[3]
+    letx acg: wt[4]
+    letx acb: wt[5]
+    letx br: wt[6]
+    letx bg: wt[7]
+    letx bb: wt[8]
+    letx bcr: wt[9]
+    letx bcg: wt[10]
+    letx bcb: wt[11]
+    letx gw: GW
+    letx hor: HORIZON
+    letx cell: CELL
+    // Conservative vertical band per column: outside these bounds both
+    // ribbons contribute exactly 0, so the aurora maths can be skipped.
+    letx blo: /[]
+    letx bhi: /[]
+    letx bi: 0
+    cycle while bi <| GW: [
+        letx alo: ea[bi] - ha[bi]
+        letx blo_v: eb[bi] - hb[bi]
+        letx lo: alo
+        if blo_v <| lo: [ lo = blo_v ]
+        letx ahi: ea[bi] + 3.5
+        letx bhi_v: eb[bi] + 2.8
+        letx hi: ahi
+        if bhi_v |> hi: [ hi = bhi_v ]
+        list.push(blo, lo - 1.0)
+        list.push(bhi, hi + 1.0)
+        bi = bi + 1
+    ]
+    letx drawn: 0
+    letx cy: 0
+    cycle while cy <| hor: [
+        letx px_row: cy * cell
+        letx tile: cell * step
+        letx base_r: sr[cy]
+        letx base_g: sg[cy]
+        letx base_b: sb[cy]
+        letx yf: cy * 1.0
+        letx base_col: pack_rgb(base_r, base_g, base_b)
+        letx cx: 0
+        cycle while cx <| gw: [
+            letx col: base_col
+            letx rv: 0.0
+            letx gv: 0.0
+            letx bv: 0.0
+            letx rg: ridge[cx]
+            if cy >= rg: [
+                letx below: cy - rg
+                if below == 0: [
+                    // moonlit rim on the ridge line
+                    letx rim: ra[cx]
+                    letx rim2: rb[cx]
+                    rv = 18.0 + 22.0 * rim + 12.0 * rim2
+                    gv = 30.0 + 54.0 * rim + 14.0 * rim2
+                    bv = 58.0 + 38.0 * rim + 44.0 * rim2
+                ] else: [
+                    rv = 5.0 + 0.2 * below
+                    gv = 8.0 + 0.5 * below
+                    bv = 23.0 + 0.9 * below
+                ]
+                col = pack_rgb(rv, gv, bv)
+            ] else: [
+                letx gA: 0.0
+                letx gB: 0.0
+                // Only rows inside the column's aurora band can contribute.
+                if yf |> blo[cx] and yf <| bhi[cx]: [
+                    letx eav: ea[cx]
+                    letx hav: ha[cx]
+                    letx rav: ra[cx]
+                    letx ebv: eb[cx]
+                    letx hbv: hb[cx]
+                    letx rbv: rb[cx]
+                    if yf <= eav: [
+                        letx d: (eav - yf) / hav
+                        if d <| 1.0: [
+                            letx k: 1.0 - d
+                            gA = k * k * rav
+                        ]
+                    ] else: [
+                        letx d: (yf - eav) / 3.5
+                        if d <| 1.0: [
+                            letx k: 1.0 - d
+                            gA = k * k * rav
+                        ]
+                    ]
+                    if yf <= ebv: [
+                        letx d: (ebv - yf) / hbv
+                        if d <| 1.0: [
+                            letx k: 1.0 - d
+                            gB = k * k * rbv
+                        ]
+                    ] else: [
+                        letx d: (yf - ebv) / 2.8
+                        if d <| 1.0: [
+                            letx k: 1.0 - d
+                            gB = k * k * rbv
+                        ]
+                    ]
+                ]
+                // Outside both ribbon bands nothing is added to the base
+                // sky, so reuse the row's pre-rounded base colour.
+                if gA != 0.0 or gB != 0.0: [
+                    letx gA2: gA * gA
+                    letx gB2: gB * gB
+                    letx rA3: gA2 * gA
+                    letx rB3: gB2 * gB
+                    rv = base_r + ar * gA + acr * rA3 + br * gB + bcr * rB3
+                    gv = base_g + ag * gA + acg * rA3 + bg * gB + bcg * rB3
+                    bv = base_b + ab * gA + acb * rA3 + bb * gB + bcb * rB3
+                    // small cool highlight on the very top of the ribbon cores
+                    if gA |> 0.72: [
+                        letx hi: (gA - 0.72) * 3.2
+                        rv = rv + 26.0 * hi
+                        gv = gv + 20.0 * hi
+                        bv = bv + 18.0 * hi
+                    ]
+                    col = pack_rgb(rv, gv, bv)
+                ]
+            ]
+            fill_rect(win, cx * cell, px_row, tile, tile, col)
+            drawn = drawn + 1
+            cx = cx + step
+        ]
+        cy = cy + step
+    ]
+    <~ drawn
+]
+
+// ── mirror lake ────────────────────────────────────────────────────────────
+func draw_water(win: handle, wt: list, ea: list, eb: list, ha: list, hb: list,
+                ra: list, rb: list, wr: list, wg: list, wb: list,
+                t: float, step: int) -> int: [
+    letx ar: wt[0]
+    letx ag: wt[1]
+    letx ab: wt[2]
+    letx acr: wt[3]
+    letx acg: wt[4]
+    letx acb: wt[5]
+    letx br: wt[6]
+    letx bg: wt[7]
+    letx bb: wt[8]
+    letx bcr: wt[9]
+    letx bcg: wt[10]
+    letx bcb: wt[11]
+    letx gw: GW
+    letx hor: HORIZON
+    letx cell: CELL
+    letx gh: GH
+    letx rows: gh - hor
+    letx sh: /[]
+    letx wob: /[]
+    letx k: 0
+    cycle while k <| rows: [
+        letx fk: k * 1.0
+        list.push(sh, 0.74 + 0.20 * sin(fk * 0.85 + 2.1 * t) + 0.08 * cos(fk * 2.2 - 1.4 * t))
+        list.push(wob, num.round(2.1 * sin(fk * 0.72 + 1.9 * t)))
+        k = k + 1
+    ]
+    // Mirror-image of the sky's conservative band, indexed by source column
+    // sx (the lake wobble shifts sx away from cx).
+    letx wlo: /[]
+    letx whi: /[]
+    letx wi: 0
+    cycle while wi <| GW: [
+        letx alo: ea[wi] - ha[wi]
+        letx blo_v: eb[wi] - hb[wi]
+        letx lo: alo
+        if blo_v <| lo: [ lo = blo_v ]
+        letx ahi: ea[wi] + 3.5
+        letx bhi_v: eb[wi] + 2.8
+        letx hi: ahi
+        if bhi_v |> hi: [ hi = bhi_v ]
+        list.push(wlo, lo - 1.0)
+        list.push(whi, hi + 1.0)
+        wi = wi + 1
+    ]
+    letx drawn: 0
+    letx cy: hor
+    letx moon_cx: num.round(MOON_X)
+    cycle while cy <| gh: [
+        letx krow: cy - hor
+        letx px_row: cy * cell
+        letx tile: cell * step
+        letx mir_y: hor - (krow + 1) * 1.45
+        letx fade: 1.0 - 0.52 * krow / (rows - 1)
+        letx row_sh: sh[krow]
+        letx refl: 0.48 * row_sh * fade
+        letx wobble: wob[krow]
+        letx base_r: wr[cy]
+        letx base_g: wg[cy]
+        letx base_b: wb[cy]
+        letx base_col: pack_rgb(base_r, base_g, base_b)
+        letx cx: 0
+        cycle while cx <| gw: [
+            letx sx: cx + wobble
+            if sx <| 0: [ sx = 0 ]
+            if sx >= gw: [ sx = gw - 1 ]
+            letx gA: 0.0
+            letx gB: 0.0
+            // shimmering moon road down the lake
+            letx dm: num.abs(cx - moon_cx)
+            letx has_road: dm <| 7.0
+            // Skip the aurora maths when the mirrored row is outside both
+            // ribbon bands; those cells then reuse the row base colour.
+            if mir_y |> wlo[sx] and mir_y <| whi[sx]: [
+                letx eav: ea[sx]
+                letx hav: ha[sx]
+                letx rav: ra[sx]
+                letx ebv: eb[sx]
+                letx hbv: hb[sx]
+                letx rbv: rb[sx]
+                if mir_y <= eav: [
+                    letx d: (eav - mir_y) / hav
+                    if d <| 1.0: [
+                        letx kk: 1.0 - d
+                        gA = kk * kk * rav
+                    ]
+                ] else: [
+                    letx d: (mir_y - eav) / 3.5
+                    if d <| 1.0: [
+                        letx kk: 1.0 - d
+                        gA = kk * kk * rav
+                    ]
+                ]
+                if mir_y <= ebv: [
+                    letx d: (ebv - mir_y) / hbv
+                    if d <| 1.0: [
+                        letx kk: 1.0 - d
+                        gB = kk * kk * rbv
+                    ]
+                ] else: [
+                    letx d: (mir_y - ebv) / 2.8
+                    if d <| 1.0: [
+                        letx kk: 1.0 - d
+                        gB = kk * kk * rbv
+                    ]
+                ]
+            ]
+            letx col: base_col
+            if gA != 0.0 or gB != 0.0 or has_road: [
+                letx rv: base_r
+                letx gv: base_g
+                letx bv: base_b
+                if gA != 0.0 or gB != 0.0: [
+                    letx gA2: gA * gA
+                    letx gB2: gB * gB
+                    letx rA3: gA2 * gA
+                    letx rB3: gB2 * gB
+                    rv = base_r + (ar * gA + acr * rA3 + br * gB + bcr * rB3) * refl
+                    gv = base_g + (ag * gA + acg * rA3 + bg * gB + bcg * rB3) * refl
+                    bv = base_b + (ab * gA + acb * rA3 + bb * gB + bcb * rB3) * refl
+                ]
+                if has_road: [
+                    letx mw: (7.0 - dm) / 7.0
+                    letx path: mw * mw * row_sh * fade
+                    rv = rv + 135.0 * path
+                    gv = gv + 118.0 * path
+                    bv = bv + 78.0 * path
+                ]
+                col = pack_rgb(rv, gv, bv)
+            ]
+            fill_rect(win, cx * cell, px_row, tile, tile, col)
+            drawn = drawn + 1
+            cx = cx + step
+        ]
+        cy = cy + step
+    ]
+    <~ drawn
+]
+
+// ── benchmark main ──────────────────────────────────────────────────────────
+letx W: 640
+letx H: 400
+letx CELL: 4
+letx GW: 160
+letx GH: 100
+letx HORIZON: 72
+letx MOON_X: 134.0
+
+letx win: create_window(W, H, "aurora_bench")
+if win == none: [
+    write("could not create window (shim built? SDL2 available?)")
+    exit(1)
+]
+letx rows: build_rows()
+letx sr: rows[0]
+letx sg: rows[1]
+letx sb: rows[2]
+letx wr: rows[3]
+letx wg: rows[4]
+letx wb: rows[5]
+letx wt: palette_weights(0)
+letx ridge: build_ridge()
+letx frames: 20
+letx t0: time()
+letx f: 0
+cycle while f <| frames: [
+    letx t: 2.4 + f * 0.016
+    letx cols: build_columns(t)
+    clear(win, 0)
+    letx n: draw_sky(win, wt, cols[0], cols[1], cols[2], cols[3], cols[4], cols[5],
+                     sr, sg, sb, ridge, 1)
+    n = n + draw_water(win, wt, cols[0], cols[1], cols[2], cols[3], cols[4], cols[5],
+                       wr, wg, wb, t, 1)
+    present(win)
+    f = f + 1
+]
+letx dt: time() - t0
+letx cs: 0
+letx k: 0
+cycle while k <| 16: [
+    letx px: 40 + (k % 4) * 120
+    letx py: 60 + (k / 4) * 88
+    cs = cs + get_pixel(win, px, py)
+    k = k + 1
+]
+// Full-framebuffer rolling hash (32-bit) over every pixel's RGB bytes: a
+// single sum can collide, so the parity gate checks both the 16-pixel sum
+// and this.  h = (h * 16777619 + byte) mod 2^32, bytes R, G, B.
+letx fh: 2166136261
+letx hy: 0
+cycle while hy <| H: [
+    letx hx: 0
+    cycle while hx <| W: [
+        letx hc: get_pixel(win, hx, hy)
+        if hc <| 0: [ hc = 0 ]
+        fh = (fh * 16777619 + hc % 256) % 4294967296
+        fh = (fh * 16777619 + (hc / 256) % 256) % 4294967296
+        fh = (fh * 16777619 + (hc / 65536) % 256) % 4294967296
+        hx = hx + 1
+    ]
+    hy = hy + 1
+]
+letx label: "bloomx"
+if str.len(sys.args()) |> 0: [ label = sys.args()[0] ]
+write(label, " aurora ", frames, " ", dt, " ", cs, " ", fh)
+destroy_window(win)

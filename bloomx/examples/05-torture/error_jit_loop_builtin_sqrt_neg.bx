@@ -1,0 +1,14 @@
+// error_jit_loop_builtin_sqrt_neg.bx — JIT loop-body batch, item 9a: a
+// negative sqrt argument inside a native loop.  The native cold block
+// formats the VM's exact message with the offending value ("%g") and the
+// call's line/column, so stderr and exit code match the VM-only build
+// byte for byte.
+letx x: 4.0
+letx i: 0
+letx y: 0.0
+cycle while i <| 5: [
+    if i == 2: [ x = -2.5 ]
+    y = sqrt(x) + y
+    i = i + 1
+]
+write("unreachable", str(y), i)

@@ -1,0 +1,8 @@
+letx i: 0
+letx xs: /[]
+cycle while i <| 120000: [
+    list.push(xs, "x")
+    if i == 60000: [ list.pop(xs) ]
+    i = i + 1
+]
+write(list.len(xs))

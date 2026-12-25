@@ -1,0 +1,43 @@
+// assert_once.bx — the operands of a comparison inside assert() are
+// evaluated exactly once (side effects must not repeat), and a failure still
+// reports the left/right values.
+
+letx calls: 0
+func bump() -> int: [
+    calls = calls + 1
+    <~ calls
+]
+assert(bump() == 1)
+assert(calls == 1)
+
+letx hits: 0
+func make(n: int) -> str: [
+    hits = hits + 1
+    <~ "v" + str(n)
+]
+assert(make(3) == "v3")
+assert(hits == 1)
+assert(make(4) == "v4")
+assert(hits == 2)
+
+// non-comparison conditions also evaluate once
+letx x: 0
+func step() -> bool: [
+    x = x + 1
+    <~ true
+]
+assert(step())
+assert(x == 1)
+
+// failure message keeps left/right
+letx caught: ""
+try: [ assert(1 == 2) ] catch e: [ caught = e ]
+assert(str.has(caught, "left:  1"))
+assert(str.has(caught, "right: 2"))
+caught = ""
+try: [ assert("a" == "b", "oops") ] catch e: [ caught = e ]
+assert(str.has(caught, "oops"))
+assert(str.has(caught, "left:  a"))
+assert(str.has(caught, "right: b"))
+
+write("assert evaluates once ok")

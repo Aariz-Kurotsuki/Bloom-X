@@ -1,0 +1,101 @@
+// test_closures_declared.bx — closures still capture, read and mutate outer
+// variables that were declared before the function, under declare-before-use.
+// Captured names take the name-based path; local names use the slot fast path.
+// (Calls are stored in variables before assert: assert(f() == x) evaluates
+// its expression twice to build the failure message.)
+
+// 1. closure reads and mutates a variable declared before it
+letx counter: 0
+func bump() -> int: [
+    counter = counter + 1
+    <~ counter
+]
+letx b1: bump()
+letx b2: bump()
+letx b3: bump()
+assert(b1 == 1)
+assert(b2 == 2)
+assert(b3 == 3)
+assert(counter == 3)
+
+// 2. two closures share the same outer variable (capture by reference)
+letx shared: 10
+func get_shared() -> int: [ <~ shared ]
+func set_shared(v: int) -> int: [
+    shared = v * 2
+    <~ shared
+]
+letx s1: set_shared(4)
+assert(s1 == 8)
+letx s2: get_shared()
+assert(s2 == 8)
+shared = 5
+letx s3: get_shared()
+assert(s3 == 5)
+
+// 3. closure factory: parameter of the outer function is captured
+func make_counter(start: int) -> none: [
+    letx n: start
+    func inc() -> int: [
+        n = n + 1
+        <~ n
+    ]
+    func peek() -> int: [ <~ n ]
+    letx a: inc()
+    letx b: peek()
+    write(str(a) + "," + str(b))
+]
+make_counter(40)          // 41,41
+make_counter(0)           // 1,1  (each call gets its own cell)
+
+// 4. nested closure inside a loop body captures that iteration's binding
+letx fns: /[]
+letx i: 0
+cycle while i <| 4: [
+    letx captured: i * 10
+    func read_it() -> int: [ <~ captured ]
+    list.push(fns, read_it)
+    i = i + 1
+]
+letx sum: 0
+cycle each f in fns: [ sum = sum + f() ]
+assert(sum == 60)
+
+// 5. closure body also uses slots for its own params and locals
+func add_all(a: int, b: int) -> int: [
+    letx tmp: a + b
+    <~ tmp + a
+]
+letx add_res: add_all(2, 3)
+assert(add_res == 7)
+
+// 6. shadowing: inner letx hides the captured name in its own scope
+letx v: 1
+func shadowed() -> int: [
+    letx v: 100
+    <~ v + 1
+]
+letx sh: shadowed()
+assert(sh == 101)
+assert(v == 1)
+
+// 7. recursion through the function's own declared name
+func fact(n: int) -> int: [
+    if n <= 1: [ <~ 1 ]
+    <~ n * fact(n - 1)
+]
+letx f6: fact(6)
+assert(f6 == 720)
+
+// 8. slot path with loops, params and reassignment
+letx total: 0
+letx k: 0
+cycle while k <| 10: [
+    letx sq: k * k
+    total = total + sq
+    k = k + 1
+]
+assert(total == 285)
+assert(k == 10)
+
+write("closures ok")

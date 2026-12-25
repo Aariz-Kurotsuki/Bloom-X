@@ -1,0 +1,18 @@
+// error_jit_loop_inline_callee_err.bx — JIT loop-body batch, item 9b: a
+// runtime error inside an inlined user function (division by zero in `inv`).
+// The native cold block reports the callee body's line and column
+// (runtime:8:10) with the VM's exact `division by zero` message, so stderr
+// and exit code match
+// the VM-only build byte for byte.
+func inv(x: int) -> int: [
+    letx z: 0
+    <~ x / z
+]
+
+letx i: 0
+letx s: 0
+cycle while i <| 5: [
+    i = i + 1
+    s = s + inv(i + 2)
+]
+write("unreachable", s, i)

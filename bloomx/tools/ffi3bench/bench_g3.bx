@@ -1,0 +1,98 @@
+// tools/ffi3bench/bench_g3.bx — Gate 3a-2/3b/3c benchmark driver (VM path).
+// Usage: bloomx bench_g3.bx <workload> [n]
+// Prints: "bloomx <workload> <n> <seconds> <checksum>"
+foreign "./g3benchlib.so": [
+    struct Point: [ x: int32, y: float64 ]
+    callback Bin: (int32, int32) -> int32
+    func sum4_i32(xs: in int32, n: int32) -> int32
+    func add_point(a: Point, b: Point) -> Point
+    func norm2_in(p: in Point) -> float64
+    func fill_point(p: out Point) -> int32
+    func apply_bin(x: int32, y: int32, f: Bin) -> int32
+]
+
+func b_in_list(n: int) -> int: [
+    letx xs: /[1, 2, 3, 4]
+    letx acc: 0
+    letx i: 0
+    letx t0: time()
+    cycle while i <| n: [
+        acc = (acc + sum4_i32(xs, 4)) % 1000000007
+        i = i + 1
+    ]
+    letx dt: time() - t0
+    write("bloomx", "in_list", n, dt, acc)
+    <~ 0
+]
+
+func b_struct_in(n: int) -> int: [
+    letx p: #{"x": 3, "y": 4.5}
+    letx acc: 0.0
+    letx i: 0
+    letx t0: time()
+    cycle while i <| n: [
+        acc = acc + norm2_in(p)
+        i = i + 1
+    ]
+    letx dt: time() - t0
+    write("bloomx", "struct_in", n, dt, acc)
+    <~ 0
+]
+
+func b_struct_value(n: int) -> int: [
+    letx a: #{"x": 3, "y": 4.5}
+    letx b: #{"x": 1, "y": 0.5}
+    letx acc: 0.0
+    letx i: 0
+    letx t0: time()
+    cycle while i <| n: [
+        letx r: add_point(a, b)
+        acc = acc + r["y"]
+        i = i + 1
+    ]
+    letx dt: time() - t0
+    write("bloomx", "struct_value", n, dt, acc)
+    <~ 0
+]
+
+func b_struct_out(n: int) -> int: [
+    letx o: #{"x": 0, "y": 0.0}
+    letx acc: 0
+    letx i: 0
+    letx t0: time()
+    cycle while i <| n: [
+        acc = (acc + fill_point(&o)) % 1000000007
+        i = i + 1
+    ]
+    letx dt: time() - t0
+    write("bloomx", "struct_out", n, dt, acc)
+    <~ 0
+]
+
+func cb_add(a, b) -> int32: [
+    <~ a + b
+]
+
+func b_callback(n: int) -> int: [
+    letx acc: 0
+    letx i: 0
+    letx t0: time()
+    cycle while i <| n: [
+        acc = (acc + apply_bin(10, 20, cb_add)) % 1000000007
+        i = i + 1
+    ]
+    letx dt: time() - t0
+    write("bloomx", "callback", n, dt, acc)
+    <~ 0
+]
+
+letx args: sys.args()
+letx wl: "in_list"
+letx n: 1
+if str.len(args) |> 0: [ wl = args[0] ]
+if str.len(args) |> 1: [ n = num.int(args[1]) ]
+if wl == "in_list": [ b_in_list(n) ]
+if wl == "struct_in": [ b_struct_in(n) ]
+if wl == "struct_value": [ b_struct_value(n) ]
+if wl == "struct_out": [ b_struct_out(n) ]
+if wl == "callback": [ b_callback(n) ]

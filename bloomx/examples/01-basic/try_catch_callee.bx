@@ -1,0 +1,65 @@
+// try_catch_callee.bx — regression: errors inside called functions are catchable
+
+func fail(msg: str) -> int: [
+    assert(false, msg)
+    <~ 0
+]
+
+func outer_fail() -> int: [
+    letx local_inner: 123
+    fail("deep failure")
+    <~ 0
+]
+
+letx x: "outer"
+letx caught: ""
+try: [
+    outer_fail()
+] catch err: [
+    caught = err
+]
+assert(str.has(caught, "deep failure"))
+assert(x == "outer")
+
+// Variables from unwound callee scopes must not be visible.
+letx leaked: false
+try: [ eval("local_inner") ] catch e: [ leaked = true ]
+assert(leaked)
+
+// try/catch inside a function catches a later callee error, then returns.
+func pick() -> int: [
+    try: [ fail("inner failure") ] catch e: [ <~ 7 ]
+    <~ 0
+]
+assert(pick() == 7)
+
+// Nested try: inner catch runs, then outer try catches the second error.
+letx nested: ""
+try: [
+    try: [ fail("first") ] catch e: [ nested = "inner:" + e ]
+    fail("second")
+] catch e: [ nested = nested + "|outer:" + e ]
+assert(str.has(nested, "inner:first"))
+assert(str.has(nested, "outer:second"))
+
+// Scopes opened inside try before the error are cleaned up on catch.
+letx leaked_scope: false
+try: [
+    if true: [
+        letx scoped: 99
+        fail("scope failure")
+    ]
+] catch e: [ ]
+try: [ eval("scoped") ] catch e: [ leaked_scope = true ]
+assert(leaked_scope)
+
+// Repeated caught errors in a loop do not corrupt stack or scopes.
+letx total: 0
+letx i: 0
+cycle while i <| 2000: [
+    i = i + 1
+    try: [ fail("loop") ] catch e: [ total = total + i ]
+]
+assert(total == 2000 * 2001 / 2)
+
+write("try/catch callee ok")

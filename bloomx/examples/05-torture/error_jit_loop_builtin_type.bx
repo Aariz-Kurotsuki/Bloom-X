@@ -1,0 +1,12 @@
+// error_jit_loop_builtin_type.bx — JIT loop-body batch, item 9a: a numeric
+// builtin called with a bool argument.  The loop declines to the VM, which
+// raises `abs() requires int or float` at the call's line and column,
+// exactly as the VM-only build.
+letx flag: true
+letx i: 0
+letx y: 0
+cycle while i <| 3: [
+    y = abs(flag)
+    i = i + 1
+]
+write(y)

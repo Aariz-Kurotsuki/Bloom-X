@@ -1,0 +1,4 @@
+// error_unterminated_multiline.bx — expected-fail: missing closing """
+
+a = """never closed
+write(a)

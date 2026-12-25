@@ -1,0 +1,19 @@
+func calc(x, y) -> int: [
+    letx m: #{"x": x}
+    letx a: m["x"] * 3 + y / 2
+    letx b: a % 97
+    letx c: b - x
+    if c % 3 == 0: [
+        c = c + 5
+    ] else: [
+        c = c - 2
+    ]
+    <~ c + y
+]
+letx i: 0
+letx acc: 0
+cycle while i <| 120000: [
+    acc = acc + calc(i, 7)
+    i = i + 1
+]
+write(acc)

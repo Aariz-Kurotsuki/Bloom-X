@@ -1,0 +1,3 @@
+// #14: uncaught invalid string conversion must fail with a runtime error.
+letx x: num.int("abc")
+write(x)

@@ -1,0 +1,10 @@
+// int_cmp — 2M iterations with an int comparison + branch
+letx i: 0
+letx n: 0
+cycle while i <| 2000000: [
+    if i * 3 + 7 |> 1500000: [
+        n = n + 1
+    ]
+    i = i + 1
+]
+write(str(n))

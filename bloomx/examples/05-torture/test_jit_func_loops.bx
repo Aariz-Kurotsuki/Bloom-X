@@ -1,0 +1,183 @@
+// test_jit_func_loops.bx — JIT item 9c, milestone M3: loops inside native
+// function bodies.  Output must be identical to the pure VM
+// (BLOOMX_JIT_FASTPATH=0):
+//   - `cycle while`, `cycle N` (int and float counts) inside function bodies
+//   - nested loops, `break` / `continue` at each nesting level
+//   - `switch` inside a loop body, with `break` leaving the nearest loop
+//   - early `<~ expr` inside a loop
+//   - recursion combined with loops, a loop calling another loop-bearing
+//     function, a loop-bearing function called from a bytecode loop
+//   - float and bool accumulators
+//   - loops whose count / condition / body errors are caught by try/catch
+//     with the VM's message
+//   - list parameters and `cycle each` in a function body also run native
+//     since M4 (test_jit_func_list.bx); constructs that decline to the VM
+//     (e.g. a string-returning callee) give the same output
+// BLOOMX_JIT_FUNC_STATS=1 / --profile checks live in tools/run_cli_tests.sh.
+func sum_to(n: int) -> int: [
+    letx s: 0
+    letx i: 0
+    cycle while i <| n: [
+        s = s + i
+        i = i + 1
+    ]
+    <~ s
+]
+
+func nested(n: int) -> int: [
+    letx t: 0
+    letx i: 0
+    cycle while i <| n: [
+        letx j: 0
+        cycle while j <| n: [
+            if j == 2: [
+                j = j + 1
+                continue
+            ]
+            t = t + 1
+            if 40 <| t: [ break ]
+            j = j + 1
+        ]
+        i = i + 1
+    ]
+    <~ t
+]
+
+func times_int(n: int) -> int: [
+    letx t: 0
+    cycle 5: [ t = t + n ]
+    <~ t
+]
+
+func times_float(n: int) -> int: [
+    letx t: 0
+    cycle 2.5: [
+        t = t + 1
+        cycle 3: [
+            if t == 3: [ break ]
+            t = t + 0
+        ]
+    ]
+    <~ t
+]
+
+func times_cont() -> int: [
+    letx t: 0
+    cycle 10: [
+        if t % 2 == 0: [
+            cycle 2: [ t = t + 0 ]
+        ]
+        t = t + 1
+        if t == 6: [ break ]
+        continue
+    ]
+    <~ t
+]
+
+func early_loop(n: int) -> int: [
+    letx i: 0
+    cycle while i <| n: [
+        if i == 6: [ <~ i * 10 ]
+        i = i + 1
+    ]
+    <~ -1
+]
+
+func sw_in_loop(n: int) -> int: [
+    letx t: 0
+    letx i: 0
+    cycle while i <| n: [
+        switch i % 3: [
+            case 0: [ t = t + 1 ]
+            case 1: [ t = t + 10 ]
+            else: [
+                t = t + 100
+                if i == 5: [ break ]
+            ]
+        ]
+        t = t + 1
+        i = i + 1
+    ]
+    <~ t
+]
+
+func rec_loop(n: int) -> int: [
+    if n <= 1: [ <~ 1 ]
+    letx s: 0
+    cycle 3: [ s = s + 1 ]
+    <~ rec_loop(n - 1) + s
+]
+
+func call_in_loop(n: int) -> int: [
+    letx s: 0
+    letx i: 0
+    cycle while i <| n: [
+        s = s + sum_to(i)
+        i = i + 1
+    ]
+    <~ s
+]
+
+func float_sum(x: float) -> float: [
+    letx s: 0.0
+    letx i: 0
+    cycle while i <| 4: [
+        s = s + x * 0.5
+        i = i + 1
+    ]
+    <~ s
+]
+
+func bool_loop(n: int) -> bool: [
+    letx ok: true
+    letx i: 0
+    cycle while i <| n: [
+        if i % 4 == 3: [ ok = false ]
+        i = i + 1
+    ]
+    <~ ok
+]
+
+func err_in_loop(z: int) -> int: [
+    letx i: 0
+    letx s: 0
+    cycle while i <| 5: [
+        s = s + 100 / (i - z)
+        i = i + 1
+    ]
+    <~ s
+]
+
+func err_in_count(z: int) -> int: [
+    letx s: 0
+    cycle 10 / z: [ s = s + 1 ]
+    <~ s
+]
+
+func sum_list(xs) -> int: [
+    letx s: 0
+    cycle each x in xs: [ s = s + x ]
+    <~ s
+]
+
+write(sum_to(100), nested(10), times_int(7), times_float(14), times_cont())
+write(early_loop(20), sw_in_loop(10), rec_loop(5), call_in_loop(8))
+write(str(float_sum(1.5)), str(float_sum(2)), bool_loop(5), bool_loop(7))
+
+letx msg: ""
+try: [
+    msg = "v:" + str(err_in_loop(3))
+] catch e: [
+    msg = "e:" + e
+]
+write(msg)
+
+letx msg2: ""
+try: [
+    msg2 = "v:" + str(err_in_count(0))
+] catch e: [
+    msg2 = "e:" + e
+]
+write(msg2)
+
+write(sum_list(/[1, 2, 3, 4]))

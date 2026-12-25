@@ -1,0 +1,51 @@
+// test_stage15.bx — Stage 15 regression //
+
+// Bug Fix 1 (probe * should show parent scopes): smoke-test nested probe.
+func outer() -> void: [
+    letx x: 123
+    func inner() -> void: [
+        probe *
+    ]
+    inner()
+]
+
+outer()
+
+// Bug Fix 2: cycle each key, val in map must follow insertion order.
+letx m: #{"a": 1, "b": 2, "c": 3}
+letx keys: /[]
+letx vals: /[]
+cycle each k, v in m: [
+    list.push(keys, k)
+    list.push(vals, v)
+]
+assert(keys[0] == "a")
+assert(vals[0] == 1)
+assert(keys[1] == "b")
+assert(vals[1] == 2)
+assert(keys[2] == "c")
+assert(vals[2] == 3)
+
+// Bug Fix 3: integer overflow/truncation regression.
+letx a: 3000000000
+assert(a * 2 == 6000000000)
+
+// Small Feature 1: list.sort()
+letx xs: /[3, 1, 4, 1, 5, 9]
+list.sort(xs)
+assert(xs[0] == 1)
+assert(xs[1] == 1)
+assert(xs[2] == 3)
+
+// Small Feature 2: str.repeat()
+letx rep: str.repeat("ab", 3)
+assert(rep == "ababab")
+
+// Small Feature 3: map.merge()
+letx base: #{"x": 1, "y": 2}
+letx ext: #{"y": 99, "z": 3}
+letx mm: map.merge(base, ext)
+assert(mm["y"] == 99)
+assert(mm["z"] == 3)
+assert(map.len(mm) == 3)
+

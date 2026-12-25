@@ -1,0 +1,57 @@
+# BloomX build artifacts
+bloomx/bloomx
+bloomx/bloomx_debug
+
+*.o
+*.out
+
+# Test artifacts
+*.tmp
+test_*.txt
+stage16_tmp.txt
+
+# Editor
+.vscode/
+*.swp
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+packaging/appimage/appimagetool*
+packaging/appimage/*.AppImage
+packaging/windows/bloomx.exe
+packaging/windows/*-Setup.exe
+
+# LSP binary
+bloomx/bloomx-lsp
+
+# Editor install metadata
+bloomx-extension/node_modules/
+
+# JIT test / bench binaries
+bloomx/jit_smoke
+bloomx/jit_math_test
+bloomx/jit_bench
+jit_fuzz
+jit_loop_fuzz
+
+# Generated AppDir (run packaging/appimage/build.sh)
+packaging/appimage/BloomX.AppDir/
+
+
+# bxgfx shim build artifacts
+bloomx/shim/libbxgfx.so
+bloomx/shim/libbxgfx_asan.so
+bloomx/shim/bxgfx_selftest
+bloomx/shim/bxgfx_selftest_asan
+
+# Benchmark build outputs (rebuilt on demand)
+bloomx/benchmarks/.build/
+
+# Embedding library / generated directories
+bloomx/build/
+bloomx/libbloomx.a
+bloomx/gmon.out
+__pycache__/
+*.pyc

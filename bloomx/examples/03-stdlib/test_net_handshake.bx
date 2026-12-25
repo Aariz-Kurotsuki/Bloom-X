@@ -1,0 +1,111 @@
+// test_net_handshake.bx — CONNECT / CONNECT_OK handshake, DATA in both
+// directions, and DISCONNECT initiated by either side.
+//
+// Two-process test: run with `bloomx test_net_handshake.bx server|client <port>`
+// (tools/run_net_tests.sh drives both roles concurrently).  Both endpoints are
+// active at the same time, so net.flush() can wait for its peer's
+// TRANSFER_OK / DISCONNECT_OK while the other process is reading.
+letx args: sys.args()
+letx role: args[0]
+letx port: num.int(args[1])
+
+if role == "server": [
+    letx srv: net.bind("127.0.0.1", port)
+    net.listen(srv, 4)
+    net.settimeout(srv, 8)
+
+    letx acc: net.accept(srv)
+    net.settimeout(acc, 8)
+    assert(net.chunk(acc) == 65536)       // normal negotiation: largest common size
+
+    // client → server
+    letx got: ""
+    cycle while str.bytes(got) <| 16: [
+        letx p: net.recv(acc, 100)
+        assert(type(p) == "str")
+        assert(str.bytes(p) >= 1)
+        got = got + p
+    ]
+    assert(got == "ping from client")
+
+    // server → client (blocks in flush until the client has read it)
+    net.settimeout(acc, 0.3)
+    net.send(acc, "pong from server")
+    net.flush(acc)
+
+    // client initiates DISCONNECT; recv answers DISCONNECT_OK and reports EOF.
+    // The client may take a short settle timeout before closing, so wait with
+    // the normal timeout here rather than the 0.3 s send timeout above.
+    net.settimeout(acc, 8)
+    letx eof: net.recv(acc, 100)
+    assert(type(eof) == "none")
+    net.close(acc)
+    assert(net.test_fd(acc) == -1)
+
+    // ── connection 2: server initiates DISCONNECT ──
+    letx acc2: net.accept(srv)
+    net.settimeout(acc2, 8)
+    letx got2: ""
+    cycle while str.bytes(got2) <| 2: [
+        letx p: net.recv(acc2, 10)
+        assert(type(p) == "str")
+        got2 = got2 + p
+    ]
+    assert(got2 == "hi")
+    net.settimeout(acc2, 0.3)
+    net.send(acc2, "bye")                 // make sure the client is reading
+    net.flush(acc2)
+    net.close(acc2)                       // DISCONNECT handshake, then frees
+    assert(net.test_fd(acc2) == -1)
+
+    net.close(srv)
+    assert(net.test_fd(srv) == -1)
+    write("net handshake server ok")
+] else: [
+    assert(port >= 1)
+    letx cli: net.connect("127.0.0.1", port)
+    net.settimeout(cli, 8)
+    net.flush(cli)                        // CONNECT / CONNECT_OK handshake
+    assert(net.chunk(cli) == 65536)
+
+    net.send(cli, "ping from client")
+    net.flush(cli)                        // packages + DONE/list + TRANSFER_OK
+
+    letx reply: ""
+    cycle while str.bytes(reply) <| 16: [
+        letx p: net.recv(cli, 100)
+        assert(type(p) == "str")
+        reply = reply + p
+    ]
+    assert(reply == "pong from server")
+
+    // One short recv() lets this side process the server's DONE +
+    // PACKAGE_LIST and answer TRANSFER_OK before we close.  Without it the
+    // exact-length read can finish before DONE arrives, and net.close()
+    // would send DISCONNECT while the server's flush() is still waiting for
+    // TRANSFER_OK (a racy "peer closed ... waiting for transfer confirmation").
+    net.settimeout(cli, 0.4)
+    letx settle: net.recv(cli, 1)
+    net.settimeout(cli, 8)
+    net.close(cli)                        // DISCONNECT; server is reading
+    assert(net.test_fd(cli) == -1)
+
+    // ── connection 2: server closes first ──
+    letx cli2: net.connect("127.0.0.1", port)
+    net.settimeout(cli2, 8)
+    net.flush(cli2)
+    net.send(cli2, "hi")
+    net.flush(cli2)
+    letx bye: ""
+    cycle while str.bytes(bye) <| 3: [
+        letx p: net.recv(cli2, 10)
+        assert(type(p) == "str")
+        bye = bye + p
+    ]
+    assert(bye == "bye")
+    letx eof2: net.recv(cli2, 100)            // DISCONNECT arrives → answers, none
+    assert(type(eof2) == "none")
+    net.close(cli2)
+    assert(net.test_fd(cli2) == -1)
+    write("net handshake client ok")
+]

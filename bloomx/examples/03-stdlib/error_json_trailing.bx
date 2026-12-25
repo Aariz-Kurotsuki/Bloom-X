@@ -1,0 +1,2 @@
+// Uncaught parse error: trailing data after the JSON value.
+write(json.parse("{\"a\":1} extra"))

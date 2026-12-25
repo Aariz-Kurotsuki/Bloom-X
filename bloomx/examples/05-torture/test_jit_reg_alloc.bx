@@ -1,0 +1,112 @@
+// test_jit_reg_alloc.bx — A5: hot int locals in callee-saved registers
+// (r12-r15) inside native loop/block/function sites.  The allocator picks
+// the four hottest int variables (never hidden cycle counters, the catch
+// variable, captured variables or non-int types); the registers are saved
+// in the prologue, restored on every exit path and spilled to their frame
+// slots before env writeback.  Output must match the pure VM
+// (BLOOMX_JIT_FASTPATH=0) and the sites must run natively.
+
+// 1. plain loop: four hot variables plus a sum, then the values after exit
+letx i: 0
+letx a: 1
+letx b: 2
+letx c: 3
+letx s: 0
+cycle while i <| 1000: [
+    i = i + 1
+    a = a + i
+    b = b + 1
+    c = c + 2
+    s = s + b
+]
+write("loop", i, a, b, c, s)
+
+// 2. loop with a native call in the body: the callee clobbers caller-saved
+//    registers only, so the allocated locals keep their values across calls
+func addk(x: int, k: int) -> int: [ <~ x + k ]
+letx j: 0
+letx p: 10
+letx q: 20
+letx r: 0
+cycle while j <| 50: [
+    j = j + 1
+    p = addk(p, 3)
+    q = addk(q, p - q + 1)
+    r = r + addk(p, q)
+]
+write("call", j, p, q, r)
+
+// 3. `break` after mutating allocated locals: exit path runs writeback
+letx k: 0
+letx u: 0
+letx v: 0
+cycle while k <| 100: [
+    k = k + 1
+    u = u + k
+    v = v + 1
+    if k == 7: [ break ]
+]
+write("break", k, u, v)
+
+// 4. writer/readers under try/catch: a caught error unwinds with the
+//    register values intact and the catch block keeps using them
+letx m: 0
+letx w: 0
+letx z: 1
+cycle while m <| 8: [
+    m = m + 1
+    z = z + m
+    try: [
+        w = w + 100 / (m - 3)
+    ] catch e: [
+        w = w + (z - m)
+    ]
+]
+write("catch", m, w, z)
+
+// 5. function body with an inner loop: register allocation applies there
+//    too (only bodies with an inner loop repay the save/restore).  The
+//    caller loop is declined to the VM by the string concat in its try
+//    block, so sum_to's body runs as a native function site.  A function
+//    called from a native loop is inlined instead, and its inlined locals
+//    are register-allocated as part of the loop site.
+func sum_to(n: int) -> int: [
+    letx t: 0
+    letx idx: 0
+    cycle while idx <| n: [
+        t = t + idx
+        idx = idx + 1
+    ]
+    <~ t
+]
+letx q2: 0
+letx tot: 0
+cycle while q2 <| 5: [
+    q2 = q2 + 1
+    try: [
+        tot = tot + sum_to(10 + q2)
+        tot = tot + "x"
+    ] catch e: [ tot = tot + 0 ]
+]
+write("func", q2, tot)
+
+// 6. top-level if block: a block site also assigns registers
+letx x: 5
+letx y: 7
+if x <| 10: [
+    x = x + y
+    y = y - 1
+    x = x * 2
+]
+write("block", x, y)
+
+// 7. large values and negatives: spill/writeback keeps the exact bit pattern
+letx big: 9223372036854775800
+letx neg: -9223372036854775800
+letx n: 0
+cycle while n <| 3: [
+    n = n + 1
+    big = big - 1
+    neg = neg + 1
+]
+write("edge", big, neg, n)

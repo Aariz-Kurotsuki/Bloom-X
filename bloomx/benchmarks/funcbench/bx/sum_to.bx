@@ -1,0 +1,18 @@
+// M3 benchmark: sum_to(n) runs an inner `cycle while` loop as part of its
+// native body; the outer bytecode loop calls it 100000 times.
+func sum_to(n: int) -> int: [
+    letx s: 0
+    letx i: 0
+    cycle while i <| n: [
+        s = s + i
+        i = i + 1
+    ]
+    <~ s
+]
+letx k: 0
+letx t: 0
+cycle while k <| 100000: [
+    t = t + sum_to(1000)
+    k = k + 1
+]
+write(t)

@@ -1,0 +1,21 @@
+// mathlib.bx — a simple BloomX module //
+
+func square(n: int) -> int: [
+    <~ n * n
+]
+
+func cube(n: int) -> int: [
+    <~ n * n * n
+]
+
+func clamp(v: int, lo: int, hi: int) -> int: [
+    if v <| lo: [
+        <~ lo
+    ]
+    if v |> hi: [
+        <~ hi
+    ]
+    <~ v
+]
+
+letx PI: 3.14159265

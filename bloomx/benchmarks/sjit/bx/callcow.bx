@@ -1,0 +1,18 @@
+func pushone(xs, v) -> list: [
+    list.push(xs, v)
+    <~ xs
+]
+func work(s) -> str: [
+    letx base: str.split(s, ",")
+    letx got: pushone(base, "z")
+    letx m: #{"a": 1, "b": 2}
+    m["c"] = len(got)
+    <~ str.join(got, ",") + ":" + str.from(m["c"]) + ":" + str.from(len(base))
+]
+letx i: 0
+letx acc: 0
+cycle while i <| 60000: [
+    acc = acc + str.len(work("a,b"))
+    i = i + 1
+]
+write(acc)

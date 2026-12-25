@@ -1,0 +1,11 @@
+.git
+.gitignore
+.vscode
+*.vsix
+node_modules
+npm-debug.log*
+yarn.lock
+pnpm-lock.yaml
+package-lock.json
+**/.DS_Store
+test

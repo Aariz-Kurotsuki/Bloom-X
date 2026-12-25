@@ -1,0 +1,513 @@
+// test_jit_loop_switch.bx — JIT loop-body batch, item 6: `switch` in the
+// native loop body.  The loop runner lowers `switch` to a hidden temp local
+// (evaluated once) plus a case comparison chain; each case/else block is its
+// own scope.  This program covers the shapes that must run natively and the
+// ones that must fall back, with output identical to the pure VM
+// (BLOOMX_JIT_FASTPATH=0):
+//   - int / float / bool-expression subjects, literal and expression cases,
+//     int-vs-float and float-vs-int cases, -0.0, NaN, big-int precision
+//   - duplicate cases (first wins), no match, missing else, nested switch,
+//     multiple switches per loop, list-index subject, inside a function
+//   - case/else scopes with `letx`, `break`/`continue` in cases
+//   - fallbacks: bool variable subject (unsupported shape), bool-vs-numeric
+//     cases, string subject/case (no error, just no match)
+//   - subject/case expressions that raise errors, caught here with try/catch
+// BLOOMX_JIT_LOOP_STATS=1 / --profile checks for native switch codegen live in
+// tools/run_cli_tests.sh.
+
+func sw_sec_1() -> int: [
+    // int subject from an expression, every branch used
+    letx i: 0
+    letx s: 0
+    cycle while i <| 200: [
+        switch i % 3: [
+            case 0: [ s = s + 1 ]
+            case 1: [ s = s + 2 ]
+            else: [ s = s + 3 ]
+        ]
+        i = i + 1
+    ]
+    write("mod3", str(s))
+    <~ 0
+]
+
+func sw_sec_2() -> int: [
+    // duplicate cases: first match wins, later cases never run
+    letx i2: 0
+    letx s2: 0
+    cycle while i2 <| 10: [
+        switch i2: [
+            case 1: [ s2 = s2 + 10 ]
+            case 1: [ s2 = s2 + 100 ]
+            case 2: [ s2 = s2 + 1000 ]
+        ]
+        i2 = i2 + 1
+    ]
+    write("dupe", str(s2))
+    <~ 0
+]
+
+func sw_sec_3() -> int: [
+    // no matching case and no else: nothing runs, loop continues
+    letx i3: 0
+    letx s3: 0
+    cycle while i3 <| 6: [
+        switch i3: [
+            case 10: [ s3 = s3 + 1 ]
+            case 11: [ s3 = s3 + 2 ]
+        ]
+        s3 = s3 + 100
+        i3 = i3 + 1
+    ]
+    write("nomatch", str(s3))
+    <~ 0
+]
+
+func sw_sec_4() -> int: [
+    // else only
+    letx i4: 0
+    letx s4: 0
+    cycle while i4 <| 6: [
+        switch i4: [
+            case 10: [ s4 = s4 + 1 ]
+            else: [ s4 = s4 + 5 ]
+        ]
+        i4 = i4 + 1
+    ]
+    write("else", str(s4))
+    <~ 0
+]
+
+func sw_sec_5() -> int: [
+    // nested switches and literal subject
+    letx i5: 0
+    letx s5: 0
+    cycle while i5 <| 5: [
+        switch i5: [
+            case 0: [
+                switch i5 * 2: [
+                    case 0: [ s5 = s5 + 1 ]
+                    else: [ s5 = s5 + 900 ]
+                ]
+            ]
+            case 1: [
+                switch 7: [
+                    case 7: [ s5 = s5 + 2 ]
+                    case 8: [ s5 = s5 + 800 ]
+                ]
+            ]
+            else: [ s5 = s5 + 10 ]
+        ]
+        i5 = i5 + 1
+    ]
+    write("nested", str(s5))
+    <~ 0
+]
+
+func sw_sec_6() -> int: [
+    // case scope: `letx k` shadows the outer k only inside the case block
+    letx i6: 0
+    letx s6: 0
+    letx k6: 42
+    cycle while i6 <| 4: [
+        switch i6: [
+            case 2: [
+                letx k6: 7
+                s6 = s6 + k6
+            ]
+            else: [ s6 = s6 + 1 ]
+        ]
+        s6 = s6 + k6
+        i6 = i6 + 1
+    ]
+    write("scope", str(s6), str(k6))
+    <~ 0
+]
+
+func sw_sec_7() -> int: [
+    // break in a case breaks the loop
+    letx i7: 0
+    letx s7: 0
+    cycle while i7 <| 10: [
+        i7 = i7 + 1
+        switch i7: [
+            case 1: [ s7 = s7 + 1 ]
+            case 3: [ break ]
+            case 5: [ s7 = s7 + 100 ]
+            else: [ s7 = s7 + 10 ]
+        ]
+        s7 = s7 + 1000
+    ]
+    write("break", str(s7), str(i7))
+    <~ 0
+]
+
+func sw_sec_8() -> int: [
+    // continue in a case skips the rest of the loop body
+    letx i8: 0
+    letx s8: 0
+    cycle while i8 <| 8: [
+        i8 = i8 + 1
+        switch i8 % 2: [
+            case 0: [ continue ]
+            else: [ s8 = s8 + i8 ]
+        ]
+        s8 = s8 + 100
+    ]
+    write("continue", str(s8), str(i8))
+    <~ 0
+]
+
+func sw_sec_9() -> int: [
+    // int subject against float and int cases
+    letx i9: 0
+    letx s9: 0
+    cycle while i9 <| 8: [
+        switch i9: [
+            case 2.0: [ s9 = s9 + 100 ]
+            case 3: [ s9 = s9 + 10 ]
+            case 5.5: [ s9 = s9 + 1 ]
+            else: [ s9 = s9 + 1000 ]
+        ]
+        i9 = i9 + 1
+    ]
+    write("intsubj", str(s9))
+    <~ 0
+]
+
+func sw_sec_10() -> int: [
+    // float subject against int and float cases
+    letx i10: 0
+    letx f10: 0.0
+    letx s10: 0
+    cycle while i10 <| 8: [
+        f10 = f10 + 0.5
+        switch f10: [
+            case 0.5: [ s10 = s10 + 1 ]
+            case 1: [ s10 = s10 + 10 ]
+            case 2.0: [ s10 = s10 + 100 ]
+            else: [ s10 = s10 + 1000 ]
+        ]
+        i10 = i10 + 1
+    ]
+    write("floatsubj", str(s10))
+    <~ 0
+]
+
+func sw_sec_11() -> int: [
+    // zero and negative zero compare equal to both int 0 and float 0.0
+    letx i11: 0
+    letx s11: 0
+    letx z11: 0.0
+    letx nz11: 0.0 - 0.0
+    cycle while i11 <| 6: [
+        switch z11: [
+            case 0: [ s11 = s11 + 1 ]
+            case 0.0: [ s11 = s11 + 100 ]
+            else: [ s11 = s11 + 1000 ]
+        ]
+        switch nz11: [
+            case 0.0: [ s11 = s11 + 2 ]
+            else: [ s11 = s11 + 2000 ]
+        ]
+        i11 = i11 + 1
+    ]
+    write("zero", str(s11))
+    <~ 0
+]
+
+func sw_sec_12() -> int: [
+    // NaN never equals anything, including itself
+    letx i12: 0
+    letx s12: 0
+    letx q12: 0.0
+    q12 = (1.0e308 * 10.0) - (1.0e308 * 10.0)
+    cycle while i12 <| 4: [
+        switch q12: [
+            case q12: [ s12 = s12 + 100 ]
+            case 1.0: [ s12 = s12 + 1 ]
+            else: [ s12 = s12 + 10 ]
+        ]
+        i12 = i12 + 1
+    ]
+    write("nan", str(s12))
+    <~ 0
+]
+
+func sw_sec_13() -> int: [
+    // bool variable subject: falls back to the VM, result identical
+    letx i16: 0
+    letx s16: 0
+    letx b16: true
+    cycle while i16 <| 6: [
+        switch b16: [
+            case true: [ s16 = s16 + 1 ]
+            else: [ s16 = s16 + 100 ]
+        ]
+        b16 = not b16
+        i16 = i16 + 1
+    ]
+    write("boolvar", str(s16))
+    <~ 0
+]
+
+func sw_sec_14() -> int: [
+    // bool expression subject with bool cases (native)
+    letx i17: 0
+    letx s17: 0
+    cycle while i17 <| 6: [
+        switch i17: [
+            case 1: [ s17 = s17 + 1 ]
+        ]
+        switch (i17 % 2) == 0: [
+            case true: [ s17 = s17 + 10 ]
+            case false: [ s17 = s17 + 100 ]
+        ]
+        i17 = i17 + 1
+    ]
+    write("boolexpr", str(s17))
+    <~ 0
+]
+
+func sw_sec_15() -> int: [
+    // bool subject with numeric cases: not equal, no error (VM fallback)
+    letx i18: 0
+    letx s18: 0
+    cycle while i18 <| 6: [
+        switch i18 % 2 == 0: [
+            case 1: [ s18 = s18 + 1 ]
+            case 0.0: [ s18 = s18 + 10 ]
+            else: [ s18 = s18 + 100 ]
+        ]
+        i18 = i18 + 1
+    ]
+    write("boolmix", str(s18))
+    <~ 0
+]
+
+func sw_sec_16() -> int: [
+    // string subject: VM fallback, string equality works
+    letx i19: 0
+    letx s19: 0
+    cycle while i19 <| 6: [
+        switch "a": [
+            case "a": [ s19 = s19 + 1 ]
+            else: [ s19 = s19 + 10 ]
+        ]
+        i19 = i19 + 1
+    ]
+    write("strsubj", str(s19))
+    <~ 0
+]
+
+func sw_sec_17() -> int: [
+    // string case against an int subject: not equal, no error
+    letx i20: 0
+    letx s20: 0
+    cycle while i20 <| 6: [
+        switch i20: [
+            case "a": [ s20 = s20 + 1 ]
+            case 3: [ s20 = s20 + 10 ]
+            else: [ s20 = s20 + 100 ]
+        ]
+        i20 = i20 + 1
+    ]
+    write("strcase", str(s20))
+    <~ 0
+]
+
+func sw_sec_18() -> int: [
+    // big-int case vs float case: float cannot represent 2^53+1 exactly
+    letx i21: 0
+    letx s21: 0
+    cycle while i21 <| 6: [
+        switch i21: [
+            case 9007199254740993: [ s21 = s21 + 1 ]
+            case 3.0: [ s21 = s21 + 10 ]
+            else: [ s21 = s21 + 100 ]
+        ]
+        i21 = i21 + 1
+    ]
+    write("big", str(s21))
+    <~ 0
+]
+
+func sw_sec_19() -> int: [
+    // multiple switches per loop, one nested in an if
+    letx i22: 0
+    letx s22: 0
+    letx b22: 1
+    cycle while i22 <| 6: [
+        if i22 == 2: [
+            switch i22: [
+                case 2: [ s22 = s22 + 7 ]
+                else: [ s22 = s22 + 700 ]
+            ]
+        ]
+        switch b22: [
+            case 1: [ s22 = s22 + 1 ]
+            else: [ s22 = s22 + 10 ]
+        ]
+        switch b22 + 1: [
+            case 2: [ s22 = s22 + 100 ]
+        ]
+        s22 = s22 + 1000
+        i22 = i22 + 1
+    ]
+    write("multi", str(s22))
+    <~ 0
+]
+
+func sw_sec_20() -> int: [
+    // list-index subject (native, with list value reading)
+    letx i23: 0
+    letx s23: 0
+    letx xs23: /[5, 6, 7]
+    cycle while i23 <| 9: [
+        switch xs23[i23 % 3]: [
+            case 5: [ s23 = s23 + 1 ]
+            case 7: [ s23 = s23 + 100 ]
+            else: [ s23 = s23 + 10 ]
+        ]
+        i23 = i23 + 1
+    ]
+    write("list", str(s23))
+    <~ 0
+]
+
+func sw_sec_21() -> int: [
+    // switch in a loop inside a function, case-local letx and break in else
+    func f24(n: int) -> int: [
+        letx i: 0
+        letx s: 0
+        cycle while i <| n: [
+            switch i % 4: [
+                case 0: [ s = s + 1 ]
+                case 1: [ s = s + 10 ]
+                case 2: [
+                    letx q: i * 2
+                    s = s + q
+                ]
+                else: [ break ]
+            ]
+            i = i + 1
+        ]
+        <~ s
+    ]
+    write("func", str(f24(20)))
+    <~ 0
+]
+
+func sw_sec_22() -> int: [
+    // int/float precision across 2^53
+    letx i25: 0
+    letx s25: 0
+    letx big25: 9007199254740993
+    letx two25: 9007199254740992
+    cycle while i25 <| 4: [
+        switch big25: [
+            case 9007199254740992.0: [ s25 = s25 + 1 ]
+            case 9007199254740994.0: [ s25 = s25 + 2 ]
+            case 9007199254740993.0: [ s25 = s25 + 4 ]
+            else: [ s25 = s25 + 100 ]
+        ]
+        switch two25: [
+            case 9007199254740992.0: [ s25 = s25 + 10 ]
+            case 9007199254740993.0: [ s25 = s25 + 20 ]
+            else: [ s25 = s25 + 1000 ]
+        ]
+        switch 9007199254740993: [
+            case big25: [ s25 = s25 + 10000 ]
+            else: [ s25 = s25 + 20000 ]
+        ]
+        i25 = i25 + 1
+    ]
+    write("prec", str(s25))
+    <~ 0
+]
+
+func sw_sec_23() -> int: [
+    // subject expression that raises at runtime: caught with VM line/column
+    letx i26: 0
+    letx s26: 0
+    letx err26: ""
+    try: [
+        cycle while i26 <| 4: [
+            switch 10 / (i26 - 2): [
+                case 10: [ s26 = s26 + 1 ]
+                case 5: [ s26 = s26 + 100 ]
+            ]
+            i26 = i26 + 1
+        ]
+    ] catch e: [
+        err26 = e
+    ]
+    write("subjerr", str(i26), str(s26), str(err26))
+    <~ 0
+]
+
+func sw_sec_24() -> int: [
+    // case expression that raises at runtime, after an earlier match case
+    letx i27: 0
+    letx s27: 0
+    letx err27: ""
+    letx z27: 0
+    try: [
+        cycle while i27 <| 6: [
+            switch i27: [
+                case 0: [ s27 = s27 + 1 ]
+                case 10 / z27: [ s27 = s27 + 100 ]
+                else: [ s27 = s27 + 10 ]
+            ]
+            i27 = i27 + 1
+        ]
+    ] catch e: [
+        err27 = e
+    ]
+    write("caseerr", str(i27), str(s27), str(err27))
+    <~ 0
+]
+
+func sw_sec_25() -> int: [
+    // case expressions are lazy: an earlier matching case never evaluates a
+    // later erroring case
+    letx i28: 0
+    letx s28: 0
+    letx z28: 0
+    cycle while i28 <| 3: [
+        switch i28 - i28: [
+            case 0: [ s28 = s28 + 1 ]
+            case 10 / z28: [ s28 = s28 + 100 ]
+            else: [ s28 = s28 + 10 ]
+        ]
+        i28 = i28 + 1
+    ]
+    write("lazy", str(s28), str(i28))
+    <~ 0
+]
+
+sw_sec_1()
+sw_sec_2()
+sw_sec_3()
+sw_sec_4()
+sw_sec_5()
+sw_sec_6()
+sw_sec_7()
+sw_sec_8()
+sw_sec_9()
+sw_sec_10()
+sw_sec_11()
+sw_sec_12()
+sw_sec_13()
+sw_sec_14()
+sw_sec_15()
+sw_sec_16()
+sw_sec_17()
+sw_sec_18()
+sw_sec_19()
+sw_sec_20()
+sw_sec_21()
+sw_sec_22()
+sw_sec_23()
+sw_sec_24()
+sw_sec_25()

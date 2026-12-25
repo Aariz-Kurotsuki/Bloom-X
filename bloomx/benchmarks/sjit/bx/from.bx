@@ -1,0 +1,10 @@
+func conv(i, f, b) -> str: [
+    <~ str.from(i) + ":" + str.from(f) + ":" + str.from(b)
+]
+letx i: 0
+letx acc: 0
+cycle while i <| 100000: [
+    acc = acc + str.len(conv(12345, 2.5, true))
+    i = i + 1
+]
+write(acc)

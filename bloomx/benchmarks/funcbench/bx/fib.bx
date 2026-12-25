@@ -1,0 +1,13 @@
+// M2 benchmark: direct recursion through native calls, called from a native
+// loop body (loop native_call -> fib -> fib ...).
+func fib(n: int) -> int: [
+    if n <| 2: [ <~ n ]
+    <~ fib(n - 1) + fib(n - 2)
+]
+letx i: 0
+letx s: 0
+cycle while i <| 1: [
+    s = s + fib(32)
+    i = i + 1
+]
+write(s)

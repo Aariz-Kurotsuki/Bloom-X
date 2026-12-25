@@ -1,0 +1,16 @@
+// error_jit_loop_inline_bool_arg.bx — JIT loop-body batch, item 9b: a pure
+// user function called with a bool argument in a loop body.  Bool arguments
+// decline inlining, so the loop falls back to the VM, which raises its exact
+// type error inside the callee (runtime:6:33 `type mismatch in binary
+// operation`) — never a "can't do yet" error
+// and never a native-code mismatch.
+func inc(x: int) -> int: [ <~ x + 1 ]
+
+letx flag: true
+letx i: 0
+letx s: 0
+cycle while i <| 3: [
+    i = i + 1
+    s = s + inc(flag)
+]
+write(s)

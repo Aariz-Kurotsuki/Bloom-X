@@ -1,0 +1,85 @@
+// stdlib/proc.bx — thin convenience wrappers around the built-in proc.* API.
+//
+// The real work is done by the built-in proc.run(program, args) in src/proc.c:
+// it starts `program` directly (posix_spawnp, never through a shell), waits
+// for it to exit, and returns the result map
+//     #{ "stdout": str, "stderr": str, "exit_code": int }
+// `resonate proc` merges these helpers into the caller's scope.
+//
+// Built-in (always available, no resonate needed):
+//   proc.run(program, args) -> #{"stdout": str, "stderr": str, "exit_code": int}
+//       args is a list of strings; it does not include the program name.
+//
+// Rules worth knowing:
+//   - No shell.  Arguments reach the program exactly as written: |, ;, &, *,
+//     $HOME, backticks and quotes are ordinary characters.  If you genuinely
+//     need shell features, ask for a shell explicitly —
+//     proc.run("sh", ["-c", "..."]) — and then the quoting is yours to get
+//     right.  There is deliberately no wrapper that does this for you.
+//   - Run-and-wait only.  The child's stdin is /dev/null, and stdout/stderr
+//     are captured in full (NUL bytes kept, 64 MiB cap per stream) before the
+//     call returns.  Nothing is streamed, so there is no way to talk to a
+//     program interactively; use a file or a network socket for that.
+//   - A non-zero exit code is a normal result, not an error: check
+//     result["exit_code"].  A child killed by signal N reports 128 + N.
+//   - Failure to start the program (not found, not executable, ...) raises a
+//     catchable runtime error instead of crashing.
+//   - Output is raw bytes in a normal BloomX string.  Text operations see the
+//     string up to the first NUL byte; use str.bytes() for the true length of
+//     binary output.
+//
+// See LANGUAGE.md ("proc.*") for the full description.
+
+// proc_run(program, args) — alias of proc.run(), named like the other
+// resonate-style helpers (json_parse, net_server, ...).
+func proc_run(program: str, args: list) -> map: [
+    <~ proc.run(program, args)
+]
+
+// proc_ok(result) — true when the program exited with status 0.
+func proc_ok(result: map) -> bool: [
+    <~ result["exit_code"] == 0
+]
+
+// proc_output(result) — stdout of a run that exited with status 0.  A non-zero
+// exit raises a catchable error carrying the exit code and stderr, so a
+// failed command can never pass silently as "no output".
+func proc_output(result: map) -> str: [
+    assert(result["exit_code"] == 0,
+           "proc_output: command failed with exit code " + str(result["exit_code"]) +
+           ": " + str.trim(result["stderr"]))
+    <~ result["stdout"]
+]
+
+// proc_signal(result) — signal number that killed the child (0 when the
+// program exited normally).  proc.run() reports a signalled child as 128 + N,
+// so this just decodes that value: proc_signal(#{... "exit_code": 137}) == 9.
+func proc_signal(result: map) -> int: [
+    letx c: result["exit_code"]
+    if c |> 128: [ <~ c - 128 ]
+    <~ 0
+]
+
+// proc_check(result, label) — like proc_output, but for runs whose stdout you
+// want to keep: raises a catchable error naming `label`, the exit code and
+// the trimmed stderr when the exit code is not 0, and returns the result map
+// otherwise, so it chains: proc_lines(proc_check(r, "git status")).
+func proc_check(result: map, label: str) -> map: [
+    assert(result["exit_code"] == 0,
+           label + " failed (exit code " + str(result["exit_code"]) + "): " +
+           str.trim(result["stderr"]))
+    <~ result
+]
+
+// proc_lines(result) — stdout split into a list of lines.  One trailing
+// newline is dropped ("a\nb\n" → ["a", "b"]); empty output gives []; blank
+// lines inside the output are kept.
+func proc_lines(result: map) -> list: [
+    letx s: result["stdout"]
+    if s == "": [ <~ /[] ]
+    letx parts: str.split(s, "\n")
+    if str.ends_with(s, "\n"): [
+        <~ list.slice(parts, 0, list.len(parts) - 1)
+    ]
+    <~ parts
+]

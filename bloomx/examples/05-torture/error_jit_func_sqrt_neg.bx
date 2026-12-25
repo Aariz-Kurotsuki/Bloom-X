@@ -1,0 +1,9 @@
+// error_jit_func_sqrt_neg.bx — expected-fail: uncaught negative sqrt inside
+// a native function body (item 9c, M1).  The message formats the argument
+// (%g) at run time, and the line:column is the sqrt call's own position.
+func safe_root(x: float) -> float: [
+    letx y: x - 1.0
+    <~ sqrt(y) + 1.0
+]
+write("before")
+write("unreachable", safe_root(-3.0))

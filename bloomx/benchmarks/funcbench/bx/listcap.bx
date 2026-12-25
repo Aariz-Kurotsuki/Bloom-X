@@ -1,0 +1,19 @@
+// M4 benchmark: weighted(xs, w) walks a list parameter with `cycle each i, x`
+// and reads a captured scalar `bias` inside its native body; the outer
+// bytecode loop calls it 20000 times.
+letx bias: 17
+func weighted(xs: list, w: int) -> int: [
+    letx s: 0
+    letx i: 0
+    letx x: 0
+    cycle each i, x in xs: [ s = s + i * x * w ]
+    <~ s + bias
+]
+letx xs: /[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+letx k: 0
+letx t: 0
+cycle while k <| 20000: [
+    t = t + weighted(xs, k % 4 + 1)
+    k = k + 1
+]
+write(t)

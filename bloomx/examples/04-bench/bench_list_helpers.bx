@@ -1,0 +1,237 @@
+// bench_list_helpers.bx — cost of list.at / list.type / list.typed / walk
+// against the hand-written code they replace.
+//
+// Run:  ./bloomx examples/04-bench/bench_list_helpers.bx
+// Note: the loop JIT compiles list.at on a uniform int/float list (no calls
+// or list.push in the loop) to the same native element load as lst[i]; rows
+// that ran native are marked (JIT).  list.type / list.typed / walk and loops
+// where list.at goes out of range (that deopts to the VM) stay interpreted.
+
+func us_total(t0: float, t1: float) -> str: [
+    <~ str.from(num.int(num.round((t1 - t0) * 1000000.0))) + " us"
+]
+
+func ns_op(t0: float, t1: float, n: int) -> str: [
+    <~ str.from(num.int(num.round((t1 - t0) * 1000000000.0 / num.float(n)))) + " ns/op"
+]
+
+letx small: /[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+letx hundred: /[]
+letx k: 0
+cycle while k <| 100: [
+    list.push(hundred, k)
+    k = k + 1
+]
+letx mixed_early: /[]
+list.push(mixed_early, 1)
+letx m: 0
+cycle while m <| 99: [
+    list.push(mixed_early, "s" + str.from(m))
+    m = m + 1
+]
+letx mixed_late: /[]
+list.push(mixed_late, 1)
+letx p: 0
+cycle while p <| 99: [
+    list.push(mixed_late, p)
+    p = p + 1
+]
+list.push(mixed_late, "last")
+letx big: /[]
+letx b: 0
+cycle while b <| 10000: [
+    list.push(big, b)
+    b = b + 1
+]
+
+// ── 1. list.at in range vs lst[i] vs bounds-checked lst[i] ──────────────────
+letx N1: 500000
+letx acc: 0
+letx i: 0
+letx t0: io.time()
+cycle while i <| N1: [
+    letx v: list.at(small, i % 16)
+    if v != none: [ acc = acc + v ]
+    i = i + 1
+]
+letx t1: io.time()
+write("1a list.at in-range (JIT)  500k: " + us_total(t0, t1) + "  " + ns_op(t0, t1, N1) + "  acc=" + str.from(acc))
+
+acc = 0
+i = 0
+t0 = io.time()
+cycle while i <| N1: [
+    letx v: small[i % 16]
+    acc = acc + v
+    i = i + 1
+]
+t1 = io.time()
+write("1b lst[i] direct (JIT)     500k: " + us_total(t0, t1) + "  " + ns_op(t0, t1, N1) + "  acc=" + str.from(acc))
+
+acc = 0
+i = 0
+t0 = io.time()
+cycle while i <| N1: [
+    letx idx: i % 20
+    letx v: none
+    if idx <| 16: [ v = small[idx] ]
+    if v != none: [ acc = acc + v ]
+    i = i + 1
+]
+t1 = io.time()
+write("1c bounds-check lst[i]     500k: " + us_total(t0, t1) + "  " + ns_op(t0, t1, N1) + "  acc=" + str.from(acc))
+
+// list.at on a 10,000-item list (same call, larger footprint)
+letx N1b: 200000
+acc = 0
+i = 0
+t0 = io.time()
+cycle while i <| N1b: [
+    letx v: list.at(big, i % 10000)
+    acc = acc + v
+    i = i + 1
+]
+t1 = io.time()
+write("1d list.at 10k list (JIT)  200k: " + us_total(t0, t1) + "  " + ns_op(t0, t1, N1b) + "  acc=" + str.from(acc))
+
+// out of range: list.at (none) vs try/catch on lst[i] (error)
+letx N2: 20000
+letx hits: 0
+i = 0
+t0 = io.time()
+cycle while i <| N2: [
+    letx v: list.at(small, 100)
+    if v == none: [ hits = hits + 1 ]
+    i = i + 1
+]
+t1 = io.time()
+write("1e list.at out-of-range     20k: " + us_total(t0, t1) + "  " + ns_op(t0, t1, N2) + "  hits=" + str.from(hits))
+
+hits = 0
+i = 0
+t0 = io.time()
+cycle while i <| N2: [
+    try: [
+        letx v: small[100]
+    ] catch e: [
+        hits = hits + 1
+    ]
+    i = i + 1
+]
+t1 = io.time()
+write("1f try/catch lst[i] oob(JIT)20k: " + us_total(t0, t1) + "  " + ns_op(t0, t1, N2) + "  hits=" + str.from(hits))
+
+// ── 2. list.type ────────────────────────────────────────────────────────────
+letx N3: 100000
+letx n_int: 0
+i = 0
+t0 = io.time()
+cycle while i <| N3: [
+    if list.type(hundred) == "int": [ n_int = n_int + 1 ]
+    i = i + 1
+]
+t1 = io.time()
+write("2a list.type 100 ints      100k: " + us_total(t0, t1) + "  " + ns_op(t0, t1, N3) + "  n=" + str.from(n_int))
+
+letx n_early: 0
+i = 0
+t0 = io.time()
+cycle while i <| N3: [
+    if list.type(mixed_early) == "mixed": [ n_early = n_early + 1 ]
+    i = i + 1
+]
+t1 = io.time()
+write("2b list.type mixed at #1   100k: " + us_total(t0, t1) + "  " + ns_op(t0, t1, N3) + "  n=" + str.from(n_early))
+
+letx n_late: 0
+i = 0
+t0 = io.time()
+cycle while i <| N3: [
+    if list.type(mixed_late) == "mixed": [ n_late = n_late + 1 ]
+    i = i + 1
+]
+t1 = io.time()
+write("2c list.type mixed at #100 100k: " + us_total(t0, t1) + "  " + ns_op(t0, t1, N3) + "  n=" + str.from(n_late))
+
+// ── 3. list.typed ───────────────────────────────────────────────────────────
+letx N4: 50000
+letx ok: 0
+i = 0
+t0 = io.time()
+cycle while i <| N4: [
+    letx v: list.typed(hundred, "int")
+    ok = ok + list.len(v)
+    i = i + 1
+]
+t1 = io.time()
+write("3a list.typed pass 100 ints 50k: " + us_total(t0, t1) + "  " + ns_op(t0, t1, N4) + "  ok=" + str.from(ok))
+
+ok = 0
+i = 0
+t0 = io.time()
+cycle while i <| N4: [
+    try: [
+        letx v: list.typed(mixed_late, "int")
+        ok = ok + 1
+    ] catch e: [
+        ok = ok + 1
+    ]
+    i = i + 1
+]
+t1 = io.time()
+write("3b list.typed fail 100 ints 50k: " + us_total(t0, t1) + "  " + ns_op(t0, t1, N4) + "  ok=" + str.from(ok))
+
+// ── 4. walk vs the equivalent hand-written loops ────────────────────────────
+letx N5: 20000
+letx wsum: 0
+letx wf: func(cur, nxt, at): [
+    wsum = wsum + cur
+    if nxt == none: [ wsum = wsum + 1 ]
+]
+i = 0
+t0 = io.time()
+cycle while i <| N5: [
+    walk(small, wf)
+    i = i + 1
+]
+t1 = io.time()
+write("4a walk 16 items            20k: " + us_total(t0, t1) + "  " + ns_op(t0, t1, N5) + "  (320k callbacks) sum=" + str.from(wsum))
+
+letx msum: 0
+i = 0
+t0 = io.time()
+cycle while i <| N5: [
+    letx n: list.len(small)
+    letx j: 0
+    cycle while j <| n: [
+        letx nxt: none
+        if j + 1 <| n: [ nxt = small[j + 1] ]
+        msum = msum + small[j]
+        if nxt == none: [ msum = msum + 1 ]
+        j = j + 1
+    ]
+    i = i + 1
+]
+t1 = io.time()
+write("4b manual inline loop       20k: " + us_total(t0, t1) + "  " + ns_op(t0, t1, N5) + "  (320k steps)   sum=" + str.from(msum))
+
+letx fsum: 0
+letx gf: func(cur, nxt, at): [
+    fsum = fsum + cur
+    if nxt == none: [ fsum = fsum + 1 ]
+]
+i = 0
+t0 = io.time()
+cycle while i <| N5: [
+    letx n: list.len(small)
+    letx j: 0
+    cycle while j <| n: [
+        letx nxt: none
+        if j + 1 <| n: [ nxt = small[j + 1] ]
+        gf(small[j], nxt, j)
+        j = j + 1
+    ]
+    i = i + 1
+]
+t1 = io.time()
+write("4c manual loop + callback   20k: " + us_total(t0, t1) + "  " + ns_op(t0, t1, N5) + "  (320k callbacks) sum=" + str.from(fsum))

@@ -1,0 +1,37 @@
+// test_json_strings.bx — JSON string escapes, \uXXXX, surrogate pairs
+resonate json
+
+assert(json.parse("\"a\\/b\"") == "a/b")
+assert(json.parse("\"tab\\there\"") == "tab\there")
+assert(json.parse("\"line\\nbreak\"") == "line\nbreak")
+assert(json.parse("\"\\\"\\/\\\\\"") == "\"\/\\")
+assert(json.parse("\"\\u0041\\u0042\"") == "AB")
+assert(json.parse("\"\\u00e9\"") == "é")
+assert(json.parse("\"\\ud83d\\ude00\"") == "😀")
+assert(json.stringify("é😀") == "\"é😀\"")
+
+// All short escapes decode; escaped control characters stringify back.
+letx ctrl: json.parse("\"\\b\\f\\n\\r\\t\"")
+assert(str.len(ctrl) == 5)
+assert(ctrl == json.parse("\"\\u0008\\u000c\\u000a\\u000d\\u0009\""))
+assert(json.stringify(ctrl) == "\"\\b\\f\\n\\r\\t\"")
+
+// Stringify escapes quotes, backslashes, and control characters.
+letx rt_s: json.stringify("a\nb\t\"c\"\\d")
+assert(json.parse(rt_s) == "a\nb\t\"c\"\\d")
+assert(str.has(rt_s, "\\n"))
+assert(str.has(rt_s, "\\t"))
+assert(str.has(rt_s, "\\\""))
+
+// Keys are escaped the same way and round-trip.
+letx kdoc: json.parse("{\"a\\\"b\":\"v\",\"line\\nkey\":1}")
+assert(kdoc["a\"b"] == "v")
+assert(json.stringify(json.parse("{\"q\\\"k\":\"v\"}")) == "{\"q\\\"k\":\"v\"}")
+
+// Nested values with unicode + escapes survive a round-trip.
+letx nested: "{\"s\":\"\\u00e9 \\ud83d\\ude00 \\t \\\"x\\\" \\\\\"}"
+letx parsed: json.parse(nested)
+assert(parsed["s"] == "é 😀 \t \"x\" \\")
+assert(json.stringify(parsed) == "{\"s\":\"é 😀 \\t \\\"x\\\" \\\\\"}")
+
+write("json strings ok")

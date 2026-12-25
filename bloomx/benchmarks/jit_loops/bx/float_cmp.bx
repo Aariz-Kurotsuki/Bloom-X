@@ -1,0 +1,10 @@
+// float_cmp — 2M iterations with a mixed float/int comparison + branch
+letx i: 0
+letx s: 0.0
+cycle while i <| 2000000: [
+    if i * 0.5 + 1.0 >= 500000.0: [
+        s = s + i * 0.5 + 1.0
+    ]
+    i = i + 1
+]
+write(str(s))

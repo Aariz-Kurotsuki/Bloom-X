@@ -1,0 +1,152 @@
+// test_jit_try_loops.bx — JIT A1: try/catch statements inside loop bodies
+// and function bodies run natively.  Output must be identical to the pure
+// VM (BLOOMX_JIT_FASTPATH=0); BLOOMX_JIT_LOOP_STATS=1 / BLOOMX_JIT_FUNC_STATS=1
+// show these loops/functions running natively (see tools/run_cli_tests.sh).
+// Shapes the native path cannot mirror faithfully still decline to the VM
+// and give the same output: a try-block local read outside the try, and a
+// break/continue that targets a loop enclosing the try.
+func boom(x: int) -> int: [ <~ 100 / x ]
+func pure(x: int) -> int: [ <~ 1000 / x ]
+
+// 1. division by zero caught on every iteration (static error block)
+letx i: 0
+letx s: 0
+cycle while i <| 5: [
+    try: [ s = s + 10 / (i - 1) ] catch e: [ s = s + 7 ]
+    i = i + 1
+]
+write("div0", str(s))
+
+// 2. modulo by zero (static error block) and negative sqrt (dynamic error
+//    block, floated accumulator so no type mismatch declines the loop)
+i = 0
+s = 0
+cycle while i <| 4: [
+    try: [
+        s = s + (i % 0)
+    ] catch e: [ s = s + 3 ]
+    i = i + 1
+]
+write("mod0", str(s))
+i = 0
+letx f: 0.0
+cycle while i <| 4: [
+    try: [ f = f + num.sqrt(0 - i) ] catch e: [ f = f + 2.0 ]
+    i = i + 1
+]
+write("sqrt", str(f))
+
+// 3. native callee error caught inside the loop; catch var never read
+//    numerically (it is the message string)
+i = 0
+s = 0
+cycle while i <| 5: [
+    try: [ s = s + boom(i - 1) ] catch e: [ s = s + 1000 ]
+    i = i + 1
+]
+write("callee", str(s))
+
+// 4. one pure helper inlined in two different try contexts (each inlined
+//    error block must land in its own catch block)
+i = 0
+s = 0
+cycle while i <| 4: [
+    try: [ s = s + pure(i - 1) ] catch e: [ s = s + 1000 ]
+    try: [ s = s + pure(i - 2) ] catch e2: [ s = s + 2000 ]
+    i = i + 1
+]
+write("twotry", str(s))
+
+// 5. nested try: the inner catch handles it; the outer one stays idle
+i = 0
+s = 0
+cycle while i <| 3: [
+    try: [
+        try: [ s = s + 10 / (i - 1) ] catch e: [ s = s + 1 ]
+    ] catch e2: [ s = s + 100 ]
+    i = i + 1
+]
+write("nested", str(s))
+
+// 6. call-stack overflow caught inside the loop
+func rec(n: int) -> int: [ <~ rec(n + 1) + 1 ]
+i = 0
+s = 0
+cycle while i <| 2: [
+    try: [ s = s + rec(0) ] catch e: [ s = s + 7 ]
+    i = i + 1
+]
+write("overflow", str(s))
+
+// 7. continue inside a try block that targets the loop containing the try
+//    (the VM leaks a try frame there, so this shape declines to the VM);
+//    a continue targeting a loop *inside* the try compiles natively
+i = 0
+s = 0
+cycle while i <| 40: [
+    try: [
+        i = i + 1
+        if i == 5: [ continue ]
+        s = s + 1
+    ] catch e: [ s = s + 100 ]
+]
+write("continue", str(s), str(i))
+i = 0
+s = 0
+cycle while i <| 10: [
+    i = i + 1
+    try: [
+        letx j: 0
+        cycle while j <| 5: [
+            j = j + 1
+            if j == 2: [ continue ]
+            s = s + 1
+        ]
+    ] catch e: [ s = s + 100 ]
+]
+write("innercont", str(s))
+
+// 8. function body: try/catch at the top level and a loop whose body
+//    catches a callee error (the function-site native call error path)
+func f(x: int) -> int: [
+    try: [ <~ 100 / x ] catch e: [ <~ -1 ]
+]
+func g(n: int) -> int: [
+    letx t: 0
+    cycle while n >= 1: [
+        try: [ t = t + 100 / (n - 1) ] catch e: [ t = t + 1000 ]
+        n = n - 1
+    ]
+    <~ t
+]
+write("func", str(f(0)), str(f(4)), str(g(3)))
+
+// 9. function body loop catching a non-inlined helper (it has its own loop)
+func slow(x: int) -> int: [
+    letx r: 0
+    cycle while x >= 1: [
+        r = r + x
+        x = x - 1
+    ]
+    <~ r + (100 / x)
+]
+func h(n: int) -> int: [
+    letx t: 0
+    cycle while n >= 1: [
+        try: [ t = t + slow(n) ] catch e: [ t = t + 1000 ]
+        n = n - 1
+    ]
+    <~ t
+]
+write("slow", str(h(4)))
+
+// 10. declined shapes: a try-block local read after the try, and a
+//     break targeting the loop enclosing the try
+i = 0
+s = 0
+cycle while i <| 3: [
+    try: [ letx hidden: 5 ] catch e: [ ]
+    s = s + hidden
+    i = i + 1
+]
+write("leak", str(s))

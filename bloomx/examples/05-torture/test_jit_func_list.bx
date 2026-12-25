@@ -1,0 +1,126 @@
+// test_jit_func_list.bx — JIT item 9c, milestone M4: read-only captured
+// scalars and read-only list parameters in native function bodies.
+// Output must be identical to the pure VM (BLOOMX_JIT_FASTPATH=0):
+//   - a function body reading a global scalar captures it at its own variable
+//     index; the prologue loads it from the call's read-only capture snapshot,
+//     so a global changed between calls is re-read on the next native call
+//   - a list parameter is borrowed from the VM stack; `list[i]` and
+//     `cycle each x in list` / `cycle each i, x in list` read it natively
+//   - float lists, a list passed on to another native callee, a capture
+//     shared by a caller and its callee (one snapshot for the whole call
+//     tree), recursion with captures, `letx` shadowing a captured name
+//   - errors inside a native list access (index out of range, non-integer
+//     index) are catchable with the VM's exact message
+//   - constructs that decline to the VM (never an error) give the same
+//     output: a mixed or empty list argument, a list-typed parameter used
+//     where a list is not indexable, a body that assigns to a captured global
+// BLOOMX_JIT_FUNC_STATS=1 / --profile checks live in tools/run_cli_tests.sh;
+// the uncaught error-path examples are error_jit_func_list_*.bx.
+
+letx base: 10
+letx bonus: 5
+
+// ── list parameter: indexing, int and float lists ──────────────────────────
+func pick(xs: list, i: int) -> int: [ <~ xs[i] ]
+
+func scaled(fs: list, i: int) -> float: [ <~ fs[i] * 2.0 ]
+
+// ── cycle each over a list parameter, one and two variables ────────────────
+func sum_list(xs: list) -> int: [
+    letx s: 0
+    letx x: 0
+    cycle each x in xs: [ s = s + x ]
+    <~ s
+]
+
+func weighted(xs: list) -> int: [
+    letx s: 0
+    letx i: 0
+    letx x: 0
+    cycle each i, x in xs: [ s = s + i * x ]
+    <~ s
+]
+
+func sum_floats(fs: list) -> float: [
+    letx s: 0.0
+    letx x: 0.0
+    cycle each x in fs: [ s = s + x ]
+    <~ s
+]
+
+// ── captured scalar read on every call ─────────────────────────────────────
+func with_base(n: int) -> int: [ <~ n + base ]
+
+// ── capture shared by a caller and its callee (one snapshot per call) ──────
+func total(xs: list, n: int) -> int: [
+    letx s: base
+    letx i: 0
+    cycle n: [
+        s = s + pick(xs, i % 4)
+        i = i + 1
+    ]
+    <~ s + bonus
+]
+
+// ── a list parameter passed on to another native callee ────────────────────
+func head_tail(xs: list) -> int: [
+    <~ pick(xs, 0) * 100 + pick(xs, 3)
+]
+
+// ── recursion with a captured constant and a list parameter ────────────────
+func rec_sum(xs: list, n: int) -> int: [
+    if n <= 0: [ <~ base ]
+    <~ xs[n - 1] + rec_sum(xs, n - 1) + bonus
+]
+
+// ── letx shadowing a captured name: the local wins, base is untouched ──────
+func shadow(n: int) -> int: [
+    letx base: 100
+    <~ n + base
+]
+
+letx ns: /[1, 2, 3, 4]
+letx fs: /[1.5, 2.5, 3.0]
+
+write(pick(ns, 0), pick(ns, 3), scaled(fs, 1))
+write(sum_list(ns), weighted(ns), str(sum_floats(fs)))
+write(with_base(7), shadow(5), base)
+write(total(ns, 3), head_tail(ns), rec_sum(ns, 4))
+
+// A global changed between two native calls: the second call sees the new
+// value (the capture snapshot is rebuilt and guarded on every entry).
+base = 50
+bonus = 1
+write(with_base(7), total(ns, 3), rec_sum(ns, 4))
+
+// ── errors inside native list access are catchable with the VM's message ───
+letx msg: ""
+try: [
+    msg = "v:" + str(pick(ns, 9))
+] catch e: [
+    msg = "e:" + e
+]
+write(msg)
+
+try: [
+    msg = "v:" + str(pick(ns, 1.5))
+] catch e: [
+    msg = "e:" + e
+]
+write(msg)
+
+// ── declines to the VM (same output, never an error) ───────────────────────
+// mixed-type list argument: the VM runs the call
+letx mixed: /[1, 2.5, 3]
+write(pick(mixed, 1))
+
+// empty list argument: the VM runs the call
+letx empty: /[]
+write(sum_list(empty))
+
+// a body that assigns to a captured global declines the whole body
+func mutates(n: int) -> int: [
+    base = n
+    <~ base
+]
+write(mutates(3), base)

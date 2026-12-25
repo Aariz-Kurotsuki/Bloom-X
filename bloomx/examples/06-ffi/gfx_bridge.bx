@@ -1,0 +1,27 @@
+// gfx_bridge.bx — FFI bridge for the hand-written SDL2 graphics shim.
+//
+// Build the shim library first, from the bloomx directory:
+//     make -C shim
+// Then run programs that resonate this bridge from the bloomx directory;
+// the relative library path resolves against the current working directory.
+// On a machine without a display set SDL_VIDEODRIVER=dummy before running.
+//
+// Only scalar values, opaque handles, out-parameters and one `consumes`
+// destroyer cross the FFI boundary — no SDL structs or callbacks.  Colour is
+// an int 0xRRGGBB.  See docs/FFI_GFX_SHIM.md for the event kinds and the
+// portability limits.
+//
+// Safety: foreign code runs in-process. A broken or crashing C library can
+// crash BloomX; only bind libraries you trust.
+foreign "shim/libbxgfx.so": [
+    func create_window(w: int32, h: int32, title: str) -> handle
+    func draw_pixel(win: handle, x: int32, y: int32, color: int32) -> none
+    func fill_rect(win: handle, x: int32, y: int32, w: int32, h: int32, color: int32) -> none
+    func clear(win: handle, color: int32) -> none
+    func present(win: handle) -> none
+    func poll_event(win: handle, kind: out int32, a: out int32, b: out int32) -> int32
+    func destroy_window(win: handle consumes) -> none
+    // read-back + synthetic event for tests and headless scripting
+    func get_pixel(win: handle, x: int32, y: int32) -> int32
+    func inject_event(win: handle, kind: int32, a: int32, b: int32) -> int32
+]

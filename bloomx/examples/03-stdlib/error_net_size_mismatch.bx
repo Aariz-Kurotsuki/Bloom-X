@@ -1,0 +1,8 @@
+// error_net_size_mismatch.bx — FORCE with a chunk size that is not a standard
+// size must fail at connect time with SIZE_MISMATCH and no silent fallback
+// (expected-fail).
+letx srv: net.bind("127.0.0.1", 0)
+letx port: net.local_port(srv)
+net.listen(srv, 4)
+letx cli: net.connect("127.0.0.1", port, 3000)   // raises SIZE_MISMATCH (uncaught)
+write("unreachable")

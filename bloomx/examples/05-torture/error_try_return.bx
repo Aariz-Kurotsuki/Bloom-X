@@ -1,0 +1,107 @@
+// error_try_return.bx — expected-fail (on purpose, final line): regression:
+// returning from inside a `try` block must
+// close that try handler.  Before the fix a `<~` inside try/catch skipped
+// OP_POP_TRY and left a stale handler pointing into the returned function's
+// frame, so the next error anywhere later jumped into a dead frame (crash).
+// (Found by the function-body JIT fuzzer; the pure VM had the same bug.)
+// Each line here must print, and the final uncaught error must be reported
+// at its own line:column.
+
+func half(x: int) -> int: [
+    try: [
+        if x % 2 == 0: [ <~ x / 2 ]
+        <~ -x
+    ] catch e: [
+        <~ -1
+    ]
+]
+assert(half(8) == 4)
+assert(half(7) == -7)
+write("after-returns", half(10), half(3))
+
+// returning from try/catch does not disturb an enclosing try
+letx caught: ""
+try: [
+    letx a: half(6)
+    letx b: 10 / (a - 3)
+    write("unreachable", b)
+] catch e: [
+    caught = e
+]
+assert(caught == "division by zero")
+write("outer-caught", caught)
+
+// the catch branch returning, then a try/catch in the caller catching again
+func inv(x: int) -> int: [
+    try: [
+        <~ 100 / x
+    ] catch e: [
+        <~ -1
+    ]
+]
+assert(inv(0) == -1)
+assert(inv(4) == 25)
+letx c2: ""
+try: [
+    letx z: inv(0) + 1
+    letx y: 10 / z
+    write("unreachable", y)
+] catch e: [
+    c2 = e
+]
+assert(c2 == "division by zero")
+write("catch-return", c2)
+
+// return from inside a try inside a loop body
+func first_bad(n: int) -> int: [
+    letx i: 0
+    cycle while i <| n: [
+        try: [
+            if i == 3: [ <~ i * 10 ]
+        ] catch e: [
+            <~ -9
+        ]
+        i = i + 1
+    ]
+    <~ -1
+]
+assert(first_bad(6) == 30)
+assert(first_bad(2) == -1)
+
+// nested try inside a function: the outer handler still catches after the
+// inner one returns normally
+func nest(x: int) -> int: [
+    try: [
+        try: [
+            if x == 1: [ <~ 11 ]
+        ] catch e: [
+            <~ 12
+        ]
+        if x == 2: [ <~ 13 ]
+        letx bad: 1 / 0
+        <~ bad
+    ] catch e: [
+        <~ 14
+    ]
+]
+assert(nest(1) == 11)
+assert(nest(2) == 13)
+assert(nest(3) == 14)
+write("nested", nest(1), nest(2), nest(3))
+
+// calls from inside a loop with the loop's own try/catch still work
+letx i: 0
+letx s: 0
+cycle while i <| 5: [
+    try: [
+        s = s + half(i)
+    ] catch e: [
+        s = s - 100
+    ]
+    i = i + 1
+]
+assert(s == -1)
+write("loop", s)
+
+write("ok", half(9))
+write("final", 1 / 0)

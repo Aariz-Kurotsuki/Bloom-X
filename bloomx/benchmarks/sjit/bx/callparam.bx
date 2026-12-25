@@ -1,0 +1,18 @@
+func shout(s) -> str: [
+    letx t: str.upper(s)
+    <~ t + "!"
+]
+func calm(s) -> str: [
+    letx t: str.lower(s)
+    <~ t + "."
+]
+func apply(f, s) -> str: [
+    <~ f(s) + "?" + f(str.lower(s))
+]
+letx i: 0
+letx acc: 0
+cycle while i <| 60000: [
+    acc = acc + str.len(apply(shout, "hi")) + str.len(apply(calm, "HI"))
+    i = i + 1
+]
+write(acc)

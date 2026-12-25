@@ -1,0 +1,134 @@
+{
+  "name": "bloomx-language",
+  "displayName": "BloomX",
+  "description": "Language support for BloomX (.bx) in VS Code and VSCodium",
+  "version": "0.0.7",
+  "publisher": "Aariz-Kurotsuki",
+  "license": "SEE LICENSE IN LICENSE",
+  "homepage": "https://github.com/Aariz-Kurotsuki/Bloom-X",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Aariz-Kurotsuki/Bloom-X"
+  },
+  "bugs": {
+    "url": "https://github.com/Aariz-Kurotsuki/Bloom-X/issues"
+  },
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "main": "./src/extension.js",
+  "activationEvents": [
+    "onLanguage:bloomx",
+    "onCommand:bloomx.runFile"
+  ],
+  "keywords": [
+    "bloomx",
+    "bloom",
+    "language",
+    "syntax",
+    "bx"
+  ],
+  "icon": "icon.png",
+  "galleryBanner": {
+    "color": "#1f2230",
+    "theme": "dark"
+  },
+  "scripts": {
+    "package": "npx @vscode/vsce package",
+    "package:ovsx": "npx ovsx package",
+    "test": "node test/extension.test.js"
+  },
+  "contributes": {
+    "configuration": {
+      "title": "BloomX",
+      "properties": {
+        "bloomx.enableCompletions": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable BloomX keyword and builtin auto-completions."
+        },
+        "bloomx.enableHover": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable hover docs for keywords and builtins, and type-aware hover for functions, parameters and variables."
+        },
+        "bloomx.enableDiagnostics": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable basic BloomX diagnostics (unclosed blocks/comments and common syntax hints)."
+        },
+        "bloomx.maxDiagnostics": {
+          "type": "number",
+          "default": 100,
+          "minimum": 1,
+          "maximum": 500,
+          "description": "Maximum diagnostics reported per BloomX document."
+        },
+        "bloomx.executablePath": {
+          "type": "string",
+          "default": "bloomx",
+          "description": "Path to BloomX executable used by the Run button."
+        },
+        "bloomx.saveBeforeRun": {
+          "type": "boolean",
+          "default": true,
+          "description": "Save the current BloomX file automatically before running."
+        }
+      }
+    },
+    "commands": [
+      {
+        "command": "bloomx.runFile",
+        "title": "BloomX: Run Current File",
+        "icon": "$(play)"
+      }
+    ],
+    "menus": {
+      "editor/title": [
+        {
+          "command": "bloomx.runFile",
+          "when": "resourceLangId == bloomx",
+          "group": "navigation@1"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "bloomx.runFile",
+          "when": "resourceLangId == bloomx"
+        }
+      ]
+    },
+    "languages": [
+      {
+        "id": "bloomx",
+        "aliases": [
+          "BloomX",
+          "bloomx"
+        ],
+        "extensions": [
+          ".bx"
+        ],
+        "filenames": [
+          "BLOOMXFILE"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "bloomx",
+        "scopeName": "source.bloomx",
+        "path": "./syntaxes/bloomx.tmLanguage.json"
+      }
+    ],
+    "snippets": [
+      {
+        "language": "bloomx",
+        "path": "./snippets/bloomx.json"
+      }
+    ]
+  }
+}

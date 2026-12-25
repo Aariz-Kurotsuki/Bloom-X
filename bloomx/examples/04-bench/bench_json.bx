@@ -1,0 +1,25 @@
+// bench_json.bx — scalar JSON parse/stringify throughput (skipped by make test)
+letx n: 1000
+letx parts: /[]
+letx i: 0
+cycle while i <| n: [
+    letx item: "{\"id\":" + str(i) + ",\"ok\":true,\"tags\":[\"alpha\",\"beta\"],\"score\":" + str(i * 1.5) + "}"
+    list.push(parts, item)
+    i = i + 1
+]
+letx text: "[" + str.join(parts, ",") + "]"
+letx bytes: str.len(text)
+
+letx t0: time()
+letx doc: json.parse(text)
+letx t1: time()
+letx out: json.stringify(doc)
+letx t2: time()
+
+letx parse_ms: (t1 - t0) * 1000.0
+letx stringify_ms: (t2 - t1) * 1000.0
+write("bench_json: " + str(n) + " objects, " + str(bytes) + " bytes")
+write("  parse:     " + str(parse_ms) + " ms")
+write("  stringify: " + str(stringify_ms) + " ms")
+assert(list.len(doc) == n)
+assert(str.len(out) == bytes)

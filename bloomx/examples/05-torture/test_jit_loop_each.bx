@@ -1,0 +1,417 @@
+// test_jit_loop_each.bx — JIT loop-body batch, item 8b: `cycle each` over int
+// and float lists compiled to a native indexed loop.  Output must be identical
+// to the pure VM (BLOOMX_JIT_FASTPATH=0):
+//   - int lists: single variable (element) and two variables (index, element)
+//   - float lists: single and two variables, incl. -0.0 and NaN elements
+//   - empty list: zero iterations (runner falls back to the VM, no error)
+//   - index * value accumulation, indexing the same list in the body
+//   - continue (skips the element load, passes through the index increment)
+//     and break, single and two-variable forms, also from switch cases
+//   - loop variables shadow outer variables / parameters and are restored
+//     after the loop; a loop-body `letx` can shadow the loop variable
+//   - assigning to the loop variable (or the exposed index) in the body does
+//     not move the hidden counter and does not survive to the next iteration
+//   - `cycle each xs in xs` (loop variable shadowing the iterable's name)
+//   - if/elif/else, switch, letx scopes, </> exit and exit(code) in the body
+//   - inside functions with a list parameter
+//   - declines: expression iterable (list literal, call), reassigned list
+//     variable in the body, strings / maps / mixed / string lists /
+//     non-list values (the VM runs the loop or raises its exact error),
+//     nested loops in the body (outer declines as shape, inner native)
+//   - body errors caught with try/catch: division by zero, int overflow
+// BLOOMX_JIT_LOOP_STATS=1 / --profile checks for native `cycle each`
+// codegen live in tools/run_cli_tests.sh.
+
+func ea_sec_1() -> int: [
+    // int list, single variable (element)
+    letx xs: /[10, 20, 30]
+    letx s: 0
+    cycle each x in xs: [ s = s + x ]
+    write("one", str(s))
+    <~ 0
+]
+
+func ea_sec_2() -> int: [
+    // int list, two variables (index, element)
+    letx xs: /[10, 20, 30]
+    letx s: 0
+    cycle each i, x in xs: [ s = s + i * 100 + x ]
+    write("two", str(s))
+    <~ 0
+]
+
+func ea_sec_3() -> int: [
+    // float list, single and two variables
+    letx fs: /[1.5, 2.5, -0.5]
+    letx s: 0.0
+    cycle each x in fs: [ s = s + x ]
+    letx t: 0.0
+    cycle each i, x in fs: [ t = t + x + i ]
+    write("float", str(s), str(t))
+    <~ 0
+]
+
+func ea_sec_4() -> int: [
+    // empty list: zero iterations, the loop falls back to the VM
+    letx xs: /[]
+    letx s: 0
+    cycle each x in xs: [ s = s + 1 ]
+    cycle each i, x in xs: [ s = s + 1 ]
+    write("empty", str(s))
+    <~ 0
+]
+
+func ea_sec_5() -> int: [
+    // continue and break in the single-variable form
+    letx xs: /[1, 2, 3, 4, 5, 6]
+    letx s: 0
+    cycle each x in xs: [
+        if x == 3: [ continue ]
+        if x == 6: [ break ]
+        s = s + x * 10
+    ]
+    write("ctrl", str(s))
+    <~ 0
+]
+
+func ea_sec_6() -> int: [
+    // continue and break in the two-variable form (index, element)
+    letx xs: /[5, 6, 7, 8, 9, 10]
+    letx s: 0
+    cycle each i, x in xs: [
+        if i % 2 == 0: [ continue ]
+        if i == 5: [ break ]
+        s = s + i * 100 + x
+    ]
+    write("ictrl", str(s))
+    <~ 0
+]
+
+func ea_sec_7() -> int: [
+    // loop variables shadow outer variables; outer values are restored
+    letx x: 99
+    letx i: 77
+    letx xs: /[1, 2, 3]
+    letx s: 0
+    cycle each x in xs: [ s = s + x ]
+    write("shadow1", str(s), str(x))
+    letx t: 0
+    cycle each i, x in xs: [ t = t + i * 10 + x ]
+    write("shadow2", str(t), str(i), str(x))
+    <~ 0
+]
+
+func ea_sec_8() -> int: [
+    // assigning to the loop variable in the body: the hidden index still
+    // advances, and the next iteration gets a fresh binding
+    letx xs: /[1, 2, 3]
+    letx s: 0
+    cycle each x in xs: [
+        x = x + 100
+        s = s + x
+    ]
+    letx t: 0
+    cycle each i, x in xs: [
+        i = i + 10
+        x = x * 2
+        t = t + i * 1000 + x
+    ]
+    write("assign", str(s), str(t))
+    <~ 0
+]
+
+func ea_sec_9() -> int: [
+    // `cycle each xs in xs`: iterable is resolved before the loop variable
+    // shadows its name
+    letx xs: /[1, 2, 3, 4]
+    letx s: 0
+    cycle each xs in xs: [ s = s + xs ]
+    write("selfname", str(s), str(xs[0]), str(xs[3]))
+    letx t: 0
+    cycle each xs, v in xs: [ t = t + xs * 10 + v ]
+    write("selfname2", str(t), str(xs[1]))
+    <~ 0
+]
+
+func ea_sec_10() -> int: [
+    // indexing the iterated list in the body; a body `letx` shadows the loop
+    // variable inside its block
+    letx xs: /[10, 20, 30]
+    letx s: 0
+    cycle each x in xs: [ s = s + x + xs[0] ]
+    letx t: 0
+    cycle each x in xs: [
+        letx x: 5
+        t = t + x
+    ]
+    letx u: 0
+    cycle each i, x in xs: [
+        letx q: i * 2
+        u = u + q + x + xs[i]
+    ]
+    write("bodyidx", str(s), str(t), str(u))
+    <~ 0
+]
+
+func ea_sec_11() -> int: [
+    // if / elif / else and switch inside the body
+    letx xs: /[1, 2, 3, 4, 5, 6, 7]
+    letx s: 0
+    cycle each x in xs: [
+        if x % 3 == 0: [ s = s + 1 ]
+        elif x % 3 == 1: [ s = s + 10 ]
+        else: [ s = s + 100 ]
+    ]
+    write("if", str(s))
+    letx t: 0
+    cycle each i, x in xs: [
+        switch i % 3: [
+            case 0: [ t = t + x ]
+            case 1: [ t = t + x * 10 ]
+            else: [ t = t + x * 100 ]
+        ]
+    ]
+    write("switch", str(t))
+    <~ 0
+]
+
+func ea_sec_12() -> int: [
+    // continue and break from switch cases in the body
+    letx xs: /[1, 2, 3, 4, 5]
+    letx s: 0
+    cycle each x in xs: [
+        switch x: [
+            case 2: [ continue ]
+            case 4: [ break ]
+            else: [ s = s + x ]
+        ]
+        s = s + 100
+    ]
+    write("swctrl", str(s))
+    <~ 0
+]
+
+func ea_sec_13() -> int: [
+    // float list with NaN and -0.0 elements
+    letx nf: /[(1.0e308 * 10.0) - (1.0e308 * 10.0), 1.5, -0.0]
+    letx s: 0.0
+    cycle each x in nf: [ s = s + x ]
+    letx n: 0
+    cycle each x in nf: [
+        if x != x: [ n = n + 1 ]
+    ]
+    letx z: 0
+    cycle each i, x in nf: [
+        if x == 0.0: [ z = z + 1 ]
+    ]
+    write("nanlist", str(s), str(n), str(z))
+    <~ 0
+]
+
+func ea_sec_14() -> int: [
+    // a float list with a float accumulator and a two-variable float loop
+    letx fs: /[0.5, 0.25, -0.75, 2.0]
+    letx s: 0.0
+    cycle each i, x in fs: [ s = s + x * float(i) ]
+    letx k: 0
+    cycle each x in fs: [
+        if x <| 0.0: [ continue ]
+        k = k + 1
+    ]
+    write("fexpr", str(s), str(k))
+    <~ 0
+]
+
+func ea_sum(xs: list, start: int) -> int: [
+    letx s: start
+    cycle each x in xs: [ s = s + x ]
+    <~ s
+]
+
+func ea_idxsum(xs: list) -> int: [
+    letx s: 0
+    cycle each i, x in xs: [ s = s + i * x ]
+    <~ s
+]
+
+func ea_sec_15() -> int: [
+    // loops inside functions with a list parameter
+    letx a: /[1, 2, 3, 4]
+    letx b: /[10, 20]
+    write("params", str(ea_sum(a, 100)), str(ea_sum(b, 0)),
+          str(ea_idxsum(a)), str(ea_idxsum(b)))
+    <~ 0
+]
+
+func ea_sec_16() -> int: [
+    // nested loops in the body: the outer loop declines to the VM, the
+    // inner each still runs natively
+    letx xs: /[1, 2, 3]
+    letx ys: /[10, 20]
+    letx s: 0
+    cycle each x in xs: [
+        cycle each y in ys: [ s = s + x * y ]
+    ]
+    write("nested-each", str(s))
+    letx t: 0
+    letx k: 0
+    cycle 3: [
+        cycle each y in ys: [ t = t + y ]
+        k = k + 1
+    ]
+    write("nested-times", str(k), str(t))
+    letx u: 0
+    cycle each x in xs: [
+        letx c: 0
+        cycle while c <| 2: [
+            c = c + 1
+            u = u + x
+        ]
+    ]
+    write("nested-while", str(u))
+    <~ 0
+]
+
+func ea_sec_17() -> int: [
+    // reassigning the iterated list variable in the body declines to the VM
+    // (the VM iterates the list captured before the loop)
+    letx xs: /[1, 2, 3]
+    letx ys: /[9]
+    letx s: 0
+    cycle each x in xs: [
+        s = s + x
+        xs = ys
+    ]
+    write("reassign", str(s), str(xs[0]))
+    <~ 0
+]
+
+func ea_sec_18() -> int: [
+    // expression iterables decline (list literal, call)
+    letx s: 0
+    cycle each x in /[1, 2, 3]: [ s = s + x ]
+    write("literal", str(s))
+    <~ 0
+]
+
+func ea_sec_19() -> int: [
+    // body errors are catchable and the next each loop still runs natively
+    letx z: 0
+    letx xs: /[1, 2, 3]
+    letx s: 0
+    letx c: 0
+    letx m: ""
+    try: [
+        cycle each x in xs: [
+            s = s + x
+            if x == 2: [ s = 10 / z ]
+        ]
+    ] catch e: [
+        c = c + 1
+        m = e
+    ]
+    write("bodyerr", str(s), str(c), str(str.has(m, "division by zero")))
+    letx big: /[9223372036854775807, -9223372036854775807]
+    letx u: 0
+    letx c2: 0
+    letx m2: ""
+    try: [
+        cycle each i, x in big: [
+            if i == 1: [ u = x * x ]
+        ]
+    ] catch e: [
+        c2 = c2 + 1
+        m2 = e
+    ]
+    write("overflow", str(u), str(c2), str(str.has(m2, "overflow")))
+    letx after: 0
+    cycle each x in xs: [ after = after + x ]
+    write("after", str(after))
+    <~ 0
+]
+
+func ea_sec_20() -> int: [
+    // string / map / mixed / string-list / non-list iterables decline and
+    // the VM produces the same values (or the exact same error)
+    letx s: 0
+    cycle each ch in "abc": [ s = s + 1 ]
+    letx m: #{"a": 1, "b": 2}
+    cycle each k in m: [ s = s + 1 ]
+    letx ml: /[1, "x", 2.5]
+    cycle each v in ml: [ s = s + 1 ]
+    letx sl: /["a", "b"]
+    cycle each v in sl: [ s = s + 1 ]
+    letx xs: /[1, 2]
+    cycle each i, v in xs: [ s = s + i + v ]
+    write("declines", str(s))
+    <~ 0
+]
+
+func ea_sec_21() -> int: [
+    // big list built with :>, iterated natively
+    letx xs: /[]
+    letx k: 0
+    cycle while k <| 200: [
+        k = k + 1
+        (k) :> xs
+    ]
+    letx s: 0
+    cycle each x in xs: [ s = s + x ]
+    letx t: 0
+    cycle each i, x in xs: [ t = t + i ]
+    write("built", str(s), str(t), str(xs[0]), str(xs[199]))
+    <~ 0
+]
+
+func ea_sec_22() -> int: [
+    // a body that does not use the loop variable at all
+    letx xs: /[1, 2, 3, 4]
+    letx s: 0
+    cycle each x in xs: [ s = s + 3 ]
+    letx t: 0
+    cycle each i, x in xs: [ t = t + i ]
+    write("unused", str(s), str(t))
+    <~ 0
+]
+
+func ea_sec_23() -> int: [
+    // exit inside an each body: the first `</>` ends the process with 0
+    // (this section is not called from the main flow; see the CLI checks)
+    letx xs: /[1, 2, 3]
+    letx s: 0
+    cycle each x in xs: [
+        s = s + x
+        if x == 2: [ </> ]
+    ]
+    write("unreachable", str(s))
+    <~ 0
+]
+
+ea_sec_1()
+ea_sec_2()
+ea_sec_3()
+ea_sec_4()
+ea_sec_5()
+ea_sec_6()
+ea_sec_7()
+ea_sec_8()
+ea_sec_9()
+ea_sec_10()
+ea_sec_11()
+ea_sec_12()
+ea_sec_13()
+ea_sec_14()
+ea_sec_15()
+ea_sec_16()
+ea_sec_17()
+ea_sec_18()
+ea_sec_19()
+ea_sec_20()
+ea_sec_21()
+ea_sec_22()
+
+// a top-level `cycle each` (outside any function)
+letx tl: /[4, 5, 6]
+letx tl_s: 0
+cycle each x in tl: [ tl_s = tl_s + x ]
+write("top", str(tl_s))

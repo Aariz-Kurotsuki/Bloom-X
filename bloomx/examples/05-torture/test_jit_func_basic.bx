@@ -1,0 +1,260 @@
+// test_jit_func_basic.bx — JIT item 9c, milestone M1: leaf closed function
+// bodies compile to native code and are entered through the OP_CALL hook.
+// Output must be identical to the pure VM (BLOOMX_JIT_FASTPATH=0):
+//   - int / float / bool parameters and int / float / bool returns
+//   - body `letx` locals, if/elif/else, switch/case, early `<~` returns
+//   - numeric builtins (abs, floor, ceil, round, sqrt, pow) and conversions
+//   - one specialization per argument type vector (same body called with
+//     int and float arguments)
+//   - calls through a function-value variable
+//   - declines to the VM (never an error): defaulted parameter, wrong arity,
+//     string return (global reads, captured scalars and list parameters run
+//     native since M4; calls and recursion since M2; loops and `exit` in the
+//     body since M3)
+//   - runtime errors inside a native body (division by zero, negative sqrt,
+//     overflow) are catchable with the VM's exact message
+// BLOOMX_JIT_FUNC_STATS=1 / --profile checks live in tools/run_cli_tests.sh;
+// the uncaught error-path examples are error_jit_func_*.bx.
+
+// ── int parameters, letx, if/elif/else, switch, early returns ───────────────
+func add(a: int, b: int) -> int: [ <~ a + b ]
+
+func mix(a: int, b: float, flag: bool) -> int: [
+    letx x: a * 3
+    if flag: [ x = x + int(b * 2.0) ] elif a |> 5: [ x = x - 1 ] else: [ x = x + 7 ]
+    switch x % 3: [
+        case 0: [ x = x + 1 ]
+        case 1: [ x = x + 100 ]
+        else: [ x = x - 100 ]
+    ]
+    <~ x
+]
+
+func early(a: int) -> int: [
+    if a <| 0: [ <~ -a ]
+    if a == 0: [ <~ 99 ]
+    letx d: a - 1
+    <~ d * 2
+]
+
+// parameter reassignment inside the body
+func bumped(x: int) -> int: [
+    x = x + 1
+    x = x * 3
+    <~ x
+]
+
+// a switch where every case returns early
+func label(v: int) -> int: [
+    switch v % 4: [
+        case 0: [ <~ 10 ]
+        case 1: [ <~ 20 ]
+        case 2: [ <~ 30 ]
+        else: [ <~ 40 ]
+    ]
+]
+
+// ── float parameters and float returns ──────────────────────────────────────
+func fabs(x: float) -> float: [ <~ floor(x * 1.5) + 0.25 ]
+
+func sq(x: float) -> float: [ <~ sqrt(x) ]
+
+func fpoly(x: float, y: float) -> float: [
+    letx t: x * x - y * y
+    if t <| 0.0: [ t = -t ]
+    <~ ceil(t) + num.round(x) + abs(y) + pow(t, 0.5)
+]
+
+// one body, two specializations: x * 2.0 with an int and with a float
+func scale(x: any) -> any: [ <~ x * 2.0 ]
+
+// ── bool parameters and bool returns ────────────────────────────────────────
+func is_even(x: int) -> bool: [ <~ x % 2 == 0 ]
+
+func both(a: bool, b: bool, n: int) -> bool: [
+    letx r: a and (b or n |> 3)
+    if n % 5 == 0: [ r = not r ]
+    <~ r
+]
+
+// int-returning body using bool parameters
+func pick(flag: bool, n: int) -> int: [
+    if flag: [ <~ n + 1 ]
+    <~ n - 1
+]
+
+// ── numeric builtins and numeric conversions ────────────────────────────────
+func bits(a: int, x: float) -> int: [
+    letx s: abs(a) + floor(x) + ceil(x) + num.round(x)
+    letx t: int(num.float(a) * 0.5) + num.int(x)
+    <~ s + t
+]
+
+func sqi(a: int) -> float: [ <~ sqrt(a) + pow(2.5, 2) ]
+
+// ── calls through a function-value variable ─────────────────────────────────
+func triple(n: int) -> int: [ <~ n * 3 ]
+
+// ── declines: the VM runs the body and produces its exact result ────────────
+letx g_bias: 100
+
+func reads_global(x: int) -> int: [ <~ x + g_bias ]
+
+// captures the outer variable `cap`
+letx cap: 7
+func set_cap(v: int) -> int: [
+    cap = v * 2
+    <~ cap
+]
+func get_cap() -> int: [ <~ cap ]
+
+func with_default(a: int, b: int = 5) -> int: [ <~ a + b ]
+
+func fact(n: int) -> int: [
+    if n <= 1: [ <~ 1 ]
+    <~ n * fact(n - 1)
+]
+
+func with_loop(n: int) -> int: [
+    letx i: 0
+    letx s: 0
+    cycle while i <| n: [
+        s = s + i
+        i = i + 1
+    ]
+    <~ s
+]
+
+func calls_other(x: int) -> int: [ <~ add(x, 1) * 2 ]
+
+func maybe_exit(x: int) -> int: [
+    if x == 99: [ exit(7) ]
+    <~ x + 1
+]
+
+func str_ret(x: int) -> str: [ <~ "v" + str(x) ]
+
+func idx_body(a: int, b: int) -> int: [
+    letx xs: /[10, 20, 30]
+    <~ xs[a % 3] + b
+]
+
+// ── run the native sections ─────────────────────────────────────────────────
+letx r1: add(2, 3)
+assert(r1 == 5)
+letx r2: mix(4, 1.5, true)
+letx r3: mix(9, 2.5, false)
+letx r4: early(-7)
+letx r5: early(0)
+letx r6: early(5)
+letx r7: bumped(4)
+letx r8: label(7)
+assert(r2 == 16)
+assert(r3 == -74)
+assert(r4 == 7)
+assert(r5 == 99)
+assert(r6 == 8)
+assert(r7 == 15)
+assert(r8 == 40)
+write("int", r1, r2, r3, r4, r5, r6, r7, r8, label(4), label(5), label(6), early(1))
+
+letx f1: fabs(-3.0)
+letx f2: sq(2.25)
+letx f3: fpoly(2.5, -1.5)
+assert(f1 == -4.75)
+assert(f2 == 1.5)
+assert(f3 == 10.5)
+write("float", str(f1), str(f2), str(f3))
+
+// same body, different argument type vectors
+letx s1: scale(3)
+letx s2: scale(1.25)
+letx s3: scale(-2.5)
+assert(s1 == 6.0)
+assert(s2 == 2.5)
+assert(s3 == -5.0)
+write("scale", str(s1), str(s2), str(s3))
+
+letx b1: is_even(10)
+letx b2: is_even(11)
+letx b3: both(true, false, 4)
+letx b4: both(true, false, 5)
+letx b5: both(false, true, 1)
+letx b6: pick(true, 9)
+letx b7: pick(false, 9)
+assert(b1)
+assert(not b2)
+assert(b3)
+assert(not b4)
+assert(not b5)
+assert(b6 == 10)
+assert(b7 == 8)
+write("bool", b1, b2, b3, b4, b5, b6, b7)
+
+letx n1: bits(-9, 2.25)
+letx n2: sqi(2)
+assert(n1 == 14)
+assert(n2 == sqrt(2.0) + 6.25)
+write("builtins", n1, str(n2))
+
+letx h: triple
+letx h1: h(7)
+letx h2: triple(7)
+assert(h1 == 21)
+assert(h2 == 21)
+write("fnvar", h1, h2)
+
+// ── declines ────────────────────────────────────────────────────────────────
+letx d1: reads_global(5)
+letx d2: set_cap(4)
+letx d3: get_cap()
+letx d4: with_default(1)
+letx d5: with_default(1, 2)
+letx d6: fact(10)
+letx d7: with_loop(6)
+letx d8: calls_other(3)
+letx d9: maybe_exit(1)
+letx d10: str_ret(42)
+letx d11: idx_body(4, 1)
+assert(d1 == 105)
+assert(d2 == 8)
+assert(d3 == 8)
+assert(cap == 8)
+assert(d4 == 6)
+assert(d5 == 3)
+assert(d6 == 3628800)
+assert(d7 == 15)
+assert(d8 == 8)
+assert(d9 == 2)
+assert(d10 == "v42")
+assert(d11 == 21)
+write("declines", d1, d2, d3, d4, d5, d6, d7, d8, d9, d10, d11)
+
+// wrong arity is the VM's own error, catchable, nothing runs natively
+letx arity: ""
+try: [
+    letx bad: add(1)
+    assert(bad == 0)
+] catch e: [
+    arity = e
+]
+assert(arity == "wrong number of arguments")
+write("arity", arity)
+
+// ── runtime errors inside a native body are catchable ───────────────────────
+func divv(a: int, b: int) -> int: [ <~ a / b ]
+
+letx e1: ""
+try: [ letx bad1: divv(10, 0) ] catch e: [ e1 = e ]
+assert(e1 == "division by zero")
+
+letx e2: ""
+try: [ letx bad2: sq(-4.0) ] catch e: [ e2 = e ]
+assert(e2 == "num.sqrt() requires non-negative number, got -4")
+
+letx e3: ""
+try: [ letx bad3: add(9223372036854775807, 1) ] catch e: [ e3 = e ]
+assert(e3 == "integer overflow in addition")
+
+write("errors", e1, e2, e3)
+write("ok")

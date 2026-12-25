@@ -1,0 +1,19 @@
+// #7: oversized / failed allocations raise catchable runtime errors.
+letx caught: 0
+try: [
+    letx s: str.repeat("ab", 1000000000000)
+] catch e: [
+    caught = 1
+]
+assert(caught == 1, "huge str.repeat should be catchable")
+assert(str.repeat("ab", 3) == "ababab")
+
+letx caught2: 0
+try: [
+    s = str.repeat("x", 999999999)
+] catch e: [
+    caught2 = 1
+]
+assert(caught2 == 1)
+
+write("allocation ceiling catchable ok")

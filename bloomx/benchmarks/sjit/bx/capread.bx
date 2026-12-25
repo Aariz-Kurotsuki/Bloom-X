@@ -1,0 +1,15 @@
+func make_adder(k) -> func: [
+    <~ func(x) -> str: [ <~ str.from(k) + ":" + x ]
+]
+letx add5: make_adder(5)
+func run(s) -> str: [
+    letx f: add5
+    <~ f(s) + "?" + f(str.lower(s))
+]
+letx i: 0
+letx acc: 0
+cycle while i <| 120000: [
+    acc = acc + str.len(run("hi"))
+    i = i + 1
+]
+write(acc)

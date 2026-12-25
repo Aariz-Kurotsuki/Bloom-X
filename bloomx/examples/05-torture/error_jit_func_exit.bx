@@ -1,0 +1,15 @@
+// error_jit_func_exit.bx — expected-fail (exit status 7): a function body
+// (item 9c, M3) exits from inside a native loop.  The cold exit stub returns
+// status 3 with ctx->exit_code, and the runner calls exit(code) right away,
+// so the process status and stdout match the VM-only build byte for byte.
+func bail(x: int) -> int: [
+    letx i: 0
+    cycle while true: [
+        if i == x: [ exit(7) ]
+        i = i + 1
+    ]
+    <~ 0
+]
+write("start")
+write(bail(3))
+write("unreachable")

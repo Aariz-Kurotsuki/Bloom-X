@@ -1,0 +1,34 @@
+// bench_func.bx — function call overhead benchmark //
+
+// Recursive Fibonacci (stress-tests call frames + recursion) //
+func fib(n: int) -> int: [
+    if n <= 1: [
+        <~ n
+    ]
+    <~ fib(n - 1) + fib(n - 2)
+]
+
+letx t0: io.time()
+letx result: fib(30)
+letx t1: io.time()
+
+write(result)     // 832040 //
+write(t1 - t0)    // elapsed (seconds) //
+
+// Ackermann(3,6) — stress-tests deep recursion //
+func ack(m: int, n: int) -> int: [
+    if m == 0: [
+        <~ n + 1
+    ]
+    if n == 0: [
+        <~ ack(m - 1, 1)
+    ]
+    <~ ack(m - 1, ack(m, n - 1))
+]
+
+letx t2: io.time()
+letx ack_result: ack(3, 6)
+letx t3: io.time()
+
+write(ack_result)   // 509 //
+write(t3 - t2)      // elapsed (seconds) //

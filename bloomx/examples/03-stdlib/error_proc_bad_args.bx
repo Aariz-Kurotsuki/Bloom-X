@@ -1,0 +1,5 @@
+// error_proc_bad_args.bx — proc.run() requires (program: str, args: list of
+// str).  Passing something else as the argument list is a clean runtime error
+// (expected-fail test).
+letx r: proc.run("echo", "not-a-list")
+write("unreachable")

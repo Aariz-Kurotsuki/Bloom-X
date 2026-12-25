@@ -1,0 +1,43 @@
+// tools/ffibench/bench_cos.bx — BloomX inline FFI benchmark for the
+// cross-language libm cos() comparison (see tools/ffibench/run.sh).
+//
+// Usage: bloomx bench_cos.bx [iterations]
+// Prints one line per measurement:
+//   bloomx_cos <iterations> <seconds> <checksum>    (loop calling C cos)
+//   bloomx_plain <iterations> <seconds> <checksum>  (loop with a plain add)
+foreign "libm.so": [
+    func cos(x: float64) -> float64
+]
+
+letx n: 2000000
+letx args: sys.args()
+if str.len(args) != 0: [ n = num.int(args[0]) ]
+
+func run_cos() -> float: [
+    letx x: 0.5
+    letx acc: 0.0
+    letx t0: time()
+    cycle n: [
+        acc = acc + cos(x)
+        x = x + 0.000001
+    ]
+    letx dt: time() - t0
+    write("bloomx_cos", n, dt, acc)
+    <~ dt
+]
+
+func run_plain() -> float: [
+    letx x: 0.5
+    letx acc: 0.0
+    letx t0: time()
+    cycle n: [
+        acc = acc + x
+        x = x + 0.000001
+    ]
+    letx dt: time() - t0
+    write("bloomx_plain", n, dt, acc)
+    <~ dt
+]
+
+run_cos()
+run_plain()

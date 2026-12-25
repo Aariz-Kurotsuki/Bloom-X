@@ -1,0 +1,10 @@
+func fill(s, n) -> str: [
+    <~ str.repeat(s, n)
+]
+letx i: 0
+letx acc: 0
+cycle while i <| 200000: [
+    acc = acc + str.len(fill("ab", 4))
+    i = i + 1
+]
+write(acc)

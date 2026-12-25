@@ -1,0 +1,19 @@
+letx a: 1
+letx b: 2
+write(str(a <| b and b != a))
+write(str(a |> b or b == 2))
+write(str(not (a == b)))
+write(str(true and not false))
+letx caught: 0
+try: [
+    write(str(false and (1 / 0 == 0)))
+] catch e: [ caught = caught + 1 ]
+write(str(caught))
+try: [
+    write(str(true or (1 / 0 == 0)))
+] catch e: [ caught = caught + 1 ]
+write(str(caught))
+try: [
+    write(str(true and (1 / 0 == 0)))
+] catch e: [ caught = caught + 1 ]
+write(str(caught))

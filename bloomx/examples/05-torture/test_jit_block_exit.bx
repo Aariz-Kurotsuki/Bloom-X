@@ -1,0 +1,97 @@
+// test_jit_block_exit.bx — JIT A3 (B7): `exit` in a native top-level block.
+// A reachable int exit ends the process, so this program covers what can be
+// checked in-process: top-level if blocks that contain int exits in
+// never-taken branches (compiled and run natively: `exit(code)`, `</>`,
+// `exit()`, expressions, nested/elif/else, branch `letx`, failing code
+// expression) and reachable non-int codes (the block declines and the VM
+// raises "exit code must be an integer", caught here).  Process-level exit
+// behaviour (status, stdout/stderr, non-catchable, no writeback) is covered
+// by tools/run_cli_tests.sh and tools/loop_fuzz_cli.py (`--print-block-exit`).
+// Output must match the pure VM (BLOOMX_JIT_FASTPATH=0) and
+// BLOOMX_JIT_BLOCK_STATS=1 must show these blocks running natively.
+
+// dead-branch int exits of every shape; the blocks still finish natively
+letx a: 8
+letx s: 0
+if a |> 0: [
+    s = s + a
+    if a == 99: [ exit(3) ]
+    if a == 98: [ </> ]
+    if a == 97: [ exit() ]
+    if a == 96: [ exit(s * 2 + 1) ]
+    elif a == 95: [ exit(10 / (a - a)) ]
+    elif a == 94: [ exit(0 - 1) ]
+    s = s + 1
+] else: [
+    exit(4)
+]
+write("dead_shapes", str(s), str(a))
+
+// dead exit inside a nested if after a branch-local `letx`
+letx b: 5
+letx t: 0
+if b <| 10: [
+    letx k: b * 3
+    t = t + k
+    if b == 50: [
+        if t == t: [ exit(k + 2) ]
+    ]
+    t = t + 1
+]
+write("letx_dead", str(t), str(b))
+
+// code expression that would divide by zero, never reached (nonzero z)
+letx c: 4
+letx z: 2
+letx u: 0
+if c == 4: [
+    u = u + c + z
+    if c == 77: [ exit(10 / z) ]
+]
+write("div_dead", str(u), str(c))
+
+// reachable non-int codes: the block declines and the VM raises the error
+letx n: 0
+letx e1: ""
+try: [
+    if n == 0: [ n = 3 exit(1.5) ]
+] catch e: [
+    e1 = e
+]
+write("nonint_float", str(n), str(e1))
+
+letx p: 0
+letx e2: ""
+try: [
+    if p == 0: [
+        p = 1
+        exit("x")
+    ]
+] catch e: [
+    e2 = e
+]
+write("nonint_string", str(p), str(e2))
+
+letx r: 0
+letx e3: ""
+try: [
+    if r == 0: [
+        r = 1
+        exit(r == 2)
+    ]
+] catch e: [
+    e3 = e
+]
+write("nonint_boolcmp", str(r), str(e3))
+
+// native block, failing code expression: its own division-by-zero fires
+// first and try/catch catches it (the exit is never reached)
+letx q: 0
+letx w: 0
+letx e4: ""
+try: [
+    if q == 0: [ exit(10 / w) ]
+] catch e: [
+    e4 = e
+]
+write("div_caught", str(q), str(e4))

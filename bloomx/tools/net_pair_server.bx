@@ -1,0 +1,46 @@
+// tools/net_pair_server.bx — server half of the two-process loopback test.
+// Usage: bloomx tools/net_pair_server.bx <port> <file_to_receive>
+// Driven by tools/run_net_pair.sh together with tools/net_pair_client.bx.
+resonate net
+
+letx args: sys.args()
+letx port: num.int(args[0])
+letx dst: args[1]
+
+letx srv: net_server("127.0.0.1", port, 4)
+net.settimeout(srv, 20)
+letx acc: net.accept(srv)
+net.settimeout(acc, 20)
+assert(net.chunk(acc) == 1024)
+
+// 1. greeting; the client is blocked waiting for our answer, so send+flush works
+letx hello: net_recv_exact(acc, 11)
+assert(hello == "hello world")
+net_send_all(acc, "welcome from server")
+
+// 2. echo a larger text back (client is reading while we flush)
+letx text: net_recv_exact(acc, 5250)
+assert(str.bytes(text) == 5250)
+net_send_all(acc, text)
+
+// 3. dropped-then-resent text: must arrive exactly once
+letx resent: net_recv_exact(acc, 10)
+assert(resent == "after-drop")
+net_send_all(acc, "got-after-drop")
+
+// 4. heartbeat: the client sends PINGs while idle.  net.recv()/net.recv_file()
+//    answer each PING with PONG transparently (no data is delivered for them),
+//    so the next receive simply keeps working across heartbeats.
+
+// 5. full file transfer using the stdlib wrappers
+letx res: net_recv_file(acc, dst)
+assert(res["name"] == "bx_pair_src.txt")
+assert(res["bytes"] == 60000)
+net_send_all(acc, "file-ok")
+
+// 6. orderly disconnect from the client
+letx rest: net_recv_until_eof(acc)
+assert(rest == "")
+net.close(acc)
+net.close(srv)
+write("server pair ok")

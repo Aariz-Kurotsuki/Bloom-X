@@ -1,0 +1,268 @@
+// test_jit_loop_builtins.bx — JIT loop-body batch, item 9a: numeric
+// builtins (abs, floor, ceil, sqrt, pow, num.round and their num.*
+// aliases, plus num.int/num.float) compiled to native operations in the
+// loop body.  Output must be identical to the pure VM
+// (BLOOMX_JIT_FASTPATH=0):
+//   - abs on int (incl. INT64_MIN, which negates to itself like the VM's
+//     wrapping -val) and float (incl. -0.0 and NaN, which keep their bits
+//     because the VM tests `val < 0`: NaN is false, -0.0 is not < 0)
+//   - floor / ceil on float and int arguments, -0.0, negative values,
+//     and huge values whose double conversion / cast gives INT64_MIN
+//   - num.round half-away-from-zero (0.5 -> 1, -0.5 -> -1, 2.5 -> 3)
+//   - sqrt on int and float arguments (always returns float), 0, -0.0,
+//     perfect squares and num.sqrt
+//   - pow (always returns float), pow(0, 0) = 1, negative exponent,
+//     fractional exponent of a negative base (NaN)
+//   - all names: abs/floor/ceil/sqrt/pow, num.abs/num.floor/num.ceil/
+//     num.sqrt/num.pow/num.round, num.int/num.float
+//   - builtins in conditions, nested calls, loop-body letx locals,
+//     `cycle N` and `cycle each` bodies, top-level loops
+//   - runtime errors (negative sqrt with the formatted value, errors in
+//     an argument) caught with try/catch, exact message preserved
+//   - declines to the VM: bool/string arguments (the VM raises its exact
+//     type error) — never a "can't do yet" error
+// BLOOMX_JIT_LOOP_STATS=1 / --profile checks for native builtin codegen
+// live in tools/run_cli_tests.sh.
+
+func bl_sec_1() -> int: [
+    // abs on ints, incl. INT64_MIN
+    letx i: 0
+    letx a: 5
+    letx b: -7
+    letx c: 0
+    letx d: -9223372036854775807 - 1
+    cycle while i <| 3: [
+        a = abs(a) + abs(-1)
+        b = num.abs(b) + abs(2)
+        c = abs(c) + abs(-3)
+        d = abs(d)
+        i = i + 1
+    ]
+    write("abs-int", a, b, c, d)
+    <~ 0
+]
+
+func bl_sec_2() -> int: [
+    // abs on floats
+    letx i: 0
+    letx x: -2.5
+    letx z: -0.5
+    letx m: -0.0
+    cycle while i <| 2: [
+        x = abs(x) + abs(-1.5)
+        z = num.abs(z)
+        m = abs(m)
+        i = i + 1
+    ]
+    write("abs-float", str(x), str(z), str(m))
+    <~ 0
+]
+
+func bl_sec_3() -> int: [
+    // floor / ceil on floats and ints
+    letx i: 0
+    letx f: 2.7
+    letx g: -2.7
+    letx fi: 0
+    letx ci: 0
+    letx h: 0
+    cycle while i <| 2: [
+        fi = floor(f) + floor(g) + floor(2) + floor(-0.0)
+        ci = ceil(f) + ceil(g) + ceil(2) + ceil(-0.0)
+        h = num.floor(-1.2) + num.ceil(-1.2)
+        i = i + 1
+    ]
+    write("floorceil", fi, ci, h)
+    <~ 0
+]
+
+func bl_sec_4() -> int: [
+    // num.round: half away from zero, ints and floats
+    letx i: 0
+    letx r: 0
+    cycle while i <| 2: [
+        r = num.round(0.5) + num.round(-0.5) + num.round(2.5) + num.round(-2.5) + num.round(7) + num.round(2.4)
+        i = i + 1
+    ]
+    write("round", r)
+    <~ 0
+]
+
+func bl_sec_5() -> int: [
+    // sqrt: int and float arguments, always float; 0 and -0.0
+    letx i: 0
+    letx s: 0.0
+    cycle while i <| 3: [
+        s = sqrt(i) + sqrt(4) + num.sqrt(2.25) + sqrt(0) + sqrt(-0.0)
+        i = i + 1
+    ]
+    write("sqrt", str(s))
+    <~ 0
+]
+
+func bl_sec_6() -> int: [
+    // pow: int/float args, pow(0, 0), negative exponent, always float
+    letx i: 0
+    letx p: 0.0
+    cycle while i <| 3: [
+        p = pow(2, i) + pow(2.0, 0.5) + num.pow(3, 2) + pow(0, 0) + pow(2, -1)
+        i = i + 1
+    ]
+    write("pow", str(p))
+    <~ 0
+]
+
+func bl_sec_7() -> int: [
+    // num.int / num.float conversions of numeric arguments
+    letx i: 0
+    letx n: 0
+    letx f: 0.0
+    cycle while i <| 2: [
+        n = num.int(num.float(7)) + num.int(2.9) + num.int(-2.9)
+        f = num.float(3) + num.float(2.5)
+        i = i + 1
+    ]
+    write("conv", n, str(f))
+    <~ 0
+]
+
+func bl_sec_8() -> int: [
+    // builtins in conditions and nested calls
+    letx i: 0
+    letx count: 0
+    letx q: 0.0
+    cycle while i <| 10: [
+        if sqrt(i) |> 2.0: [ count = count + floor(sqrt(i)) ]
+        if abs(i - 7) <| 2: [ count = count + num.round(1.6) ]
+        q = sqrt(abs(-4.0)) + pow(abs(-2), num.round(2.6)) + floor(sqrt(10))
+        i = i + 1
+    ]
+    write("cond", count, str(q))
+    <~ 0
+]
+
+func bl_sec_9() -> int: [
+    // huge ints: double conversion, cast overflow, wrapping abs
+    letx i: 0
+    letx a: 0
+    letx b: 0
+    letx c: 0
+    letx d: 0.0
+    cycle while i <| 2: [
+        a = floor(9223372036854775807)
+        b = abs(-9223372036854775807 - 1)
+        c = num.round(9223372036854775807)
+        d = sqrt(9223372036854775807)
+        i = i + 1
+    ]
+    write("huge", a, b, c, str(d))
+    <~ 0
+]
+
+func bl_sec_10() -> int: [
+    // negative sqrt inside a native loop, caught: float argument
+    letx err: ""
+    try: [
+        letx x: -4.0
+        letx i: 0
+        letx y: 0.0
+        cycle while i <| 3: [
+            y = sqrt(x) + 1.0
+            i = i + 1
+        ]
+    ] catch e: [ err = e ]
+    write("catch-sqrt-f", err)
+
+    // negative sqrt: int argument, formatted with %g
+    letx err2: ""
+    try: [
+        letx z: -9
+        letx j: 0
+        letx w: 0.0
+        cycle while j <| 2: [
+            w = sqrt(z) + 0.0
+            j = j + 1
+        ]
+    ] catch e2: [ err2 = e2 ]
+    write("catch-sqrt-i", err2)
+    <~ 0
+]
+
+func bl_sec_11() -> int: [
+    // error inside a builtin argument fires first (ERR variant)
+    letx err: ""
+    letx z: 0
+    letx y: 0
+    letx i: 0
+    try: [
+        cycle while i <| 3: [
+            y = abs(1 / z) + floor(2.5)
+            i = i + 1
+        ]
+    ] catch e: [ err = e ]
+    write("catch-arg", err)
+    <~ 0
+]
+
+func bl_sec_12() -> int: [
+    // declines to the VM: bool argument, string argument
+    letx err: ""
+    letx flag: true
+    letx i: 0
+    try: [
+        cycle while i <| 2: [ i = i + abs(flag) ]
+    ] catch e: [ err = e ]
+    write("decl-bool", err)
+
+    letx err2: ""
+    try: [
+        letx j: 0
+        cycle while j <| 2: [ j = j + floor("x") ]
+    ] catch e2: [ err2 = e2 ]
+    write("decl-str", err2)
+    <~ 0
+]
+
+func bl_sec_13() -> int: [
+    // builtins in cycle each and cycle N bodies, plus a body letx local
+    letx xs: /[1.0, 4.0, 9.0]
+    letx s: 0.0
+    cycle each v in xs: [ s = s + sqrt(v) ]
+    letx ys: /[-3, 4, -5]
+    letx t: 0
+    cycle each y in ys: [ t = t + abs(y) + floor(2.9) ]
+    letx s2: 0
+    cycle 4: [ s2 = s2 + abs(-2) + floor(1.9) ]
+    letx i: 0
+    letx u: 0
+    cycle while i <| 2: [
+        letx r: floor(4.5) + abs(-3)
+        u = u + r
+        i = i + 1
+    ]
+    write("loops", str(s), t, s2, u)
+    <~ 0
+]
+
+bl_sec_1()
+bl_sec_2()
+bl_sec_3()
+bl_sec_4()
+bl_sec_5()
+bl_sec_6()
+bl_sec_7()
+bl_sec_8()
+bl_sec_9()
+bl_sec_10()
+bl_sec_11()
+bl_sec_12()
+bl_sec_13()
+
+// a top-level loop using builtins
+letx ti: 0
+letx ts: 0.0
+cycle while ti <| 3: [
+    ts = ts + sqrt(ti) + abs(-1.5)
+    ti = ti + 1
+]
+write("top", str(ts))

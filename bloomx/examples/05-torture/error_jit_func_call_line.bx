@@ -1,0 +1,9 @@
+// error_jit_func_call_line.bx — expected-fail: item 9c M2.  A runtime error
+// raised inside a native callee (`divide`, division by zero) is reported at
+// the callee's own failing node (runtime:6:44), not at the caller's call
+// site; the message and exit code match the VM-only build byte for byte.
+func inc(x: int) -> int: [ <~ x + 1 ]
+func divide(a: int, b: int) -> int: [ <~ a / b ]
+func caller(x: int) -> int: [ <~ divide(100, x) + inc(x) ]
+write("before")
+write("unreachable", caller(0))

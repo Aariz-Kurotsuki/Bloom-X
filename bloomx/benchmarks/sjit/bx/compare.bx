@@ -1,0 +1,12 @@
+func check(a, b, c) -> bool: [
+    <~ (a <| b) == (b <| c)
+]
+letx i: 0
+letx n: 0
+cycle while i <| 400000: [
+    if check("alpha", "bravo", "charlie"): [
+        n = n + 1
+    ]
+    i = i + 1
+]
+write(n)

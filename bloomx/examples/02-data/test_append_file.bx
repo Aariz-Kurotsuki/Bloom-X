@@ -1,0 +1,49 @@
+// test_append_file.bx — io.append_file keeps a cached handle per path:
+// appends are fast, order with io.read_file / io.write_file / io.delete_file
+// is preserved, and alternating between two paths works.
+
+letx p: "/tmp/bloomx_test_append_a.txt"
+letx q: "/tmp/bloomx_test_append_b.txt"
+
+// 20k appends in one loop
+io.write_file(p, "")
+letx i: 0
+cycle while i <| 20000: [
+    io.append_file(p, "piece")
+    i = i + 1
+]
+letx data: io.read_file(p)
+assert(str.bytes(data) == 100000)
+assert(data[0] == "p")
+
+// read sees everything appended before it, then append again
+io.append_file(p, "!")
+assert(str.bytes(io.read_file(p)) == 100001)
+
+// write_file resets the file; a later append starts from the new content
+io.write_file(p, "reset")
+io.append_file(p, "x")
+assert(io.read_file(p) == "resetx")
+
+// delete + append recreates the file
+assert(io.delete_file(p))
+io.append_file(p, "z")
+assert(io.read_file(p) == "z")
+
+// alternating paths keeps the cached handle per path correct
+letx m: 0
+cycle while m <| 200: [
+    io.append_file(p, "-p")
+    io.append_file(q, "-q")
+    m = m + 1
+]
+letx dp: io.read_file(p)
+letx dq: io.read_file(q)
+assert(str.bytes(dp) == 1 + 400)
+assert(str.bytes(dq) == 400)
+assert(dp[0] == "z")
+assert(dq[0] == "-")
+
+io.delete_file(p)
+io.delete_file(q)
+write("append_file ok")

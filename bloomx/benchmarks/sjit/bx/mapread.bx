@@ -1,0 +1,11 @@
+func readmap(s) -> str: [
+    letx m: #{"a": "alpha", "b": "beta", "c": "gamma", "d": "delta"}
+    <~ m["a"] + m["d"] + map.get(m, "b") + map.get(m, "c")
+]
+letx i: 0
+letx acc: 0
+cycle while i <| 150000: [
+    acc = acc + str.len(readmap("k"))
+    i = i + 1
+]
+write(acc)

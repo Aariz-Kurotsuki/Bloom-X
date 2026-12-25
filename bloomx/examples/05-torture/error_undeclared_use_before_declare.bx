@@ -1,0 +1,5 @@
+// error_undeclared_use_before_declare.bx — expected-fail: a name must be
+// declared before the first use, reading top to bottom.
+write("EXECUTED")
+write(later + 1)
+letx later: 1

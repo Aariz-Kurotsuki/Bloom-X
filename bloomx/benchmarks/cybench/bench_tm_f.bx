@@ -1,0 +1,5 @@
+letx s: 0
+cycle 2000000.0: [
+    s = s + 1
+]
+write(str(s))

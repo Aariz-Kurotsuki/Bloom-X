@@ -1,0 +1,241 @@
+// test_jit_loop_float.bx — JIT_LOOP float arithmetic and float comparisons.
+//
+// `cycle while` loops whose condition and body use float (+ - * / unary -,
+// mixed with ints) and all six comparisons (<| |> <= >= == !=) must run in
+// native code and produce output identical to the pure VM
+// (BLOOMX_JIT_FASTPATH=0).  NaN and -0.0 follow IEEE rules exactly like the
+// VM (all ordered comparisons false for NaN, `==` false, `!=` true; -0.0 ==
+// 0.0).
+//
+// The native codegen is checked by the BLOOMX_JIT_LOOP_STATS=1 checks in
+// tools/run_cli_tests.sh; this file checks results.
+//
+// Run: ./bloomx examples/05-torture/test_jit_loop_float.bx
+// Expected: "jit loop float: OK"
+
+// 1) Float variables in the condition, float arithmetic in the body.
+letx x: 0.0
+letx y: 3.0
+letx n: 0
+letx s: 0.0
+cycle while x <| y: [
+    s = s + x * 2.0
+    n = n + 1
+    x = x + 0.5
+]
+assert(n == 6, "float while: iterations")
+assert(s == 15.0, "float while: sum")
+assert(x == 3.0, "float while: exit value")
+
+// 2) Float against an int literal, and an int variable against a float,
+//    in the loop condition.
+letx i: 0
+letx ni: 0
+cycle while i <| 5.5: [
+    ni = ni + 1
+    i = i + 1
+]
+assert(i == 6, "mixed cond: int var vs float literal")
+assert(ni == 6, "mixed cond: count")
+
+letx f: 0.0
+letx nf: 0
+cycle while f <| 4: [
+    nf = nf + 1
+    f = f + 1.5
+]
+assert(f == 4.5, "mixed cond: float var vs int literal")
+assert(nf == 3, "mixed cond: count")
+
+// 3) The other five comparisons as the while condition.
+letx a: 0.0
+letx na: 0
+cycle while a != 2.0: [
+    na = na + 1
+    a = a + 0.5
+]
+assert(na == 4, "while !=: count")
+assert(a == 2.0, "while !=: exit value")
+
+letx b: 3.0
+letx nb: 0
+cycle while b >= 0.0: [
+    nb = nb + 1
+    b = b - 0.5
+]
+assert(nb == 7, "while >=: count")
+assert(b == -0.5, "while >=: exit value")
+
+letx c: 8.0
+letx nc: 0
+cycle while c |> 1.0: [
+    nc = nc + 1
+    c = c / 2.0
+]
+assert(nc == 3, "while |>: count")
+assert(c == 1.0, "while |>: exit value")
+
+letx d: 1.0
+letx nd: 0
+cycle while d <= 2.0: [
+    nd = nd + 1
+    d = d + 0.25
+]
+assert(nd == 5, "while <=: count")
+assert(d == 2.25, "while <=: exit value")
+
+// `==` as the condition: count down from 3.0 exactly (0.25 is exact in
+// binary floating point).
+letx e: 3.0
+letx ne: 0
+cycle while e != 0.0: [
+    e = e - 0.25
+    ne = ne + 1
+]
+assert(ne == 12, "while != zero: count")
+assert(e == 0.0, "while != zero: exit value")
+
+// 4) All six comparisons inside the body.
+letx t: 0.0
+letx m: 0
+cycle while t <| 6.0: [
+    if t <| 1.0: [ m = m + 1 ]
+    if t <= 2.0: [ m = m + 2 ]
+    if t |> 3.0: [ m = m + 4 ]
+    if t >= 4.0: [ m = m + 8 ]
+    if t == 5.0: [ m = m + 16 ]
+    if t != 5.0: [ m = m + 32 ]
+    t = t + 1.0
+]
+assert(m == 207, "body comparisons")
+
+// 5) elif/else chain with float and int comparisons.
+letx u: 0.0
+letx ca: 0
+letx cb: 0
+letx cc: 0
+cycle while u <| 6.0: [
+    if u <| 1: [
+        ca = ca + 1
+    ] elif u <| 3: [
+        cb = cb + 1
+    ] else: [
+        cc = cc + 1
+    ]
+    u = u + 1.0
+]
+assert(ca == 1 and cb == 2 and cc == 3, "elif/else float branches")
+
+// 6) Comparison and arithmetic expressions in the condition.
+letx p: 0.0
+letx np: 0
+cycle while (p + 0.5) <| 4.0: [
+    np = np + 1
+    p = p + 0.5
+]
+assert(np == 7, "expression condition: count")
+assert(p == 3.5, "expression condition: exit value")
+
+letx q: 0.0
+letx qy: 3.0
+letx nq: 0
+cycle while q <| qy: [
+    if q + 1.0 <| qy * 2.0: [ nq = nq + 1 ]
+    if -q <= qy: [ nq = nq + 2 ]
+    q = q + 0.5
+]
+assert(nq == 18, "float expressions in the body")
+
+// 7) Float arithmetic in every operator, unary minus included.
+letx r: 1.0
+letx acc: 0.0
+letx nr: 0
+cycle while r != 64.0: [
+    acc = acc + r / 2.0 - (-r)
+    r = r * 2.0
+    nr = nr + 1
+]
+// r = 1,2,4,8,16,32 ; term = r/2 + r = 1.5 r ; sum = 1.5 * 63 = 94.5
+assert(nr == 6, "float operator loop: count")
+assert(acc == 94.5, "float operator loop: sum")
+
+// 8) Float `cycle each` over a float list and float `cycle N`.
+letx xs: /[1.5, -2.5, 3.0]
+letx es: 0.0
+cycle each v in xs: [
+    if v |> 0.0: [
+        es = es + v
+    ] else: [
+        es = es - v
+    ]
+]
+assert(es == 7.0, "float each")
+
+letx ts: 0.0
+cycle 100.0: [
+    ts = ts + 0.5
+]
+assert(ts == 50.0, "float times")
+
+// 9) Float builtins inside the loop body.
+letx w: 0.0
+letx bs: 0.0
+cycle while w <| 4.0: [
+    bs = bs + floor(w / 2.0)
+    w = w + 1.0
+]
+assert(bs == 2.0, "floor in float loop")
+
+letx sq: 0.0
+letx w2: 0.0
+cycle while w2 <= 9.0: [
+    sq = sq + sqrt(w2)
+    w2 = w2 + 1.0
+]
+// w2 = 0..9 -> sqrt(0) + sqrt(1) + ... + sqrt(9)
+assert(sq == 19.306000526035721, "sqrt in float loop")
+
+// 10) NaN and signed zero: comparisons must follow IEEE, not "true for
+//     everything" or a type error.
+letx big: 1.0e308 * 10.0
+letx qnan: big - big
+letx nn: 0
+cycle while nn <| 1: [
+    if qnan == qnan: [
+        nn = nn + 1000
+    ] else: [
+        nn = nn + 1
+    ]
+    if qnan != qnan: [ nn = nn + 10 ]
+    if qnan <| 0.0: [ nn = nn + 100 ]
+    if qnan |> 0.0: [ nn = nn + 100 ]
+    if qnan <= 0.0: [ nn = nn + 100 ]
+    if qnan >= 0.0: [ nn = nn + 100 ]
+    nn = nn + 10000
+]
+assert(nn == 10011, "NaN comparisons")
+
+letx zneg: -0.0
+letx zpos: 0.0
+letx nz: 0
+cycle while nz <| 1: [
+    if zneg == zpos: [ nz = nz + 1 ]
+    if zneg <| zpos: [ nz = nz + 10 ]
+    if zneg <= zpos: [ nz = nz + 100 ]
+    nz = nz + 10000
+]
+assert(nz == 10101, "-0.0 comparisons")
+
+// 11) Float loop inside a function (parameters + return value).
+func fsum(limit: int) -> float: [
+    letx fs: 0.0
+    letx fi: 0
+    cycle while fi <| limit: [
+        fs = fs + float(fi) * 0.5
+        fi = fi + 1
+    ]
+    <~ fs
+]
+assert(fsum(10) == 22.5, "float loop in function")
+
+write("jit loop float: OK")

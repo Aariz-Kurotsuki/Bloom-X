@@ -1,0 +1,18 @@
+func make_tagger(prefix) -> func: [
+    <~ func(x) -> str: [
+        prefix = str.upper(x) + "!"
+        <~ prefix + ":" + x
+    ]
+]
+letx tag: make_tagger("p")
+func run(s) -> str: [
+    letx f: tag
+    <~ f(s) + "?" + f(str.lower(s))
+]
+letx i: 0
+letx acc: 0
+cycle while i <| 120000: [
+    acc = acc + str.len(run("hi"))
+    i = i + 1
+]
+write(acc)

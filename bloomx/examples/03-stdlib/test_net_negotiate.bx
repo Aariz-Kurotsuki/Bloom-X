@@ -1,0 +1,144 @@
+// test_net_negotiate.bx — chunk-size negotiation (pure helper + live handshakes),
+// FORCE with a supported size, connect-time refusal (SIZE_MISMATCH) of a forced
+// size that is not a standard size, and rejection of a forced size above the
+// ceiling.
+//
+// Two-process test: `bloomx test_net_negotiate.bx server|client <port>`.
+// tools/run_net_tests.sh runs the two roles concurrently.  Each role lives in
+// its own function so the 256-constant bytecode limit stays per function.
+func run_client(port: int) -> none: [
+    // ── pure negotiation logic ──
+    assert(net.negotiate(/[512, 1024], /[512, 4096]) == 512)
+    assert(net.negotiate(/[16384, 512], /[65536, 512]) == 512)
+    assert(net.negotiate(/[512], /[65536, 16384, 4096, 1024, 512]) == 512)
+    assert(net.negotiate(/[65536, 16384, 4096, 1024, 512], /[512]) == 512)
+    assert(net.negotiate(/[512, 4096, 16384], /[16384, 512, 1024]) == 16384)
+    assert(net.negotiate(/[1024, 65536, 512], /[512, 65536]) == 65536)
+    assert(net.negotiate(/[1024], /[4096, 16384]) == 0)
+    assert(net.negotiate(/[16384, 65536], /[512, 1024, 4096]) == 0)
+    assert(net.negotiate(/[300, 700], /[300, 700]) == 0)
+    assert(net.negotiate(/[2048], /[2048]) == 0)
+    assert(net.negotiate(/[131072], /[131072]) == 0)
+    assert(net.negotiate(/[131072, 512], /[131072, 512]) == 512)
+    assert(net.negotiate(/[], /[512]) == 0)
+    assert(net.negotiate(/[512], /[]) == 0)
+
+    // ── 1. normal negotiation picks 65536 ──
+    letx cli: net.connect("127.0.0.1", port)
+    net.settimeout(cli, 8)
+    net.flush(cli)
+    assert(net.chunk(cli) == 65536)
+    net.close(cli)
+
+    // ── 2. FORCE 512 (mandatory floor), 1300 bytes span 3 packages ──
+    letx cli2: net.connect("127.0.0.1", port, 512)
+    net.settimeout(cli2, 8)
+    net.flush(cli2)
+    assert(net.chunk(cli2) == 512)
+    letx big: str.repeat("abcdefghij", 130)     // 1300 bytes
+    assert(str.bytes(big) == 1300)
+    letx n_sent: net.send(cli2, big)
+    assert(n_sent == 1300)
+    net.flush(cli2)                         // DONE + list + TRANSFER_OK
+    net.close(cli2)
+
+    // ── 3. FORCE 1024 succeeds verbatim ──
+    letx cli3: net.connect("127.0.0.1", port, 1024)
+    net.settimeout(cli3, 8)
+    net.flush(cli3)
+    assert(net.chunk(cli3) == 1024)
+    net.close(cli3)
+
+    // ── 4. FORCE with a non-standard size is refused at connect time ──
+    letx hit: false
+    try: [
+        letx cli4: net.connect("127.0.0.1", port, 3000)
+    ] catch e: [
+        hit = str.has(e, "SIZE_MISMATCH") and str.has(e, "not a supported standard size")
+    ]
+    assert(hit)                             // nothing is sent, no connection opens
+
+    // FORCE above the hard ceiling is rejected before anything is sent.
+    hit = false
+    try: [
+        letx bad: net.connect("127.0.0.1", port, 131072)
+    ] catch e: [
+        hit = str.has(e, "out of range")
+    ]
+    assert(hit)
+
+    // ── 4. the listener is still healthy (no connection was opened for 3000) ──
+    letx cli5: net.connect("127.0.0.1", port)
+    net.settimeout(cli5, 8)
+    net.flush(cli5)
+    net.send(cli5, "still here")
+    net.flush(cli5)
+    net.close(cli5)
+    write("net negotiate client ok")
+]
+
+func run_server(port: int) -> none: [
+    letx srv: net.bind("127.0.0.1", port)
+    net.listen(srv, 4)
+    net.settimeout(srv, 8)
+
+    // 1. normal negotiation
+    letx acc: net.accept(srv)
+    net.settimeout(acc, 8)
+    assert(net.chunk(acc) == 65536)
+    letx eof: net.recv(acc, 10)
+    assert(type(eof) == "none")
+    net.close(acc)
+
+    // 2. forced 512 with 1300 bytes
+    letx acc2: net.accept(srv)
+    net.settimeout(acc2, 8)
+    assert(net.chunk(acc2) == 512)
+    letx got: ""
+    cycle while str.bytes(got) <| 1300: [
+        letx part: net.recv(acc2, 4000)
+        assert(type(part) == "str")
+        assert(str.bytes(part) >= 1)
+        got = got + part
+    ]
+    assert(got == str.repeat("abcdefghij", 130))
+    // process the sender's DONE + PACKAGE_LIST and let its flush complete;
+    // the client may already have sent DISCONNECT, so this is "" or none.
+    net.settimeout(acc2, 0.2)
+    letx nothing: net.recv(acc2, 10)
+    letx eof2: net.recv(acc2, 10)
+    assert(type(eof2) == "none")
+    net.close(acc2)
+
+    // 3. forced 1024
+    letx acc3: net.accept(srv)
+    net.settimeout(acc3, 8)
+    assert(net.chunk(acc3) == 1024)
+    letx eof3: net.recv(acc3, 10)
+    assert(type(eof3) == "none")
+    net.close(acc3)
+
+    // 4. no connection is attempted for forced 3000: the next accept is the
+    //    healthy client (case 4 above rejects the size before connecting).
+    letx acc5: net.accept(srv)
+    net.settimeout(acc5, 8)
+    letx got5: ""
+    cycle while str.bytes(got5) <| 10: [
+        letx part: net.recv(acc5, 100)
+        assert(type(part) == "str")
+        got5 = got5 + part
+    ]
+    assert(got5 == "still here")
+    net.settimeout(acc5, 0.2)
+    letx drain5: net.recv(acc5, 10)            // DONE processed ("") or peer already closed
+    letx eof5: net.recv(acc5, 10)
+    assert(type(eof5) == "none")
+    net.close(acc5)
+    net.close(srv)
+    write("net negotiate server ok")
+]
+
+letx args: sys.args()
+letx role: args[0]
+letx port: num.int(args[1])
+if role == "server": [ run_server(port) ] else: [ run_client(port) ]

@@ -1,0 +1,2 @@
+// #7: huge str.repeat() must report a runtime error, not exit via malloc failure.
+write(str.repeat("x", 999999999999))

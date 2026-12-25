@@ -1,0 +1,6 @@
+// error_jit_loop_times_bool.bx — JIT loop-body batch, item 8a: a non-numeric
+// (bool) `cycle N` count.  The loop declines to the VM, which raises the
+// type error at the `cycle` line and column, exactly as the VM-only build.
+letx k: 0
+cycle true: [ k = k + 1 ]
+write(k)

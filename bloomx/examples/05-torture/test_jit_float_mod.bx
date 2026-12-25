@@ -1,0 +1,26 @@
+// JIT A5 — `%` on floats / mixed / bools raises the VM's error natively;
+// integer `%` stays on the fast path.
+letx a: 7.5
+letx b: 2.0
+letx i: 7
+letx j: 2
+letx caught: 0
+write(str(i % j))
+write(str(-7 % 3))
+try: [ letx x: a % b ] catch e: [ caught = caught + 1 ]
+try: [ letx x: a % j ] catch e: [ caught = caught + 1 ]
+try: [ letx x: i % b ] catch e: [ caught = caught + 1 ]
+try: [ letx x: a % 0.0 ] catch e: [ caught = caught + 1 ]
+try: [ letx x: -a % b ] catch e: [ caught = caught + 1 ]
+try: [ letx x: i % 0 ] catch e: [ caught = caught + 1 ]
+try: [ letx x: (a <| b) % (a <| b) ] catch e: [ caught = caught + 1 ]
+try: [ letx x: (a <| b) % b ] catch e: [ caught = caught + 1 ]
+try: [ letx x: b % (a <| b) ] catch e: [ caught = caught + 1 ]
+write(str(caught))
+letx s: 0
+letx k: 0
+cycle while k <| 2000: [
+    s = s + (k % 7)
+    k = k + 1
+]
+write(str(s))

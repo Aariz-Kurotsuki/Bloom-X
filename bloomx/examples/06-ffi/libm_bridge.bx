@@ -1,0 +1,11 @@
+// libm_bridge.bx — FFI bridge module for the C math library (FFI Stage 1).
+// Resonate this file from a main program; declarations load when the bridge
+// is resonated, so a missing library is a catchable BloomX error there.
+// Safety: foreign code runs in-process. A broken or crashing C library can
+// crash BloomX (there is no process isolation); only bind libraries you trust.
+foreign "libm.so": [
+    func cos(x: float64) -> float64
+    func sin(x: float64) -> float64
+    func sqrt(x: float64) -> float64
+    func pow(x: float64, y: float64) -> float64
+]

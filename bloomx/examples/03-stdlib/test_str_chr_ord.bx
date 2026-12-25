@@ -1,0 +1,26 @@
+// chr / ord in stdlib/str.bx
+resonate "stdlib/str.bx"
+
+assert(chr(65) == "A")
+assert(chr(97) == "a")
+assert(chr(233) == "é")
+assert(chr(128512) == "😀")
+
+assert(ord("A") == 65)
+assert(ord("hello") == 104)
+assert(ord("é") == 233)
+assert(ord("😀") == 128512)
+
+// invalid inputs return none
+assert(ord("") == none)
+assert(chr(0) == none)
+assert(chr(-1) == none)
+assert(chr(55296) == none)
+assert(chr(1114112) == none)
+
+// round-trip across the BMP and astral planes
+letx cps: /[1, 32, 65, 127, 160, 233, 255, 1000, 55295, 57344, 65535, 65536, 128512, 1114111]
+cycle each cp in cps: [
+    assert(ord(chr(cp)) == cp)
+]
+write("ok")

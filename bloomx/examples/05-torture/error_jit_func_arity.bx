@@ -1,0 +1,7 @@
+// error_jit_func_arity.bx — expected-fail: wrong argument count for a
+// function that otherwise runs natively (item 9c, M1).  The OP_CALL hook
+// only takes exact-arity calls, so the VM's own error message, line:column
+// and exit code are unchanged.
+func add(a: int, b: int) -> int: [ <~ a + b ]
+write(add(2, 3))
+write(add(2))

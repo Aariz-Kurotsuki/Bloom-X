@@ -1,0 +1,10 @@
+// error_jit_func_divzero.bx — expected-fail: uncaught division by zero in
+// the middle of a native function body (item 9c, M1).  The native cold block
+// reports the failing node's line and column with the VM's exact message, so
+// stderr and exit code match the VM-only build byte for byte.
+func ratio(a: int, b: int) -> int: [
+    letx q: a * 2
+    <~ q / b
+]
+write("before")
+write("unreachable", ratio(10, 0))

@@ -1,0 +1,446 @@
+// tools/bridgebench/bridge_stress.bx — FFI bridge stress driver.
+//
+// Uses every FFI type and mode supported today (Stage 1 through Gate 4),
+// across four shared libraries: libm, libc, the SDL2 graphics shim
+// (shim/libbxgfx.so) and bridgelib.so (tools/bridgebench/bridgelib.c).
+//
+// Usage: bloomx bridge_stress.bx [percent]
+//   percent (default 100) scales every phase's iteration count; e.g. 2 for a
+//   short ASan/UBSan run, 400 for a long soak.
+//
+// Prints one line per phase:
+//   bloomx <phase> <n> <seconds> <checksum>
+// Checksums are compared against the C reference driver (bridge_ref.c) by
+// tools/bridgebench/run.sh.  Run from a directory containing ./bridgelib.so
+// and shim/libbxgfx.so (run.sh arranges this).
+
+foreign "libm.so": [
+    func sin(x: float64) -> float64
+    func cos(x: float64) -> float64
+    func sqrt(x: float64) -> float64
+    func exp(x: float64) -> float64
+    func log(x: float64) -> float64
+    func pow(x: float64, y: float64) -> float64
+    func atan2(y: float64, x: float64) -> float64
+    func fmod(x: float64, y: float64) -> float64
+    func hypot(x: float64, y: float64) -> float64
+]
+
+foreign "libc.so.6": [
+    func strlen(s: str) -> int64
+    func strcmp(a: str, b: str) -> int32
+    func strchr(s: str, c: int32) -> str
+    func atoi(s: str) -> int32
+    func labs(x: int64) -> int64
+]
+
+foreign "./bridgelib.so": [
+    struct Point: [ x: int32, y: float64 ]
+    struct Vec2: [ a: float64, b: float64 ]
+    struct Pair: [ a: int32, b: int32 ]
+    struct F2: [ a: float32, b: float32 ]
+    struct Bits: [ b0: bool, b1: bool, b2: bool, b3: bool, b4: bool, b5: bool, b6: bool, b7: bool ]
+
+    callback I32Cb: (int32, int32) -> int32
+    callback I64Cb: (int64, int64) -> int64
+    callback F64Cb: (float64, float64) -> float64
+    callback F32Cb: (float32, float32) -> float32
+    callback BoolCb: (bool, bool) -> bool
+    callback MixCb: (int32, float64, bool) -> float64
+    callback NoneCb: (int32) -> none
+
+    func bl_i32(a: int32, b: int32) -> int32
+    func bl_i64(a: int64, b: int64) -> int64
+    func bl_f32(a: float32, b: float32) -> float32
+    func bl_f64(a: float64, b: float64, c: float64) -> float64
+    func bl_bool(a: bool, b: bool) -> bool
+    func bl_none(n: int32) -> none
+    func bl_sink_get() -> int64
+    func bl_sink_reset() -> none
+    func bl_6args(a: int32, b: int64, x: float64, y: float32, flag: bool, c: int64) -> int64
+    func bl_set_errno(code: int32) -> int32
+
+    func bl_str_len(s: str) -> int64
+    func bl_str_sum(s: str) -> int64
+    func bl_str_static() -> str
+    func bl_str_null() -> str
+    func bl_str_tail(s: str) -> str
+    func bl_str_heap(tag: int32) -> str
+
+    func bl_open(seed: int32) -> handle
+    func bl_make_into(seed: int32, dst: out handle) -> int32
+    func bl_pass(h: handle) -> handle
+    func bl_step(h: handle, n: int32) -> int64
+    func bl_ctx_steps(h: handle) -> int64
+    func bl_close(h: handle consumes) -> none
+
+    func bl_out_scalars(seed: int32, i32: out int32, i64: out int64, f64: out float64, b: out bool) -> int32
+    func bl_out_f32(f: out float32) -> float32
+
+    func bl_sum_i32(xs: in int32, n: int32) -> int32
+    func bl_sum_i64(xs: in int64, n: int32) -> int64
+    func bl_sum_f32(xs: in float32, n: int32) -> float32
+    func bl_dot_f64(xs: in float64, ys: in float64, n: int32) -> float64
+
+    func bl_point_add(a: Point, b: Point) -> Point
+    func bl_point_norm(p: in Point) -> float64
+    func bl_point_fill(p: out Point) -> int32
+    func bl_vec_add(a: Vec2, b: Vec2) -> Vec2
+    func bl_pair_swap(p: Pair) -> Pair
+    func bl_f2_mix(a: F2, s: float32) -> F2
+    func bl_bits_flip(b: Bits) -> Bits
+
+    func bl_apply_i32(a: int32, b: int32, f: I32Cb) -> int32
+    func bl_apply_i64(a: int64, b: int64, f: I64Cb) -> int64
+    func bl_apply_f64(a: float64, b: float64, f: F64Cb) -> float64
+    func bl_apply_f32(a: float32, b: float32, f: F32Cb) -> float32
+    func bl_apply_bool(a: bool, b: bool, f: BoolCb) -> bool
+    func bl_apply_mix(a: int32, x: float64, flag: bool, f: MixCb) -> float64
+    func bl_each(n: int32, f: NoneCb) -> none
+]
+
+foreign "shim/libbxgfx.so": [
+    func create_window(w: int32, h: int32, title: str) -> handle
+    func destroy_window(win: handle consumes) -> none
+    func draw_pixel(win: handle, x: int32, y: int32, color: int32) -> none
+    func fill_rect(win: handle, x: int32, y: int32, w: int32, h: int32, color: int32) -> none
+    func present(win: handle) -> none
+    func get_pixel(win: handle, x: int32, y: int32) -> int32
+    func poll_event(win: handle, kind: out int32, a: out int32, b: out int32) -> int32
+    func inject_event(win: handle, kind: int32, a: int32, b: int32) -> int32
+]
+
+// ── callbacks (BloomX functions passed to C) ──────────────────────────────
+
+func cb_i32(a, b) -> int32: [ <~ a * 2 + b ]
+func cb_i64(a, b) -> int64: [ <~ a + b * 7 ]
+func cb_f64(a, b) -> float64: [ <~ a * b + 0.25 ]
+func cb_f32(a, b) -> float32: [ <~ a + b ]
+func cb_bool(a, b) -> bool: [ <~ a and b ]
+func cb_mix(a, x, flag) -> float64: [
+    if flag: [ <~ x * num.float(a) + 1.0 ]
+    <~ x - num.float(a)
+]
+func cb_reent(a, b) -> int32: [ <~ bl_i32(a, b) ]
+func cb_none(x) -> none: [ bl_none(x) ]
+
+// ── phases ─────────────────────────────────────────────────────────────────
+
+// Native-compatible lanes first: these should stay in the loop JIT.
+func p_native_scalars(n: int) -> int: [
+    letx acc: 0
+    letx i: 0
+    letx t0: time()
+    cycle while i <| n: [
+        acc = (acc + bl_i32(i % 1000, 7) + bl_i64(i, 3)) % 1000000007
+        i = i + 1
+    ]
+    write("bloomx", "native_scalars", n, time() - t0, acc)
+    <~ 0
+]
+
+func p_native_float(n: int) -> int: [
+    letx acc: 0.0
+    letx i: 0
+    letx t0: time()
+    cycle while i <| n: [
+        acc = acc + bl_f64(0.5, 1.5, 2.0) + bl_f32(1.5, 0.5)
+        i = i + 1
+    ]
+    write("bloomx", "native_float", n, time() - t0, num.int(acc))
+    <~ 0
+]
+
+func p_native_str(n: int) -> int: [
+    letx s: "bridge-stress"
+    letx acc: 0
+    letx i: 0
+    letx t0: time()
+    cycle while i <| n: [
+        letx z: bl_none(i % 7)
+        letx zc: 0
+        if z == none: [ zc = 1 ]
+        letx st: bl_str_static()
+        acc = (acc + bl_str_sum(s) + bl_str_len("bridge") + str.len(st) + zc) % 1000000007
+        i = i + 1
+    ]
+    write("bloomx", "native_str", n, time() - t0, acc)
+    <~ 0
+]
+
+// VM-only lanes: out, handles, in-lists, strings, structs, callbacks, errno.
+func p_vm_out(n: int) -> int: [
+    letx a: 0
+    letx b: 0
+    letx f: 0.0
+    letx fl: false
+    letx g: 0.0
+    letx acc: 0
+    letx i: 0
+    letx t0: time()
+    cycle while i <| n: [
+        bl_out_scalars(i % 1000, &a, &b, &f, &fl)
+        letx r: bl_out_f32(&g)
+        letx flv: 0
+        if fl: [ flv = 1 ]
+        acc = (acc + (a + 10) + b + (num.int(f * 100.0) + 1000000) + num.int(g * 100.0) + num.int(r * 100.0) + flv) % 1000000007
+        i = i + 1
+    ]
+    write("bloomx", "vm_out", n, time() - t0, acc)
+    <~ 0
+]
+
+func p_vm_out_handle(n: int) -> int: [
+    letx h: none
+    letx acc: 0
+    letx i: 0
+    letx t0: time()
+    cycle while i <| n: [
+        letx seed: i % 17
+        if i % 53 == 0: [ seed = -1 ]
+        letx ok: bl_make_into(seed, &h)
+        if h == none: [
+            acc = (acc + 7 + i % 5) % 1000000007
+        ] else: [
+            letx s1: bl_step(h, 2)
+            letx s3: bl_step(h, 3)
+            letx st: bl_ctx_steps(h)
+            bl_close(h)
+            acc = (acc + ok + s1 + s3 + st + i % 5) % 1000000007
+        ]
+        i = i + 1
+    ]
+    write("bloomx", "vm_out_handle", n, time() - t0, acc)
+    <~ 0
+]
+
+func p_vm_in_list(n: int) -> int: [
+    letx xs: /[1, 5, -3, 9, 2, 7, 4, 6]
+    letx xl: /[1000000007, -3, 42, 7, 999999999999, 5, -11, 13]
+    letx xf: /[0.5, 1.25, -2.0, 3.5]
+    letx xd: /[0.5, 1.25, -2.0, 3.5]
+    letx acc: 0
+    letx i: 0
+    letx t0: time()
+    cycle while i <| n: [
+        acc = (acc + bl_sum_i32(xs, 8) + (bl_sum_i64(xl, 8) % 1000003) + num.int(bl_sum_f32(xf, 4) * 100.0) + num.int(bl_dot_f64(xd, xd, 4) * 100.0)) % 1000000007
+        i = i + 1
+    ]
+    write("bloomx", "vm_in_list", n, time() - t0, acc)
+    <~ 0
+]
+
+func p_vm_in_list_big(n: int) -> int: [
+    letx bi: /[]
+    letx bd: /[]
+    letx j: 0
+    cycle while j <| 1024: [
+        list.push(bi, (j * 13) % 97 - 48)
+        list.push(bd, num.float(j % 29) * 0.25 - 3.5)
+        j = j + 1
+    ]
+    letx acc: 0
+    letx i: 0
+    letx t0: time()
+    cycle while i <| n: [
+        acc = (acc + bl_sum_i32(bi, 1024) + (bl_sum_i64(bi, 1024) % 1000003) + num.int(bl_sum_f32(bd, 1024) * 100.0) + num.int(bl_dot_f64(bd, bd, 1024) * 100.0)) % 1000000007
+        i = i + 1
+    ]
+    write("bloomx", "vm_in_list_big", n, time() - t0, acc)
+    <~ 0
+]
+
+func p_vm_str(n: int) -> int: [
+    letx s: "bridge-stress-0123456789"
+    letx acc: 0
+    letx i: 0
+    letx t0: time()
+    cycle while i <| n: [
+        letx a: bl_str_sum(s)
+        letx b: bl_str_len(s)
+        letx t: bl_str_tail(s)
+        letx h: bl_str_heap(i % 97)
+        letx st: bl_str_static()
+        letx nn: bl_str_null()
+        letx nc: 0
+        if nn == none: [ nc = 1 ]
+        acc = (acc + a + b + str.len(t) + str.len(h) + bl_str_sum(h) + str.len(st) + nc) % 1000000007
+        i = i + 1
+    ]
+    write("bloomx", "vm_str", n, time() - t0, acc)
+    <~ 0
+]
+
+func p_vm_struct(n: int) -> int: [
+    letx p0: #{"x": 3, "y": 4.5}
+    letx p1: #{"x": -1, "y": 0.25}
+    letx po: #{"x": 0, "y": 0.0}
+    letx v0: #{"a": 1.5, "b": 2.5}
+    letx v1: #{"a": -0.5, "b": 4.0}
+    letx pr: #{"a": 1, "b": 2}
+    letx ff: #{"a": 1.5, "b": 2.5}
+    letx bb: #{"b0": true, "b1": false, "b2": true, "b3": false, "b4": true, "b5": false, "b6": true, "b7": false}
+    letx acc: 0
+    letx i: 0
+    letx t0: time()
+    cycle while i <| n: [
+        letx pd: bl_point_add(p0, p1)
+        letx vd: bl_vec_add(v0, v1)
+        letx qd: bl_pair_swap(pr)
+        letx fd: bl_f2_mix(ff, 2.0)
+        letx bd: bl_bits_flip(bb)
+        letx nrm: bl_point_norm(p0)
+        letx fr: bl_point_fill(&po)
+        letx bt: 0
+        if bd["b0"]: [ bt = bt + 1 ]
+        if bd["b1"]: [ bt = bt + 1 ]
+        if bd["b2"]: [ bt = bt + 1 ]
+        if bd["b3"]: [ bt = bt + 1 ]
+        if bd["b4"]: [ bt = bt + 1 ]
+        if bd["b5"]: [ bt = bt + 1 ]
+        if bd["b6"]: [ bt = bt + 1 ]
+        if bd["b7"]: [ bt = bt + 1 ]
+        acc = (acc + pd["x"] + 10 + num.int(pd["y"] * 100.0) + num.int(vd["a"] * 100.0) + num.int(vd["b"] * 100.0) + qd["a"] * 10 + qd["b"] + num.int(fd["a"] * 100.0) + num.int(fd["b"] * 100.0) + bt + num.int(nrm * 100.0) + fr + po["x"] + num.int(po["y"] * 100.0)) % 1000000007
+        i = i + 1
+    ]
+    write("bloomx", "vm_struct", n, time() - t0, acc)
+    <~ 0
+]
+
+func p_vm_callbacks(n: int) -> int: [
+    letx acc: 0
+    letx i: 0
+    letx t0: time()
+    cycle while i <| n: [
+        letx r1: bl_apply_i32(i % 100, 5, cb_i32)
+        letx r2: bl_apply_i64(i, 3, cb_i64)
+        letx r3: bl_apply_f64(2.5, 4.0, cb_f64)
+        letx r4: bl_apply_f32(1.5, 2.5, cb_f32)
+        letx r5: bl_apply_bool(i % 2 == 0, true, cb_bool)
+        letx r6: bl_apply_mix(i % 9, 3.5, i % 2 == 0, cb_mix)
+        letx r5v: 0
+        if r5: [ r5v = 1 ]
+        acc = (acc + r1 + r2 + num.int(r3 * 100.0) + num.int(r4 * 100.0) + r5v + num.int(r6 * 100.0)) % 1000000007
+        i = i + 1
+    ]
+    write("bloomx", "vm_callbacks", n, time() - t0, acc)
+    <~ 0
+]
+
+func p_vm_callback_reentrant(n: int) -> int: [
+    letx acc: 0
+    letx i: 0
+    letx t0: time()
+    cycle while i <| n: [
+        letx x: i % 100
+        letx r1: bl_apply_i32(x, 7, cb_reent)
+        bl_sink_reset()
+        bl_each(5, cb_none)
+        letx sk: bl_sink_get()
+        acc = (acc + r1 + sk + i % 11) % 1000000007
+        i = i + 1
+    ]
+    write("bloomx", "vm_callback_reentrant", n, time() - t0, acc)
+    <~ 0
+]
+
+func p_vm_errno(n: int) -> int: [
+    letx acc: 0
+    letx i: 0
+    letx t0: time()
+    cycle while i <| n: [
+        letx r: bl_set_errno((i % 40) + 1)
+        letx e: ffi.errno()
+        acc = (acc + (r + 10) + e) % 1000000007
+        i = i + 1
+    ]
+    write("bloomx", "vm_errno", n, time() - t0, acc)
+    <~ 0
+]
+
+// One loop that touches libm, libc, bridgelib (all modes) and the SDL2 shim.
+func p_vm_gauntlet(n: int) -> int: [
+    letx win: create_window(320, 240, "bridge-stress")
+    if win == none: [
+        write("could not create window (shim built? SDL2 available?)")
+        exit(1)
+    ]
+    letx xs: /[1, 5, -3, 9, 2, 7, 4, 6]
+    letx ds: /[0.5, 1.25, -2.0, 3.5]
+    letx p0: #{"x": 3, "y": 4.5}
+    letx p1: #{"x": -1, "y": 0.25}
+    letx po: #{"x": 0, "y": 0.0}
+    letx h: none
+    letx oa: 0
+    letx ob: 0
+    letx of: 0.0
+    letx ofl: false
+    letx og: 0.0
+    letx ek: 0
+    letx ea: 0
+    letx eb: 0
+    letx acc: 0
+    letx i: 0
+    letx t0: time()
+    cycle while i <| n: [
+        // libm (float64 FFI)
+        letx mx: num.float(i % 100) * 0.037
+        letx md: sin(mx) + cos(mx * 0.5) + sqrt(mx + 1.0)
+        // libc (str/int + pointer-into-argument str return)
+        letx sp: strchr("bridge-stress", 115)
+        letx scl: 0
+        if sp == none: [ scl = 0 ] else: [ scl = str.len(sp) ]
+        letx lc: strlen("gauntlet") + atoi("123") + labs(i % 1000) + strcmp("a", "a") + 1 + scl
+        // bridgelib: scalar + str + struct + in-list + callback + out + handle
+        letx bs: bl_str_sum("gauntlet") + bl_i32(i % 1000, 7) + bl_str_len(bl_str_static())
+        letx pd: bl_point_add(p0, p1)
+        letx fr: bl_point_fill(&po)
+        letx ls: bl_sum_i32(xs, 8) + num.int(bl_dot_f64(ds, ds, 4) * 100.0)
+        letx cb: bl_apply_i32(i % 100, 5, cb_i32)
+        bl_out_scalars(i % 50, &oa, &ob, &of, &ofl)
+        letx orf: bl_out_f32(&og)
+        letx oflv: 0
+        if ofl: [ oflv = 1 ]
+        letx ok: bl_make_into(i % 7, &h)
+        letx hs1: bl_step(h, 2)
+        bl_close(h)
+        // SDL2 shim (maximum 6 args on fill_rect)
+        fill_rect(win, (i * 7) % 300, (i * 13) % 220, 6, 6, 1052688 + (i % 256) * 65793)
+        draw_pixel(win, (i * 3) % 320, (i * 5) % 240, 16702650)
+        letx gp: get_pixel(win, (i * 3) % 320, (i * 5) % 240)
+        letx inj: inject_event(win, 3, i % 100, 0)
+        letx pr: poll_event(win, &ek, &ea, &eb)
+        if i % 64 == 0: [ present(win) ]
+        acc = (acc + num.int((md + 10.0) * 100.0) + lc + bs + pd["x"] + 10 + num.int(pd["y"] * 100.0) + fr + po["x"] + num.int(po["y"] * 100.0) + ls + cb + (oa + 10) + ob + (num.int(of * 100.0) + 1000000) + oflv + num.int(og * 100.0) + num.int(orf * 100.0) + ok + hs1 + gp + inj + pr + ek + ea) % 1000000007
+        i = i + 1
+    ]
+    destroy_window(win)
+    write("bloomx", "vm_gauntlet", n, time() - t0, acc)
+    <~ 0
+]
+
+// ── driver ─────────────────────────────────────────────────────────────────
+
+func scaled(base: int, pct: int) -> int: [
+    letx v: base * pct / 100
+    if v <| 1: [ v = 1 ]
+    <~ v
+]
+
+letx args: sys.args()
+letx pct: 100
+if str.len(args) |> 0: [ pct = num.int(args[0]) ]
+
+p_native_scalars(scaled(1000000, pct))
+p_native_float(scaled(500000, pct))
+p_native_str(scaled(200000, pct))
+p_vm_out(scaled(400000, pct))
+p_vm_out_handle(scaled(150000, pct))
+p_vm_in_list(scaled(150000, pct))
+p_vm_in_list_big(scaled(5000, pct))
+p_vm_str(scaled(300000, pct))
+p_vm_struct(scaled(200000, pct))
+p_vm_callbacks(scaled(100000, pct))
+p_vm_callback_reentrant(scaled(80000, pct))
+p_vm_errno(scaled(400000, pct))
+p_vm_gauntlet(scaled(100000, pct))

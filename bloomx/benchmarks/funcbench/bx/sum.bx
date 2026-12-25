@@ -1,0 +1,13 @@
+// M2 benchmark: two-argument recursion (sum(n, acc)), called from a
+// native loop body (loop native_call).
+func sum(n: int, acc: int) -> int: [
+    if n == 0: [ <~ acc ]
+    <~ sum(n - 1, acc + n)
+]
+letx i: 0
+letx s: 0
+cycle while i <| 200: [
+    s = s + sum(4000, 0)
+    i = i + 1
+]
+write(s)

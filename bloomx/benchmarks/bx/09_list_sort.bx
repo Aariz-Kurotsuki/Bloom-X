@@ -1,0 +1,18 @@
+// 09_list_sort — sort 200,000 LCG pseudo-random ints with the built-in sort
+letx n: 200000
+letx lst: /[]
+letx x: 42
+letx i: 0
+cycle while i <| n: [
+    x = (x * 48271) % 2147483647
+    list.push(lst, x)
+    i = i + 1
+]
+list.sort(lst)
+letx acc: 0
+i = 0
+cycle while i <| n: [
+    acc = (acc + lst[i] * (i % 7 + 1)) % 1000000007
+    i = i + 1
+]
+write(acc)

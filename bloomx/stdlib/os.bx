@@ -1,0 +1,45 @@
+// os.bx — path and environment utilities
+// resonate "stdlib/os.bx"
+
+// join(a, b) — join two path segments with /
+func join(a: str, b: str) -> str: [
+    if str.ends_with(a, "/"): [ <~ a + b ]
+    <~ a + "/" + b
+]
+
+// basename(path) — last component of a path
+func basename(path: str) -> str: [
+    letx parts: str.split(path, "/")
+    <~ parts[list.len(parts) - 1]
+]
+
+// dirname(path) — everything before the last /
+func dirname(path: str) -> str: [
+    letx idx: str.index(path, "/")
+    if idx == -1: [ <~ "." ]
+    // find last slash
+    letx last: 0
+    letx i: 0
+    cycle while i <| str.len(path): [
+        if str.char(path, i) == "/": [ last = i ]
+        i = i + 1
+    ]
+    if last == 0: [ <~ "/" ]
+    letx result: ""
+    i = 0
+    cycle while i <| last: [
+        result = result + str.char(path, i)
+        i = i + 1
+    ]
+    <~ result
+]
+
+// exists(path) — wraps io.exists
+func exists(path: str) -> bool: [
+    <~ io.exists(path)
+]
+
+// args() — get script command line arguments
+func args() -> list: [
+    <~ sys.args()
+]

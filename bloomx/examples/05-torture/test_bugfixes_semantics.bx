@@ -1,0 +1,66 @@
+// test_bugfixes_semantics.bx — regressions for the crash/correctness fixes:
+// nested index assignment, deep recursion, mixed int/float comparison,
+// int64 overflow edge cases, string escapes and str.count().
+resonate "stdlib/str.bx"
+
+// ── nested index assignment (previously SIGSEGV) ─────────────────────────────
+letx a: /[/[1, 2], /[3, 4]]
+a[0][0] = 99
+a[0][1] = 7
+a[1][1] = 8
+assert(a[0][0] == 99 and a[0][1] == 7 and a[1][0] == 3 and a[1][1] == 8)
+
+// copy-on-write isolation: mutating a copy must not touch the original
+letx b: a
+b[0][0] = 42
+assert(a[0][0] == 99 and b[0][0] == 42)
+letx c: /[/[1, 2], /[3, 4]]
+c[0][0] = 5
+assert(a[0][0] == 99 and c[0][0] == 5)
+
+// maps of lists, deeper chains, negative indices
+letx m: #{"x": /[1, 2, 3], "y": /[4, 5]}
+m["x"][1] = 20
+m["y"][-1] = 50
+assert(m["x"][1] == 20 and m["y"][1] == 50)
+letx m2: m
+m2["x"][2] = 30
+assert(m["x"][2] == 3 and m2["x"][2] == 30)
+letx deep: /[/[/[0, 0]]]
+deep[0][0][1] = 55
+assert(deep[0][0][1] == 55)
+
+// bad nested assignments are catchable runtime errors, not crashes
+letx caught: ""
+try: [ a[0][9] = 1 ] catch e: [ caught = e ]
+assert(str.has(caught, "out of range"))
+caught = ""
+try: [ m["nope"][0] = 1 ] catch e: [ caught = e ]
+assert(str.has(caught, "key not found"))
+caught = ""
+try: [ a[1][0][0] = 1 ] catch e: [ caught = e ]
+assert(str.has(caught, "not a list"))
+
+// ── deep recursion: clean catchable error, VM keeps working ──────────────────
+func rec(n: int) -> int: [
+    if n <= 0: [ <~ 0 ]
+    <~ 1 + rec(n - 1)
+]
+assert(rec(100) == 100)
+caught = ""
+try: [ rec(100000) ] catch e: [ caught = e ]
+assert(str.has(caught, "call stack overflow"))
+assert(rec(10) == 10)
+
+// ── exact int/float comparisons (no double rounding of int64) ────────────────
+assert((9007199254740993 == 9007199254740992.0) == false)
+assert((9007199254740993 |> 9007199254740992.0) == true)
+assert((9223372036854775807 == 9223372036854775807.0) == false)
+assert((9223372036854775807 <| 9223372036854775807.0) == true)
+assert((9007199254740993 == 9007199254740993.0) == false)
+assert(0 == -0.0 and 1 == 1.0 and 1 <| 1.5 and 2 |> 1.5)
+assert((1.5 == 1) == false and (1.5 |> 1) == true)
+letx big: 9007199254740993
+assert((big == 9007199254740992.0) == false)   // also at runtime, not folded
+
+write("bugfix semantics ok")

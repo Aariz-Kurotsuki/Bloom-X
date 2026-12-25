@@ -1,0 +1,8 @@
+// error_jit_loop_times_count.bx — JIT loop-body batch, item 8a: an error
+// raised while evaluating a `cycle N` count expression inside a native loop.
+// The native loop must report the same message, line/column and exit code as
+// the VM.
+letx k: 0
+letx z: 0
+cycle 10 / z: [ k = k + 1 ]
+write(k)

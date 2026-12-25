@@ -1,0 +1,215 @@
+// tools/gate2bench/bench_g2.bx — Gate 2 FFI benchmark driver.
+//
+// Usage: bloomx bench_g2.bx <workload> [n]
+// Prints one line: "<driver> <workload> <n> <seconds> <checksums...>"
+// Workloads:
+//   str_arg           str argument (copy-in) -> int64, no str return
+//   str_return_static -> str returning a static C string (copy-out)
+//   str_return_offset -> str returning a pointer into a str argument
+//   str_return_null   -> str alternating NULL / "ok" (NULL -> none)
+//   none_return       -> none (C void) plus counter read
+//   errno_set         call that sets errno, then ffi.errno()
+//   errno_clean       call that leaves errno 0, then ffi.errno()
+//   native_int3       int32 FFI loop (stays native in the JIT)
+//   native_float      float64 FFI loop (stays native in the JIT)
+//   edge_i64          int64 values beyond 2^53 round-trip (native)
+//   edge_f64          NaN / Inf / float64 bit round-trips (native)
+foreign "./g2lib.so": [
+    func g2_greet() -> str
+    func g2_offset(s: str, off: int64) -> str
+    func g2_maybe(which: int64) -> str
+    func g2_strlen(s: str) -> int64
+    func g2_bump(n: int64) -> none
+    func g2_counter_get() -> int64
+    func g2_set_errno(code: int64) -> int64
+    func g2_ok() -> int64
+    func g2_imix3(a: int32, b: int32, c: int32) -> int32
+    func g2_echo_i64(x: int64) -> int64
+    func g2_echo_f64(x: float64) -> float64
+    func g2_is_nan(x: float64) -> int64
+    func g2_from_bits64(b: int64) -> float64
+]
+
+func b_str_arg(n: int) -> int: [
+    letx s: "abcdefghijklmnopqrstuvwxyz0123456789"
+    letx acc: 0
+    letx i: 0
+    letx t0: time()
+    cycle while i <| n: [
+        acc = (acc + g2_strlen(s)) % 1000000007
+        i = i + 1
+    ]
+    letx dt: time() - t0
+    write("bloomx", "str_arg", n, dt, acc)
+    <~ 0
+]
+
+func b_str_return_static(n: int) -> int: [
+    letx acc: 0
+    letx i: 0
+    letx t0: time()
+    cycle while i <| n: [
+        letx r: g2_greet()
+        acc = (acc + str.len(r)) % 1000000007
+        i = i + 1
+    ]
+    letx dt: time() - t0
+    write("bloomx", "str_return_static", n, dt, acc)
+    <~ 0
+]
+
+func b_str_return_offset(n: int) -> int: [
+    letx s: "abcdefghijklmnopqrstuvwxyz0123456789"
+    letx acc: 0
+    letx i: 0
+    letx t0: time()
+    cycle while i <| n: [
+        letx r: g2_offset(s, 5)
+        acc = (acc + str.len(r)) % 1000000007
+        i = i + 1
+    ]
+    letx dt: time() - t0
+    write("bloomx", "str_return_offset", n, dt, acc)
+    <~ 0
+]
+
+func b_str_return_null(n: int) -> int: [
+    letx hits: 0
+    letx nones: 0
+    letx i: 0
+    letx t0: time()
+    cycle while i <| n: [
+        letx r: g2_maybe(i % 2)
+        if r == none: [ nones = nones + 1 ] else: [ hits = hits + 1 ]
+        i = i + 1
+    ]
+    letx dt: time() - t0
+    write("bloomx", "str_return_null", n, dt, hits, nones)
+    <~ 0
+]
+
+func b_none_return(n: int) -> int: [
+    letx nones: 0
+    letx i: 0
+    letx t0: time()
+    cycle while i <| n: [
+        letx v: g2_bump(1)
+        if v == none: [ nones = nones + 1 ]
+        i = i + 1
+    ]
+    letx dt: time() - t0
+    letx c: g2_counter_get()
+    write("bloomx", "none_return", n, dt, nones, c % 1000000007)
+    <~ 0
+]
+
+func b_errno_set(n: int) -> int: [
+    letx acc: 0
+    letx i: 0
+    letx t0: time()
+    cycle while i <| n: [
+        letx r: g2_set_errno(22)
+        letx e: ffi.errno()
+        acc = (acc + r + e) % 1000000007
+        i = i + 1
+    ]
+    letx dt: time() - t0
+    write("bloomx", "errno_set", n, dt, acc)
+    <~ 0
+]
+
+func b_errno_clean(n: int) -> int: [
+    letx acc: 0
+    letx i: 0
+    letx t0: time()
+    cycle while i <| n: [
+        letx r: g2_ok()
+        letx e: ffi.errno()
+        acc = (acc + r + e) % 1000000007
+        i = i + 1
+    ]
+    letx dt: time() - t0
+    write("bloomx", "errno_clean", n, dt, acc)
+    <~ 0
+]
+
+func b_native_int3(n: int) -> int: [
+    letx acc: 0
+    letx i: 0
+    letx t0: time()
+    cycle while i <| n: [
+        letx r: g2_imix3(i % 1000000, (i + 1) % 1000000, (i + 2) % 1000000)
+        acc = (acc + r) % 1000000007
+        i = i + 1
+    ]
+    letx dt: time() - t0
+    write("bloomx", "native_int3", n, dt, acc)
+    <~ 0
+]
+
+func b_native_float(n: int) -> int: [
+    letx x: 0.5
+    letx acc: 0.0
+    letx i: 0
+    letx t0: time()
+    cycle while i <| n: [
+        acc = acc + g2_echo_f64(x)
+        x = x + 0.5
+        i = i + 1
+    ]
+    letx dt: time() - t0
+    write("bloomx", "native_float", n, dt, num.int(acc))
+    <~ 0
+]
+
+func b_edge_i64(n: int) -> int: [
+    letx base: 9007199254740993
+    letx acc: 0
+    letx i: 0
+    letx t0: time()
+    cycle while i <| n: [
+        letx v: g2_echo_i64(base + (i % 7))
+        acc = (acc + (v % 1000003)) % 1000000007
+        i = i + 1
+    ]
+    letx dt: time() - t0
+    write("bloomx", "edge_i64", n, dt, acc)
+    <~ 0
+]
+
+func b_edge_f64(n: int) -> int: [
+    letx nanv: g2_from_bits64(9221120237041090560)
+    letx infv: g2_from_bits64(9218868437227405312)
+    letx nacc: 0
+    letx iacc: 0
+    letx facc: 0.0
+    letx i: 0
+    letx t0: time()
+    cycle while i <| n: [
+        nacc = nacc + g2_is_nan(nanv)
+        iacc = iacc + g2_is_nan(infv)
+        facc = facc + g2_echo_f64(1.5)
+        i = i + 1
+    ]
+    letx dt: time() - t0
+    write("bloomx", "edge_f64", n, dt, nacc, iacc, num.int(facc))
+    <~ 0
+]
+
+letx args: sys.args()
+letx wl: "str_arg"
+letx n: 500000
+if str.len(args) |> 0: [ wl = args[0] ]
+if str.len(args) |> 1: [ n = num.int(args[1]) ]
+
+if wl == "str_arg": [ b_str_arg(n) ]
+if wl == "str_return_static": [ b_str_return_static(n) ]
+if wl == "str_return_offset": [ b_str_return_offset(n) ]
+if wl == "str_return_null": [ b_str_return_null(n) ]
+if wl == "none_return": [ b_none_return(n) ]
+if wl == "errno_set": [ b_errno_set(n) ]
+if wl == "errno_clean": [ b_errno_clean(n) ]
+if wl == "native_int3": [ b_native_int3(n) ]
+if wl == "native_float": [ b_native_float(n) ]
+if wl == "edge_i64": [ b_edge_i64(n) ]
+if wl == "edge_f64": [ b_edge_f64(n) ]

@@ -1,0 +1,43 @@
+// JIT A2 — expressions that span several lines must still run natively and
+// produce the same results as the VM.  (BloomX allows line breaks inside
+// parentheses; outside them the parser still requires one line per statement.)
+letx a: 6
+letx b: 7
+letx s: 0
+
+// result of a multi-line arithmetic expression
+letx t: (a * b +
+        a + b -
+        1)
+write(str(t))
+
+// multi-line float expression
+letx f: (1.5 *
+        4.0 +
+        0.25)
+write(str(f))
+
+// multi-line expression inside a loop body: the JIT fast path must be used
+// on every iteration
+letx i: 0
+cycle while i <| 1000: [
+    s = (s + (a *
+        b) +
+        1)
+    i = i + 1
+]
+write(str(s))
+
+// comparison across lines (only the whole expression is a comparison)
+letx c: (a * 2 |>
+       b * 1)
+write(str(c))
+
+// errors inside multi-line expressions are catchable, like in the VM
+letx caught: 0
+letx z: 0
+try: [
+    letx bad: (a +
+              a / z)
+] catch e: [ caught = caught + 1 ]
+write(str(caught))

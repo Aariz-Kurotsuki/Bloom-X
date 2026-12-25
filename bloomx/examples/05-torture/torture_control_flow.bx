@@ -1,0 +1,58 @@
+// torture_control_flow.bx — nested loops, switches, functions, try/catch
+
+func fib(n: int) -> int: [
+    if n <= 1: [ <~ n ]
+    <~ fib(n - 1) + fib(n - 2)
+]
+assert(fib(10) == 55)
+
+// break/continue through switch inside nested loops.
+letx total: 0
+letx i: 0
+cycle while i <| 6: [
+    i = i + 1
+    if i == 2: [ continue ]
+    switch i: [
+        case 1: [ total = total + 10 ]
+        case 3: [ total = total + 30 ]
+        case 5: [ break ]
+        else: [ total = total + 1 ]
+    ]
+]
+assert(total == 41)
+
+// Nested try blocks with thrown errors from functions.
+func boom(m: str) -> int: [ assert(false, m) <~ 0 ]
+letx log: ""
+try: [
+    try: [ boom("inner") ] catch e: [ log = "i:" + e ]
+    boom("outer")
+] catch e: [ log = log + "|o:" + e ]
+assert(str.has(log, "i:inner"))
+assert(str.has(log, "o:outer"))
+
+// Loop each with index and empty collections.
+letx sum: 0
+cycle each v, idx in /[10, 20, 30]: [
+    sum = sum + v + idx
+]
+assert(sum == 63)
+letx seen: 0
+cycle each v in /[]: [ seen = seen + 1 ]
+assert(seen == 0)
+
+// Mutually recursive functions and closures via globals.  is_odd is
+// forward-declared because a name must be declared before it is used.
+letx is_odd: none
+func is_even(n: int) -> bool: [
+    if n == 0: [ <~ true ]
+    <~ is_odd(n - 1)
+]
+func is_odd(n: int) -> bool: [
+    if n == 0: [ <~ false ]
+    <~ is_even(n - 1)
+]
+assert(is_even(12))
+assert(is_odd(13))
+
+write("control flow ok")

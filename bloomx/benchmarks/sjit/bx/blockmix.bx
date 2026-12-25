@@ -1,0 +1,130 @@
+letx s: "ab"
+letx xs: /["q"]
+letx m: #{"a": 1}
+letx n: 0
+if str.len(s) == 2: [
+    s = str.lower(str.upper(s))
+    list.push(xs, "e")
+    m["a"] = m["a"] + 1
+    n = n + 2
+    s = str.lower(str.upper(s))
+    list.push(xs, "e")
+    m["a"] = m["a"] + 1
+    n = n + 2
+    s = str.lower(str.upper(s))
+    list.push(xs, "e")
+    m["a"] = m["a"] + 1
+    n = n + 2
+    s = str.lower(str.upper(s))
+    list.push(xs, "e")
+    m["a"] = m["a"] + 1
+    n = n + 2
+    s = str.lower(str.upper(s))
+    list.push(xs, "e")
+    m["a"] = m["a"] + 1
+    n = n + 2
+    s = str.lower(str.upper(s))
+    list.push(xs, "e")
+    m["a"] = m["a"] + 1
+    n = n + 2
+    s = str.lower(str.upper(s))
+    list.push(xs, "e")
+    m["a"] = m["a"] + 1
+    n = n + 2
+    s = str.lower(str.upper(s))
+    list.push(xs, "e")
+    m["a"] = m["a"] + 1
+    n = n + 2
+    s = str.lower(str.upper(s))
+    list.push(xs, "e")
+    m["a"] = m["a"] + 1
+    n = n + 2
+    s = str.lower(str.upper(s))
+    list.push(xs, "e")
+    m["a"] = m["a"] + 1
+    n = n + 2
+    s = str.lower(str.upper(s))
+    list.push(xs, "e")
+    m["a"] = m["a"] + 1
+    n = n + 2
+    s = str.lower(str.upper(s))
+    list.push(xs, "e")
+    m["a"] = m["a"] + 1
+    n = n + 2
+    s = str.lower(str.upper(s))
+    list.push(xs, "e")
+    m["a"] = m["a"] + 1
+    n = n + 2
+    s = str.lower(str.upper(s))
+    list.push(xs, "e")
+    m["a"] = m["a"] + 1
+    n = n + 2
+    s = str.lower(str.upper(s))
+    list.push(xs, "e")
+    m["a"] = m["a"] + 1
+    n = n + 2
+    s = str.lower(str.upper(s))
+    list.push(xs, "e")
+    m["a"] = m["a"] + 1
+    n = n + 2
+    s = str.lower(str.upper(s))
+    list.push(xs, "e")
+    m["a"] = m["a"] + 1
+    n = n + 2
+    s = str.lower(str.upper(s))
+    list.push(xs, "e")
+    m["a"] = m["a"] + 1
+    n = n + 2
+    s = str.lower(str.upper(s))
+    list.push(xs, "e")
+    m["a"] = m["a"] + 1
+    n = n + 2
+    s = str.lower(str.upper(s))
+    list.push(xs, "e")
+    m["a"] = m["a"] + 1
+    n = n + 2
+    s = str.lower(str.upper(s))
+    list.push(xs, "e")
+    m["a"] = m["a"] + 1
+    n = n + 2
+    s = str.lower(str.upper(s))
+    list.push(xs, "e")
+    m["a"] = m["a"] + 1
+    n = n + 2
+    s = str.lower(str.upper(s))
+    list.push(xs, "e")
+    m["a"] = m["a"] + 1
+    n = n + 2
+    s = str.lower(str.upper(s))
+    list.push(xs, "e")
+    m["a"] = m["a"] + 1
+    n = n + 2
+    s = str.lower(str.upper(s))
+    list.push(xs, "e")
+    m["a"] = m["a"] + 1
+    n = n + 2
+    s = str.lower(str.upper(s))
+    list.push(xs, "e")
+    m["a"] = m["a"] + 1
+    n = n + 2
+    s = str.lower(str.upper(s))
+    list.push(xs, "e")
+    m["a"] = m["a"] + 1
+    n = n + 2
+    s = str.lower(str.upper(s))
+    list.push(xs, "e")
+    m["a"] = m["a"] + 1
+    n = n + 2
+    s = str.lower(str.upper(s))
+    list.push(xs, "e")
+    m["a"] = m["a"] + 1
+    n = n + 2
+    s = str.lower(str.upper(s))
+    list.push(xs, "e")
+    m["a"] = m["a"] + 1
+    n = n + 2
+]
+write(s)
+write(list.len(xs))
+write(m["a"])
+write(n)

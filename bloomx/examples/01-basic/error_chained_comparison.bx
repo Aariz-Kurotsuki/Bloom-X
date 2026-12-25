@@ -1,0 +1,5 @@
+// error_chained_comparison.bx — expected-fail: comparisons cannot be chained
+letx a: 1
+letx b: 2
+letx c: 3
+if a <| b <| c: [ write("chained") ]

@@ -1,0 +1,5 @@
+// error_switch_else_only.bx — expected-fail: switch with only else
+
+switch 1: [
+    else: [ write("no") ]
+]

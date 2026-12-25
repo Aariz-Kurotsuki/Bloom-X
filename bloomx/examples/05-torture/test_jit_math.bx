@@ -1,0 +1,134 @@
+// test_jit_math.bx — regressions for the compiler's JIT fast path.
+//
+// Pure math expressions over int/float variables are compiled to an OP_JIT_TRY
+// fast path with the ordinary bytecode as fallback.  Everything the fast path
+// cannot handle (strings, undefined names, float %) must behave exactly like
+// the VM, and real mistakes (overflow, div by zero) must produce the same
+// catchable errors as before.
+
+// ── results match the VM for int, float, mixed and unary ────────────────────
+letx a: 7
+letx b: 2
+assert(a * b + 1 == 15)
+assert(a / b == 3)            // integer division
+assert(a % b == 1)
+assert(-a + b == -5)
+
+letx f: 2.5
+letx g: 4
+assert(f * g + 0.5 == 10.5)   // mixed int/float -> float
+assert(g / 2 == 2)
+assert(f - g == -1.5)
+assert(-f == -2.5)
+
+// three-variable expressions and nested parentheses
+a = 10
+b = 4
+letx c: 3
+assert(a * (b + c) - a / (b + 2) + c % 5 == 70 - 1 + 3)
+
+// result types
+assert(type(a + b) == "int")
+assert(type(a + f) == "float")
+
+// ── runtime errors: same message text as the VM ─────────────────────────────
+letx big: 9223372036854775807
+letx caught: ""
+try: [ big + 1 ] catch e: [ caught = e ]
+assert(caught == "integer overflow in addition")
+caught = ""
+try: [ big * 2 ] catch e: [ caught = e ]
+assert(caught == "integer overflow in multiplication")
+caught = ""
+try: [ -big - 2 ] catch e: [ caught = e ]
+assert(caught == "integer overflow in subtraction")
+caught = ""
+try: [ a / 0 ] catch e: [ caught = e ]
+assert(caught == "division by zero")
+caught = ""
+try: [ a % 0 ] catch e: [ caught = e ]
+assert(caught == "modulo by zero")
+
+// float division by zero (the 0.0 divisor path)
+letx z: 0.0
+caught = ""
+try: [ 1.5 / z ] catch e: [ caught = e ]
+assert(caught == "division by zero")
+
+// NaN operands: ucomisd sets ZF for NaN too, but NaN is not a zero divisor
+// (the VM only rejects a divisor that compares equal to 0.0).
+letx huge: 1.0e308
+letx infv: huge * 10.0
+letx nanv: infv - infv
+letx one: 1.0
+letx qnan: one / nanv
+assert(qnan != qnan)
+letx nanq: nanv / one
+assert(nanq != nanq)
+assert(nanv + 1.0 != nanv + 1.0)
+
+// LLONG_MIN / -1 and % -1 overflow
+letx low: -9223372036854775807 - 1
+letx m1: -1
+caught = ""
+try: [ low / m1 ] catch e: [ caught = e ]
+assert(caught == "integer overflow in division")
+caught = ""
+try: [ low % m1 ] catch e: [ caught = e ]
+assert(caught == "integer overflow in modulo")
+
+// ── fallbacks: not handled by the JIT, still ordinary VM errors ─────────────
+letx s: "x"
+caught = ""
+try: [ s + 1 ] catch e: [ caught = e ]
+assert(caught == "type mismatch in binary operation")
+caught = ""
+try: [ eval("missing_name + 1") ] catch e: [ caught = e ]
+assert(str.has(caught, "undeclared variable"))
+caught = ""
+try: [ f % 2 ] catch e: [ caught = e ]
+assert(caught == "'%' requires integers")
+
+// ── loops and per-iteration scopes keep working ─────────────────────────────
+letx i: 0
+letx total: 0
+cycle while i <| 1000: [
+    total = total + i * 3 + 7
+    i = i + 1
+]
+assert(total == 1505500)
+assert(i == 1000)
+
+letx outer: 10
+letx sum: 0
+cycle each _item in /[1, 2, 3, 4, 5]: [
+    letx outer: 2
+    sum = sum + outer
+]
+assert(sum == 10)
+assert(outer == 10)
+
+// variables changing type between evaluations pick a new specialization
+letx v: 3
+assert(v * 2 == 6)
+v = 1.5
+assert(v * 2 == 3.0)
+v = 4
+assert(v * 2 == 8)
+
+// functions: params are local to the call scope, globals through the parent
+func mix(x: int, y: float) -> float: [
+    <~ x * y + x / 2
+]
+assert(mix(9, 1.5) == 17.5)
+assert(mix(10, 0.5) == 10.0)
+func sumsq(n: int) -> int: [
+    letx k: 0
+    letx acc: 0
+    cycle while k <| n: [
+        acc = acc + k * k
+        k = k + 1
+    ]
+    <~ acc
+]
+assert(sumsq(10) == 285)

@@ -1,0 +1,17 @@
+func mutlist(s, n) -> str: [
+    letx a: /[5, 1, 4, 2, 3]
+    list.push(a, n)
+    a[0] = 9
+    a[-1] = n
+    list.push(a, 7)
+    list.sort(a)
+    letx p: list.pop(a)
+    <~ str.join(a, ",") + ":" + str.from(p)
+]
+letx i: 0
+letx acc: 0
+cycle while i <| 60000: [
+    acc = acc + str.len(mutlist("k", 4))
+    i = i + 1
+]
+write(acc)

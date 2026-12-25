@@ -1,0 +1,53 @@
+// tools/net_pair_client.bx — client half of the two-process loopback test.
+// Usage: bloomx tools/net_pair_client.bx <port> <file_to_send>
+// Driven by tools/run_net_pair.sh together with tools/net_pair_server.bx.
+resonate net
+
+letx args: sys.args()
+letx port: num.int(args[0])
+letx src: args[1]
+
+letx cli: net.connect("127.0.0.1", port, 1024)
+net.settimeout(cli, 20)
+net.flush(cli)
+assert(net.chunk(cli) == 1024)
+
+// 1. greeting; net_send_all flushes while the server is reading
+net_send_all(cli, "hello world")
+letx greet: net_recv_exact(cli, 19)
+assert(greet == "welcome from server")
+
+// 2. larger text echoed back by the server
+letx text: str.repeat("Concurrent-Processes-", 250)   // 5250 bytes
+assert(str.bytes(text) == 5250)
+net_send_all(cli, text)
+letx back: net_recv_exact(cli, 5250)
+assert(back == text)
+
+// 3. drop the next frame: flush retransmits with the same tag after the timeout
+net.settimeout(cli, 0.2)
+net.test_drop(cli, 1)
+net_send_all(cli, "after-drop")          // times out once, resends, then the server ACKs
+letx ack: net_recv_exact(cli, 14)
+assert(ack == "got-after-drop")
+
+// 4. heartbeat while the server reads and answers PINGs
+net.settimeout(cli, 0.08)
+net.setheartbeat(cli, 0.05)
+net.recv(cli, 10)                        // idles → PING goes out, recv times out
+net.recv(cli, 10)                        // reads the server's PONG
+assert(net.test_fd(cli) >= 3)
+net.setheartbeat(cli, 0)
+net.settimeout(cli, 20)
+
+// 5. full file transfer using the stdlib wrappers (send_file flushes while the
+//    server's net_recv_file is reading and acknowledging chunks)
+letx sent: net_send_file(cli, src)
+assert(sent == 60000)
+letx ok: net_recv_exact(cli, 7)
+assert(ok == "file-ok")
+
+// 6. orderly close: the server answers DISCONNECT_OK promptly
+net.close(cli)
+assert(net.test_fd(cli) == -1)
+write("client pair ok")

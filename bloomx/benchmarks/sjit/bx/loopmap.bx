@@ -1,0 +1,11 @@
+letx i: 0
+letx m: #{"a": 0, "b": 0}
+cycle while i <| 120000: [
+    if i |> 60000: [
+        m["a"] = m["a"] + 1
+    ] else: [
+        m["b"] = m["b"] + 1
+    ]
+    i = i + 1
+]
+write(m["a"])

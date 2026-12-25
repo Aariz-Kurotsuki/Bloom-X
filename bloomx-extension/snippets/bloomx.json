@@ -1,0 +1,250 @@
+{
+  "Function": {
+    "prefix": "func",
+    "body": [
+      "func ${1:name}(${2:params}) -> ${3:void}: [",
+      "    ${4:// body}",
+      "]"
+    ],
+    "description": "BloomX function"
+  },
+  "Function With Return": {
+    "prefix": "funcr",
+    "body": [
+      "func ${1:name}(${2:value:int}) -> ${3:int}: [",
+      "    <~ ${4:value}",
+      "]"
+    ],
+    "description": "BloomX function with explicit return"
+  },
+  "If Statement": {
+    "prefix": "if",
+    "body": [
+      "if ${1:condition}: [",
+      "    ${2:// code}",
+      "]"
+    ],
+    "description": "BloomX if block"
+  },
+  "If Elif Else": {
+    "prefix": "ifel",
+    "body": [
+      "if ${1:condition}: [",
+      "    ${2:// code}",
+      "]",
+      "elif ${3:otherCondition}: [",
+      "    ${4:// code}",
+      "]",
+      "else: [",
+      "    ${5:// code}",
+      "]"
+    ],
+    "description": "BloomX if/elif/else block"
+  },
+  "Cycle Loop": {
+    "prefix": "cycle",
+    "body": [
+      "cycle ${1:5}: [",
+      "    ${2:// code}",
+      "]"
+    ],
+    "description": "BloomX fixed-count loop"
+  },
+  "Cycle While Loop": {
+    "prefix": "cwhile",
+    "body": [
+      "cycle while ${1:condition}: [",
+      "    ${2:// code}",
+      "]"
+    ],
+    "description": "BloomX cycle while loop"
+  },
+  "Each-In Loop": {
+    "prefix": "each",
+    "body": [
+      "cycle each ${1:item} in ${2:list}: [",
+      "    ${3:// code}",
+      "]"
+    ],
+    "description": "BloomX each-in loop"
+  },
+  "Cycle Each Key-Val": {
+    "prefix": "eachkv",
+    "body": [
+      "cycle each ${1:key}, ${2:val} in ${3:map}: [",
+      "    ${4:// code}",
+      "]"
+    ],
+    "description": "BloomX map/list indexed each loop"
+  },
+  "Sort List": {
+    "prefix": "lsort",
+    "body": [
+      "list.sort(${1:lst})"
+    ],
+    "description": "Sort list in place"
+  },
+  "Map Literal": {
+    "prefix": "map",
+    "body": [
+      "#{\"${1:key}\": ${2:value}}"
+    ],
+    "description": "BloomX map literal"
+  },
+  "Resonate Statement": {
+    "prefix": "resonate",
+    "body": [
+      "resonate ${1:value}"
+    ],
+    "description": "BloomX resonate statement"
+  },
+  "Resonate Selective": {
+    "prefix": "rfrom",
+    "body": [
+      "resonate ${1:fn1}, ${2:fn2} from \"${3:stdlib/math.bx}\""
+    ],
+    "description": "Selective resonate import"
+  },
+  "Resonate Math": {
+    "prefix": "rmath",
+    "body": [
+      "resonate \"stdlib/math.bx\""
+    ],
+    "description": "Import math stdlib"
+  },
+  "Resonate Time": {
+    "prefix": "rtime",
+    "body": [
+      "resonate \"stdlib/time.bx\""
+    ],
+    "description": "Import time stdlib"
+  },
+  "Resonate List": {
+    "prefix": "rlist",
+    "body": [
+      "resonate \"stdlib/list.bx\""
+    ],
+    "description": "Import list stdlib"
+  },
+  "Resonate JSON (short)": {
+    "prefix": "rjson",
+    "body": [
+      "resonate json"
+    ],
+    "description": "Short resonate for stdlib/json.bx"
+  },
+  "Probe Input": {
+    "prefix": "probe",
+    "body": [
+      "probe ${1:message}"
+    ],
+    "description": "BloomX probe input"
+  },
+  "Probe Scope": {
+    "prefix": "probes",
+    "body": [
+      "probe *"
+    ],
+    "description": "Dump entire current scope"
+  },
+  "Pulse Output": {
+    "prefix": "pulse",
+    "body": [
+      "pulse ${1:value}"
+    ],
+    "description": "BloomX pulse output"
+  },
+  "Nullish Assign": {
+    "prefix": "??",
+    "body": [
+      "${1:val} = ${2:expr} ?? ${3:default}"
+    ],
+    "description": "Nullish fallback assignment"
+  },
+  "Try Catch": {
+    "prefix": "trycatch",
+    "body": [
+      "try: [",
+      "    ${1:// risky code}",
+      "] catch ${2:err}: [",
+      "    ${3:// recovery}",
+      "]"
+    ],
+    "description": "BloomX try/catch block"
+  },
+  "Return": {
+    "prefix": "ret",
+    "body": [
+      "<~ ${1:value}"
+    ],
+    "description": "BloomX return value"
+  },
+  "Exit": {
+    "prefix": "exit",
+    "body": [
+      "</>"
+    ],
+    "description": "BloomX program exit token"
+  },
+  "Assert": {
+    "prefix": "assert",
+    "body": [
+      "assert(${1:condition}, \"${2:message}\")"
+    ],
+    "description": "Runtime assertion"
+  },
+  "Swap": {
+    "prefix": "swap",
+    "body": [
+      "swap(${1:a}, ${2:b})"
+    ],
+    "description": "Swap two variable values"
+  },
+  "Throttle": {
+    "prefix": "throttle",
+    "body": [
+      "@throttle",
+      "cycle each ${1:item} in ${2:list}: [",
+      "    ${3:// work}",
+      "]"
+    ],
+    "description": "CPU-friendly loop hint"
+  },
+  "List Slice": {
+    "prefix": "slice",
+    "body": [
+      "list.slice(${1:list}, ${2:start}, ${3:end})"
+    ],
+    "description": "Extract sublist"
+  },
+  "Sys Args": {
+    "prefix": "args",
+    "body": [
+      "args = sys.args()"
+    ],
+    "description": "Get command line arguments"
+  },
+  "Switch Case": {
+    "prefix": "switch",
+    "body": [
+      "switch ${1:value}: [",
+      "    case ${2:1}: [",
+      "        ${3:// code}",
+      "    ]",
+      "    else: [",
+      "        ${4:// other}",
+      "    ]",
+      "]"
+    ],
+    "description": "Multi-way branch with switch/case"
+  },
+  "Foreign Library": {
+    "prefix": "foreign",
+    "body": [
+      "foreign \"${1:libm.so}\": [",
+      "    func ${2:cos}(x: float64) -> float64",
+      "]"
+    ],
+    "description": "Declare foreign C functions (FFI), top level only"
+  }
+}

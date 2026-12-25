@@ -1,0 +1,79 @@
+// test_jit_loop_index.bx — JIT loop-body batch, item 3: list indexing inside
+// the native loop body (`list[i]` for int lists, float lists, negative and
+// computed indices).  Output must match the pure VM (BLOOMX_JIT_FASTPATH=0),
+// and BLOOMX_JIT_LOOP_STATS=1 must show the list loops running natively
+// (native == entries, fallback == 0).  The mixed / empty list cases at the
+// end intentionally exercise the runner's value-type fallback (those loops
+// run on the VM, output still matches).
+
+// int list: forward sum
+letx a: /[10, 20, 30, 40, 50]
+letx i: 0
+letx s: 0
+cycle while i <| 5: [
+    s = s + a[i]
+    i = i + 1
+]
+write("int_sum", str(s))
+
+// negative indices wrap from the end: a[-1] .. a[-4]
+letx j: 1
+letx neg: 0
+cycle while j <= 4: [
+    neg = neg + a[-j]
+    j = j + 1
+]
+write("neg_sum", str(neg))
+
+// computed index and two lists in one expression
+letx b: /[1, 2, 3]
+letx k: 0
+letx both: 0
+cycle while k <| 3: [
+    both = both + (a[k * 2] - b[2 - k])
+    k = k + 1
+]
+write("two_lists", str(both))
+
+// element used in a condition inside the loop
+letx c: /[5, 0, 7, 0, 3]
+letx n: 0
+letx nz: 0
+cycle while n <| 5: [
+    if c[n] != 0: [ nz = nz + c[n] ]
+    n = n + 1
+]
+write("cond", str(nz))
+
+// float list: float multiply and accumulate
+letx f: /[1.5, 2.5, 3.0]
+letx m: 0
+letx fs: 0.0
+cycle while m <| 3: [
+    fs = fs + f[m] * 2.0
+    m = m + 1
+]
+write("float_sum", str(fs))
+
+// out of range caught by try: the loop runs natively until the error
+letx t: 0
+letx caught: ""
+try: [
+    cycle while t <| 4: [
+        t = t + c[t]
+    ]
+] catch e: [
+    caught = e
+]
+write("caught", caught, str(t))
+
+// mixed-type list falls back to the VM (still correct): mx is a loop
+// variable, the runner scans it, sees a string element and declines
+letx mx: /[1, 2, "x"]
+letx p: 0
+letx ms: 0
+cycle while p <| 2: [
+    ms = ms + mx[p]
+    p = p + 1
+]
+write("mixed_fallback", str(ms))

@@ -1,0 +1,17 @@
+func fcalc(x, y) -> float: [
+    letx m: #{"x": x}
+    letx a: m["x"] * 1.375 + y / 4.0
+    letx b: a - 0.125
+    if b |> 100.5: [
+        <~ b * 0.5
+    ] else: [
+        <~ b + 0.25
+    ]
+]
+letx i: 0
+letx acc: 0.0
+cycle while i <| 120000: [
+    acc = acc + fcalc(i, 1.5)
+    i = i + 1
+]
+write(acc)

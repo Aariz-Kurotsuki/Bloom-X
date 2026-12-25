@@ -1,0 +1,32 @@
+// Secondary I/O functions (primary are io.* built-ins)
+// Built-in: write(x), read(prompt), io.read_file, io.write_file, io.append_file, io.exists, io.time
+
+// read_lines(path) - read file and return list of lines
+func read_lines(path: str) -> list: [
+    letx content: io.read_file(path)
+    // Note: str.split is built-in primary function
+    <~ str.split(content, "\n")
+]
+
+// read_int(prompt) - read integer from user
+func read_int(prompt: str) -> int: [
+    letx input: read(prompt)
+    <~ num.int(input)
+]
+
+// read_float(prompt) - read float from user
+func read_float(prompt: str) -> float: [
+    letx input: read(prompt)
+    <~ num.float(input)
+]
+
+// clear_screen() - print escape sequence to clear terminal
+func clear_screen() -> none: [
+    write("\033[2J\033[H")
+]
+
+// sleep(seconds) - pause for N seconds (wraps sys.sleep, no busy wait)
+func sleep(seconds: float) -> none: [
+    letx ms: num.int(seconds * 1000.0)
+    if ms |> 0: [ sys.sleep(ms) ]
+]

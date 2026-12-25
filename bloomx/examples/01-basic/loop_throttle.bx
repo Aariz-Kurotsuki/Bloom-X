@@ -1,0 +1,27 @@
+// loop_throttle.bx — regression: the @throttle loop hint lexes and runs.
+// (`cycle each @throttle item in list: [...]` — sleeps 1 ms per iteration.)
+
+letx items: /[1, 2, 3, 4]
+letx sum: 0
+cycle each @throttle n in items: [
+    sum = sum + n
+]
+assert(sum == 10)
+
+// Optional index variable still works with the hint (index first, then item).
+letx idx_sum: 0
+letx val_sum: 0
+cycle each @throttle i, n in items: [
+    idx_sum = idx_sum + i
+    val_sum = val_sum + n
+]
+assert(idx_sum == 0 + 1 + 2 + 3)
+assert(val_sum == 10)
+
+// A function body containing a throttled loop must decline JIT and still run.
+func total(xs: list) -> int: [
+    letx t: 0
+    cycle each @throttle x in xs: [ t = t + x ]
+    <~ t
+]
+assert(total(items) == 10)

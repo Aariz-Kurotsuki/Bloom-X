@@ -1,0 +1,406 @@
+// test_jit_loop_times.bx — JIT loop-body batch, item 8a: `cycle N` (trip-count
+// loops) compiled to a native counter loop.  Output must be identical to the
+// pure VM (BLOOMX_JIT_FASTPATH=0):
+//   - int counts: literal, variable, expression, arithmetic precedence,
+//     zero / negative counts, a big count, a list-element count
+//   - float counts: ceil(N) iterations for positive N (2.5 -> 3, 0.5 -> 1),
+//     zero iterations for 0.0 / -0.0 / negative / NaN
+//   - the count is evaluated once, before the first iteration: mutating the
+//     variable in the body does not change the trip count
+//   - `continue` passes through the counter decrement; `break` exits
+//   - `if`/`elif`/`else`, `switch`, `letx` scopes (shadowing) in the body
+//   - loops inside functions with parameter counts
+//   - float-count loops with continue / break, and a mid-loop int -> float
+//     reassignment (signature change: runner falls back, output unchanged)
+//   - count errors caught with try/catch: division by zero inside the count
+//     expression, bool literal count, bool-variable count, string count
+//   - fallbacks: nested loop in the body, call as the count expression
+// BLOOMX_JIT_LOOP_STATS=1 / --profile checks for native `cycle N` codegen
+// live in tools/run_cli_tests.sh.
+
+func tm_sec_1() -> int: [
+    // basic int count
+    letx s: 0
+    cycle 5: [ s = s + 2 ]
+    write("basic", str(s))
+    <~ 0
+]
+
+func tm_sec_2() -> int: [
+    // zero and negative counts run zero times
+    letx s: 0
+    cycle 0: [ s = s + 1 ]
+    cycle -3: [ s = s + 1 ]
+    cycle 0 - 2: [ s = s + 1 ]
+    write("zero-neg", str(s))
+    <~ 0
+]
+
+func tm_sec_3() -> int: [
+    // float counts: ceil(N) for positive N, zero for 0 / -0.0 / negative / NaN
+    letx a: 0
+    cycle 2.5: [ a = a + 1 ]
+    letx b: 0
+    cycle 0.5: [ b = b + 1 ]
+    letx c: 0
+    cycle 1.0: [ c = c + 1 ]
+    letx d: 0
+    cycle 3.5: [ d = d + 1 ]
+    letx e: 0
+    cycle 0.0: [ e = e + 1 ]
+    cycle -0.0: [ e = e + 1 ]
+    cycle -0.5: [ e = e + 1 ]
+    letx g: 0.0
+    g = (1.0e308 * 10.0) - (1.0e308 * 10.0)
+    cycle g: [ e = e + 1 ]
+    write("float", str(a), str(b), str(c), str(d), str(e))
+    <~ 0
+]
+
+func tm_sec_4() -> int: [
+    // count variable is evaluated once; mutating it in the body changes nothing
+    letx n: 3
+    letx it: 0
+    cycle n: [
+        it = it + 1
+        n = 100
+    ]
+    write("once", str(it), str(n))
+    <~ 0
+]
+
+func tm_sec_5() -> int: [
+    // count expression over a variable the body mutates: evaluated once
+    letx i: 2
+    letx k: 0
+    cycle (i * 2) + 1: [
+        k = k + 1
+        i = i + 10
+    ]
+    write("expr-once", str(k), str(i))
+    <~ 0
+]
+
+func tm_sec_6() -> int: [
+    // continue jumps to the counter decrement, then the next test
+    letx k: 0
+    cycle 5: [
+        k = k + 1
+        if k == 3: [ continue ]
+        k = k + 10
+    ]
+    write("cont", str(k))
+    <~ 0
+]
+
+func tm_sec_7() -> int: [
+    // break exits the loop immediately
+    letx k: 0
+    cycle 5: [
+        k = k + 1
+        if k == 12: [ break ]
+        k = k + 10
+    ]
+    write("break", str(k))
+    <~ 0
+]
+
+func tm_sec_8() -> int: [
+    // if / elif / else in the body
+    letx s: 0
+    cycle 12: [
+        if s % 3 == 0: [ s = s + 1 ]
+        elif s % 3 == 1: [ s = s + 2 ]
+        else: [ s = s + 5 ]
+    ]
+    write("if", str(s))
+    <~ 0
+]
+
+func tm_sec_9() -> int: [
+    // switch/case inside a times-loop body (items 6 + 8a together)
+    letx i: 0
+    letx s: 0
+    cycle 9: [
+        switch i % 3: [
+            case 0: [ s = s + 1 ]
+            case 1: [ s = s + 10 ]
+            else: [ s = s + 100 ]
+        ]
+        i = i + 1
+    ]
+    write("switch", str(s))
+    <~ 0
+]
+
+func tm_sec_10() -> int: [
+    // letx locals and shadowing inside the body; outer binding restored
+    letx a: 7
+    letx s: 0
+    cycle 4: [
+        letx q: a * 2
+        letx a: 100 + q
+        s = s + a
+    ]
+    write("letx", str(s), str(a))
+    <~ 0
+]
+
+func tm_rep(n: int, step: int) -> int: [
+    letx s: 0
+    cycle n: [ s = s + step ]
+    <~ s
+]
+
+func tm_sec_11() -> int: [
+    // times loops inside a function with parameter counts
+    write("params", str(tm_rep(4, 3)), str(tm_rep(0, 5)), str(tm_rep(7, -2)))
+    <~ 0
+]
+
+func tm_sec_12() -> int: [
+    // float-count loops with continue (through the float decrement) and break
+    letx j: 0
+    letx k: 0
+    cycle 3.5: [
+        j = j + 1
+        if j == 2: [ continue ]
+        k = k + j
+    ]
+    write("fcont", str(j), str(k))
+    letx m: 0
+    cycle 5.5: [
+        m = m + 1
+        if m == 3: [ break ]
+    ]
+    write("fbreak", str(m))
+    <~ 0
+]
+
+func tm_sec_13() -> int: [
+    // int -> float reassignment mid-loop: signature change, runner falls back
+    letx x: 1
+    letx s: 0
+    cycle 4: [
+        s = s + 1
+        if s == 2: [ x = 1.5 ]
+        if s == 3: [ x = 2 ]
+    ]
+    write("sigchange", str(s), str(x))
+    <~ 0
+]
+
+func tm_sec_14() -> int: [
+    // count errors are catchable; execution continues afterwards
+    letx k: 0
+    letx z: 0
+    letx c1: 0
+    letx c2: 0
+    letx c3: 0
+    letx c4: 0
+    letx m1: ""
+    letx m2: ""
+    letx m3: ""
+    letx m4: ""
+    try: [ cycle 10 / z: [ k = k + 1 ] ] catch e: [
+        c1 = c1 + 1
+        m1 = e
+    ]
+    try: [ cycle true: [ k = k + 1 ] ] catch e: [
+        c2 = c2 + 1
+        m2 = e
+    ]
+    letx b: true
+    try: [ cycle b: [ k = k + 1 ] ] catch e: [
+        c3 = c3 + 1
+        m3 = e
+    ]
+    try: [ cycle "3": [ k = k + 1 ] ] catch e: [
+        c4 = c4 + 1
+        m4 = e
+    ]
+    write("errs", str(k), str(c1), str(c2), str(c3), str(c4),
+          str(str.has(m1, "division by zero")),
+          str(str.has(m2, "type mismatch")),
+          str(str.has(m3, "type mismatch")),
+          str(str.has(m4, "type mismatch")))
+    cycle 3: [ k = k + 1 ]
+    write("after", str(k))
+    <~ 0
+]
+
+func tm_sec_15() -> int: [
+    // nested loops in the body: outer declines as shape, VM runs both
+    letx i: 0
+    letx k: 0
+    cycle 4: [
+        letx j: 0
+        cycle 3: [
+            j = j + 1
+            k = k + 1
+        ]
+        i = i + 1
+    ]
+    write("nested-times", str(i), str(k))
+    letx c: 0
+    letx m: 0
+    cycle 4: [
+        c = c + 1
+        cycle while c <| 100: [
+            m = m + 1
+            break
+        ]
+        m = m + 10
+    ]
+    write("outer-times-inner-while", str(c), str(m))
+    <~ 0
+]
+
+func tm_count() -> int: [
+    write("count-called")
+    <~ 3
+]
+
+func tm_sec_16() -> int: [
+    // call as the count expression: declined to the VM, evaluated once
+    letx k: 0
+    cycle tm_count(): [ k = k + 1 ]
+    write("callcount", str(k))
+    <~ 0
+]
+
+func tm_sec_17() -> int: [
+    // count expression arithmetic and a list-element count
+    letx k: 0
+    cycle 2 + 3 * 2: [ k = k + 1 ]
+    letx a: 0
+    cycle 7 % 4: [ a = a + 1 ]
+    letx b: 0
+    cycle 6 / 2: [ b = b + 1 ]
+    letx c: 0
+    cycle -(2): [ c = c + 1 ]
+    letx la: /[0, 4, 9]
+    letx d: 0
+    cycle la[1]: [ d = d + 1 ]
+    write("exprs", str(k), str(a), str(b), str(c), str(d))
+    <~ 0
+]
+
+func tm_sec_18() -> int: [
+    // a large native count
+    letx s: 0
+    cycle 100000: [ s = s + 1 ]
+    write("big", str(s))
+    <~ 0
+]
+
+func tm_sec_19() -> int: [
+    // float count expression over a variable mutated in the body
+    letx f: 2.5
+    letx k: 0
+    cycle f + 0.5: [
+        k = k + 1
+        f = 100.0
+    ]
+    write("fonce", str(k), str(f))
+    <~ 0
+]
+
+func tm_sec_20() -> int: [
+    // continue inside an if, switch in the same body
+    letx s: 0
+    cycle 6: [
+        if s % 2 == 0: [
+            s = s + 1
+            continue
+        ]
+        switch s % 5: [
+            case 0: [ s = s + 10 ]
+            case 2: [ s = s + 20 ]
+            else: [ s = s + 30 ]
+        ]
+    ]
+    write("mix", str(s))
+    <~ 0
+]
+
+func tm_sec_21() -> int: [
+    // continue and break from switch cases in a times-loop body
+    letx j: 0
+    letx k: 0
+    cycle 10: [
+        j = j + 1
+        switch j: [
+            case 2: [ continue ]
+            case 4: [ break ]
+        ]
+        k = k + j
+    ]
+    write("swctrl", str(j), str(k))
+    <~ 0
+]
+
+func tm_sec_22() -> int: [
+    // error raised in the body of a native times loop: catchable, exact echo
+    letx k: 0
+    letx z: 0
+    letx c: 0
+    letx m: ""
+    try: [
+        cycle 5: [
+            k = k + 1
+            if k == 2: [ k = 10 / z ]
+        ]
+    ] catch e: [
+        c = c + 1
+        m = e
+    ]
+    write("bodyerr", str(k), str(c), str(str.has(m, "division by zero")))
+    // the next times loop still runs natively with a clean counter
+    letx j: 0
+    cycle 3: [ j = j + 1 ]
+    write("after-bodyerr", str(j))
+    <~ 0
+]
+
+func tm_sec_23() -> int: [
+    // the count variable itself changes type in the body: the runner falls
+    // back to the VM, and the trip count is still the value evaluated once
+    letx n: 3
+    letx k: 0
+    cycle n: [
+        k = k + 1
+        if k == 1: [ n = 1.5 ]
+    ]
+    write("countsig", str(k), str(n))
+    <~ 0
+]
+
+tm_sec_1()
+tm_sec_2()
+tm_sec_3()
+tm_sec_4()
+tm_sec_5()
+tm_sec_6()
+tm_sec_7()
+tm_sec_8()
+tm_sec_9()
+tm_sec_10()
+tm_sec_11()
+tm_sec_12()
+tm_sec_13()
+tm_sec_14()
+tm_sec_15()
+tm_sec_16()
+tm_sec_17()
+tm_sec_18()
+tm_sec_19()
+tm_sec_20()
+tm_sec_21()
+tm_sec_22()
+tm_sec_23()
+
+// a top-level `cycle N` (outside any function)
+letx tl_k: 0
+cycle 4: [ tl_k = tl_k + 5 ]
+write("top", str(tl_k))

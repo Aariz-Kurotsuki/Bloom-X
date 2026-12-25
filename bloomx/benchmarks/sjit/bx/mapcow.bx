@@ -1,0 +1,17 @@
+func cowmap(s, n) -> str: [
+    letx a: #{"a": 5, "b": 1, "c": 4}
+    letx b: a
+    letx c: b
+    b["d"] = n
+    map.del(c, "b")
+    a["b"] = 9
+    letx g: map.get(b, "d")
+    <~ str.join(map.keys(a), ",") + "|" + str.join(map.keys(b), ",") + "|" + str.join(map.keys(c), ",") + "|" + str.from(g)
+]
+letx i: 0
+letx acc: 0
+cycle while i <| 60000: [
+    acc = acc + str.len(cowmap("k", 4))
+    i = i + 1
+]
+write(acc)

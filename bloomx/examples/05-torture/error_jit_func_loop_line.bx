@@ -1,0 +1,16 @@
+// error_jit_func_loop_line.bx — expected-fail: uncaught division by zero in
+// the body of a loop inside a native function body (item 9c, M3).  The cold
+// error block reports the failing node's line and column with the VM's exact
+// message, so stderr and exit code match the VM-only build byte for byte.
+func ratio(n: int) -> int: [
+    letx i: 0
+    letx s: 0
+    cycle while i <| n: [
+        s = s + 100 / (3 - i)
+        i = i + 1
+    ]
+    <~ s
+]
+write("before")
+letx r: ratio(10)
+write("unreachable", r)

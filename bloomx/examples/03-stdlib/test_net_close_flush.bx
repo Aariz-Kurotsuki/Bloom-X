@@ -1,0 +1,109 @@
+// test_net_close_flush.bx — regression test for net.close()'s auto-flush safety
+// net (two processes).
+//
+// `bloomx test_net_close_flush.bx server|client <port>`
+//
+// A script that forgets net.flush() must not lose a transfer or leak retained
+// package memory: net.close() runs one bounded flush() cycle first.
+//   1. send() then close() with no manual flush() → transfer confirmed
+//   2. peer already gone → close() fails cleanly (catchable error) and still
+//      releases the handle (no hang beyond the normal retry bound)
+//   3. dropped DONE → close()'s flush retries on the socket timeout and the
+//      transfer still completes
+
+func settle_timeout(sock: int, secs: float) -> none: [
+    // One short recv() lets this side process the peer's DONE + PACKAGE_LIST
+    // (and answer TRANSFER_OK) after an exact-length read.
+    net.settimeout(sock, secs)
+    letx r: net.recv(sock, 1)
+    net.settimeout(sock, 8)
+]
+
+func read_exact(sock: int, want: int) -> str: [
+    letx out: ""
+    cycle while str.bytes(out) <| want: [
+        letx p: net.recv(sock, want - str.bytes(out))
+        assert(type(p) == "str")
+        assert(str.bytes(p) >= 1)
+        out = out + p
+    ]
+    <~ out
+]
+
+func run_client(port: int) -> none: [
+    // 1. send() without flush(), then close() immediately
+    letx c1: net.connect("127.0.0.1", port)
+    net.settimeout(c1, 8)
+    net.flush(c1)
+    letx n1: net.send(c1, "auto-close")
+    assert(n1 == 10)
+    net.close(c1)                          // must auto-flush + confirm, then close
+    assert(net.test_fd(c1) == -1)
+
+    // 2. peer is already gone: close() must fail cleanly (catchable error) and
+    //    release the handle rather than hang forever
+    letx c2: net.connect("127.0.0.1", port)
+    net.settimeout(c2, 8)
+    net.flush(c2)
+    net.settimeout(c2, 0.2)
+    letx n2: net.send(c2, "gone")
+    assert(n2 == 4)
+    letx caught: ""
+    try: [ net.close(c2) ] catch e: [ caught = e ]
+    assert(str.has(caught, "auto-flush failed"))
+    assert(net.test_fd(c2) == -1)
+
+    // 3. DONE is dropped: close()'s flush retries after the socket timeout and
+    //    the transfer still completes
+    letx c3: net.connect("127.0.0.1", port)
+    net.settimeout(c3, 8)
+    net.flush(c3)
+    letx n3: net.send(c3, "retry-close")
+    assert(n3 == 11)
+    net.test_drop(c3, 1)                   // next write = DONE, dropped once
+    net.settimeout(c3, 0.25)
+    net.close(c3)                          // auto-flush resends DONE on timeout
+    assert(net.test_fd(c3) == -1)
+
+    write("net close-flush client ok")
+]
+
+func run_server(port: int) -> none: [
+    letx srv: net.bind("127.0.0.1", port)
+    net.listen(srv, 4)
+    net.settimeout(srv, 8)
+
+    // 1. transfer arrives without a manual flush from the client
+    letx a1: net.accept(srv)
+    net.settimeout(a1, 8)
+    letx g1: read_exact(a1, 10)
+    assert(g1 == "auto-close")
+    settle_timeout(a1, 0.4)                // process DONE + list → TRANSFER_OK
+    letx e1: net.recv(a1, 10)
+    assert(type(e1) == "none")             // client's DISCONNECT got through
+    net.close(a1)
+
+    // 2. accept then hang up immediately; the client's auto-flush fails cleanly
+    letx a2: net.accept(srv)
+    net.settimeout(a2, 8)
+    sys.sleep(200)                         // let the client's handshake finish
+    net.close(a2)
+
+    // 3. DONE was dropped: the client's close() retries it, we still complete
+    letx a3: net.accept(srv)
+    net.settimeout(a3, 8)
+    letx g3: read_exact(a3, 11)
+    assert(g3 == "retry-close")
+    settle_timeout(a3, 0.7)                // wait for the resent DONE
+    letx e3: net.recv(a3, 10)
+    assert(type(e3) == "none")
+    net.close(a3)
+
+    net.close(srv)
+    write("net close-flush server ok")
+]
+
+letx args: sys.args()
+letx role: args[0]
+letx port: num.int(args[1])
+if role == "server": [ run_server(port) ] else: [ run_client(port) ]

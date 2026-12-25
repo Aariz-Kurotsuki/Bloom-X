@@ -1,0 +1,75 @@
+// eval(source) — parse and run BloomX source in the caller's current scope.
+write(eval("1 + 2"))
+assert(eval("1 + 2") == 3)
+
+// Assignments update names declared in the caller's scope; letx inside
+// eval declares a new name that persists for later eval calls (predeclare
+// the name in the caller if the caller itself refers to it statically).
+letx x: 1
+eval("x = 5")
+assert(x == 5)
+letx y: 0
+eval("y = 10")
+assert(y == 10)
+eval("letx z: 7")
+assert(eval("z + 1") == 8)
+
+// Assignment-only eval returns none.
+letx r: eval("x = 9")
+assert(type(r) == "none")
+assert(x == 9)
+
+// Functions defined by eval are callable afterwards (predeclared here so
+// the caller's static reference to eval_add resolves).
+letx eval_add: none
+eval("func eval_add(a, b): [ <~ a + b ]")
+assert(eval_add(20, 22) == 42)
+
+// eval reads and mutates caller-local variables inside a function.
+func in_func() -> int: [
+    letx local: 41
+    eval("local = local + 1")
+    <~ eval("local + 0")
+]
+assert(in_func() == 42)
+
+// eval results work directly in expressions.
+assert(eval("2 + 3") * 4 == 20)
+
+// Syntax and runtime errors inside eval are catchable.
+letx caught: 0
+try: [ eval("1 +") ] catch e: [ caught = caught + 1 ]
+try: [ eval("1 / 0") ] catch e: [ caught = caught + 1 ]
+try: [ eval("missing_name + 1") ] catch e: [ caught = caught + 1 ]
+// Assigning to a name that was never declared is a compile error inside
+// eval too (reported before the eval'd code starts), so it is catchable.
+try: [ eval("never_declared = 1") ] catch e: [ caught = caught + 1 ]
+try: [ eval("func broken(: [") ] catch e: [ caught = caught + 1 ]
+try: [ eval(123) ] catch e: [ caught = caught + 1 ]
+assert(caught == 6)
+
+// Program continues normally after caught eval errors.
+assert(eval("6 * 7") == 42)
+
+// Nested eval works, and the 256-level cap is a clean catchable error.
+func eval_depth(n) -> int: [
+    if n <= 0: [ <~ eval("40 + 2") ]
+    <~ eval("eval_depth(" + str(n - 1) + ")")
+]
+assert(eval_depth(5) == 42)
+assert(eval_depth(50) == 42)
+
+letx depth_caught: 0
+letx depth_msg: ""
+try: [
+    eval_depth(300)
+] catch e: [
+    depth_caught = depth_caught + 1
+    depth_msg = e
+]
+assert(depth_caught == 1)
+assert(str.has(depth_msg, "too deep"))
+// Depth tracking unwinds fully after the caught cap error.
+assert(eval_depth(5) == 42)
+
+write("eval ok")

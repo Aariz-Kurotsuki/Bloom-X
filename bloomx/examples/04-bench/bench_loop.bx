@@ -1,0 +1,13 @@
+// bench_loop.bx — loop performance benchmark
+// Target: 1 000 000 iterations
+
+letx t0: io.time()
+letx i: 0
+letx sum: 0
+cycle 1000000: [
+    sum = sum + i
+    i = i + 1
+]
+letx t1: io.time()
+write(sum)
+write(t1 - t0)

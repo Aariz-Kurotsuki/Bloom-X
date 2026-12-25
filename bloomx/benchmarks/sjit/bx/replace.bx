@@ -1,0 +1,11 @@
+func rep(s, old, new) -> int: [
+    letx t: str.replace(s, old, new)
+    <~ str.len(t)
+]
+letx i: 0
+letx acc: 0
+cycle while i <| 100000: [
+    acc = acc + rep("ab-ab-ab", "ab", "xy")
+    i = i + 1
+]
+write(acc)

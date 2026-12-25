@@ -1,0 +1,14 @@
+// error_jit_loop_switch_subject.bx — JIT loop-body batch, item 6: an error
+// raised while evaluating a `switch` subject inside a native loop.  The
+// native loop must report the same message, line/column and exit code as
+// the VM.
+letx i: 0
+letx s: 0
+cycle while i <| 6: [
+    switch 10 / (i - 2): [
+        case 10: [ s = s + 1 ]
+        case 5: [ s = s + 100 ]
+    ]
+    i = i + 1
+]
+write(s)

@@ -1,0 +1,26 @@
+// M1 benchmark: straight-line leaf helper called from a loop the loop JIT
+// declines (try/catch inside the loop body), so every helper call from
+// bytecode goes through the OP_CALL hook (after M1) or the VM call frame
+// (before M1 / VM-only).
+func helper(a: int, b: int) -> int: [
+    letx x: a * 3 + b
+    if x % 2 == 0: [ x = x - 1 ]
+    switch x % 3: [
+        case 0: [ x = x + 7 ]
+        case 1: [ x = x - 5 ]
+        else: [ x = x + 1 ]
+    ]
+    <~ x + a
+]
+letx i: 0
+letx s: 0
+letx n: 300000
+cycle while i <| n: [
+    try: [
+        s = s + helper(i, 7) - helper(i, 3) % 5
+    ] catch e: [
+        s = s - 1
+    ]
+    i = i + 1
+]
+write(s)

@@ -1,0 +1,116 @@
+// test_net_stdlib.bx — stdlib/net.bx helpers via `resonate net`.
+//
+// Two-process test: `bloomx test_net_stdlib.bx server|client <port> <tmpdir>`.
+// The wrappers end in net.flush(), which now waits for the peer's final
+// TRANSFER_OK / FILE_END_OK, so both ends must genuinely run at the same time.
+resonate net
+
+func settle_timeout(sock: int, secs: float) -> none: [
+    // One short recv() lets this side process the sender's DONE + PACKAGE_LIST
+    // and answer TRANSFER_OK after an exact-length read.  The sender is blocked
+    // in net.flush() until then, so no application data can arrive in between.
+    net.settimeout(sock, secs)
+    letx r: net.recv(sock, 1)
+    net.settimeout(sock, 8)
+]
+
+letx args: sys.args()
+letx role: args[0]
+letx port: num.int(args[1])
+letx dir: args[2]
+
+if role == "server": [
+    letx srv: net_server("127.0.0.1", port, 4)
+    net.settimeout(srv, 8)
+    letx acc: net.accept(srv)
+    net.settimeout(acc, 8)
+    assert(net.chunk(acc) == 1024)
+
+    // net_recv_exact loops over net.recv until n bytes have arrived.
+    letx hello: net_recv_exact(acc, 11)
+    assert(hello == "hello world")
+    settle_timeout(acc, 0.2)
+    net_send_all(acc, "welcome from server")
+
+    // echo a larger text back (client is reading while we flush)
+    letx text: net_recv_exact(acc, 5250)
+    assert(str.bytes(text) == 5250)
+    settle_timeout(acc, 0.2)
+    net_send_all(acc, text)
+
+    // dropped-then-resent package: must arrive exactly once
+    letx resent: net_recv_exact(acc, 10)
+    assert(resent == "after-drop")
+    settle_timeout(acc, 0.2)
+    net_send_all(acc, "got-after-drop")
+
+    // heartbeat: PINGs sent by the idle client are answered transparently while
+    // net_recv_file() is pumping frames.
+    letx dst: dir + "/bx_test_net_stdlib_dst.txt"
+    letx res: net_recv_file(acc, dst)
+    assert(res["name"] == "bx_test_net_stdlib_src.txt")
+    assert(res["bytes"] == 5019)
+    letx body: "stdlib net wrapper\n" + str.repeat("0123456789", 500)
+    assert(io.read_file(dst) == body)
+    net_send_all(acc, "file-ok")
+
+    letx rest: net_recv_until_eof(acc)
+    assert(rest == "")
+    net.close(acc)
+    net.close(srv)
+    write("net stdlib server ok")
+] else: [
+    letx cli: net.connect("127.0.0.1", port, 1024)
+    net.settimeout(cli, 8)
+    net.flush(cli)
+    assert(net.chunk(cli) == 1024)
+
+    // 1. greeting; net_send_all flushes while the server is reading
+    net_send_all(cli, "hello world")
+    letx greet: net_recv_exact(cli, 19)
+    assert(greet == "welcome from server")
+    settle_timeout(cli, 0.2)
+
+    // 2. larger text echoed back by the server
+    letx text: str.repeat("Concurrent-Processes-", 250)   // 5250 bytes
+    assert(str.bytes(text) == 5250)
+    net_send_all(cli, text)
+    letx back: net_recv_exact(cli, 5250)
+    assert(back == text)
+    settle_timeout(cli, 0.2)
+
+    // 3. drop the next PACKAGE: the receiver reports it missing via MISSING_LIST,
+    //    the sender resends it in the same transfer, and net_send_all completes.
+    net.settimeout(cli, 1.0)
+    net.test_drop(cli, 1)
+    net_send_all(cli, "after-drop")
+    letx ack: net_recv_exact(cli, 14)
+    assert(ack == "got-after-drop")
+    settle_timeout(cli, 0.2)
+
+    // 4. heartbeat while the server is blocked in net_recv_file()
+    net.settimeout(cli, 0.08)
+    net.setheartbeat(cli, 0.05)
+    net.recv(cli, 10)                        // idles → PING goes out, recv times out
+    net.recv(cli, 10)                        // reads the server's PONG
+    assert(net.test_fd(cli) >= 3)
+    net.setheartbeat(cli, 0)
+    net.settimeout(cli, 8)
+
+    // 5. full file transfer using the stdlib wrappers
+    letx src: dir + "/bx_test_net_stdlib_src.txt"
+    letx body: "stdlib net wrapper\n" + str.repeat("0123456789", 500)
+    assert(str.bytes(body) == 5019)
+    io.write_file(src, body)
+    letx sent: net_send_file(cli, src)
+    assert(sent == 5019)
+    letx ok: net_recv_exact(cli, 7)
+    assert(ok == "file-ok")
+    settle_timeout(cli, 0.2)
+
+    // 6. orderly close: the server answers DISCONNECT_OK promptly
+    net.settimeout(cli, 8)
+    net.close(cli)
+    assert(net.test_fd(cli) == -1)
+    write("net stdlib client ok")
+]

@@ -1,0 +1,21 @@
+// JIT A2 — nested subexpressions spread over several lines.
+letx b: 2
+letx r: ((b /
+  1) * 3 +
+  (b +
+  b) +
+  b)
+write(str(r))
+
+// multi-line expression in a condition
+letx n: 0
+letx k: 0
+cycle while k <| 100: [
+    if (k * 2 +
+        k |>
+        10): [
+        n = n + 1
+    ]
+    k = k + 1
+]
+write(str(n))

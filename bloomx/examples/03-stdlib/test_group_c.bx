@@ -1,0 +1,135 @@
+// Group C regressions: closures (#8), namespaces (#9), map iteration guard
+// (#10), borrow reads (#16), selective import + cycles (#17)
+
+// 8) Lexical scoping: callee sees its defining env, not caller locals.
+letx x: 1
+func read_x() -> int: [ <~ x ]
+func shadow_x() -> int: [
+    letx x: 2
+    cycle each x in /[3]: [ write(x) ]
+    <~ read_x()
+]
+letx r_shadow: shadow_x()
+assert(r_shadow == 1)
+assert(x == 1)
+
+// Returned closure keeps its captured scope alive.
+func make_counter(start: int) -> func: [
+    letx n: start
+    func inc() -> int: [
+        n = n + 1
+        <~ n
+    ]
+    <~ inc
+]
+letx c: make_counter(10)
+letx v1: c()
+letx v2: c()
+assert(v1 == 11)
+assert(v2 == 12)
+letx c2: make_counter(0)
+letx v3: c2()
+letx v4: c()
+assert(v3 == 1)
+assert(v4 == 13)
+
+// Closures survive in list/map values and through assignment.
+letx adders: /[make_counter(100), make_counter(200)]
+letx a0: adders[0]
+letx a1: adders[1]
+letx va0: a0()
+letx va1: a1()
+assert(va0 == 101)
+assert(va1 == 201)
+letx m: #{"inc": c}
+letx inc: m["inc"]
+letx vi: inc()
+assert(vi == 14)
+
+// Recursive named function still works.
+func fact(n: int) -> int: [
+    if n <= 1: [ <~ 1 ]
+    <~ n * fact(n - 1)
+]
+assert(fact(5) == 120)
+
+// 9) Namespaced import exposes a map snapshot with dot access.
+resonate "fixtures/closure_mod.inc" as mod
+assert(mod.base == 100)
+assert(mod.add_base(5) == 105)
+letx f: mod.add_base
+assert(f(7) == 107)
+letx add2: mod.make_adder(2)
+assert(add2(10) == 12)
+
+// 17) Selective import: functions keep module globals, values imported too.
+resonate add_base, make_counter, base from "fixtures/closure_mod.inc"
+assert(base == 100)
+assert(add_base(1) == 101)
+letx sel: make_counter(5)
+letx vs: sel()
+assert(vs == 6)
+
+letx missing: false
+try: [
+    resonate nope_symbol from "fixtures/closure_mod.inc"
+] catch e: [ missing = true ]
+assert(missing)
+
+// 17) Cyclic imports are caught instead of recursing.
+letx cyclic: ""
+try: [
+    resonate "fixtures/cyc_a.inc"
+] catch e: [ cyclic = e ]
+assert(str.has(cyclic, "cyclic import detected"))
+// A broken module can be imported again without stale cache state.
+letx bad_first: false
+try: [ resonate "fixtures/bad_mod.inc" ] catch e: [ bad_first = true ]
+assert(bad_first)
+letx bad_second: false
+try: [ resonate "fixtures/bad_mod.inc" ] catch e: [ bad_second = true ]
+assert(bad_second)
+
+// 10) Mutating a map's keys during iteration raises a catchable error.
+letx mm: #{"a": 1, "b": 2}
+letx hit: ""
+try: [
+    cycle each k in mm: [
+        mm["c"] = 3
+    ]
+] catch e: [ hit = e ]
+assert(str.has(hit, "map modified during iteration"))
+
+letx hit2: ""
+try: [
+    cycle each k, v in mm: [
+        map.del(mm, "a")
+    ]
+] catch e: [ hit2 = e ]
+assert(str.has(hit2, "map modified during iteration"))
+
+// Updating an existing value does not count as structural mutation.
+letx total: 0
+letx upd: #{"a": 1, "b": 2}
+cycle each k in upd: [
+    upd["a"] = 9
+    total = total + 1
+]
+assert(total == 2)
+assert(upd["a"] == 9)
+
+// 16) Borrowed reads on variables still return correct values.
+letx nums: /[10, 20, 30]
+letx norm: 0
+cycle each i, v in nums: [
+    norm = norm + i * v
+]
+assert(norm == 80)
+letx pos: 1
+assert(nums[pos] == 20)
+assert(len(nums) == 3)
+assert(type(nums) == "list")
+letx s: "hello"
+assert(s[1] == "e" and len(s) == 5)
+
+write("group c ok")

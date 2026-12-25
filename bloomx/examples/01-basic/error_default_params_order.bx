@@ -1,0 +1,3 @@
+// error_default_params_order.bx — expected-fail: required param after default
+
+func bad(a: int = 1, b: int) -> int: [ <~ a + b ]

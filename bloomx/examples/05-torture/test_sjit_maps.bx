@@ -1,0 +1,105 @@
+// test_sjit_maps.bx — SJIT Stage 4: map functions run natively.
+// Output and exit status must be byte-identical to the pure VM
+// (BLOOMX_JIT_FASTPATH=0), to the JIT-only build (BLOOMX_SJIT=0) and to
+// JIT+SJIT (BLOOMX_SJIT=1).  Exercises:
+//   - homogeneous map literals, duplicate keys, empty #{}
+//   - map writes, map.del (present, missing, alias split), map.get, map.has,
+//     map.keys, map.vals, map.len and len
+//   - copy-on-write aliasing: a local copy split from its source, mutated
+//     through one side while traces verify the other side is unchanged
+//   - returning a map to the VM caller, then mutating it there
+//   - if/else joins where both branches add the same key
+//   - int/float/str/bool/none values, key order and value order
+//   - definite-key analysis: missing-key reads and non-literal/int keys
+//     decline to the VM and produce the VM's exact results and wording
+//     (including the int-key position read error).
+// Uncaught error parity lives in tools/sjit_map_cow_corpus.py and
+// tools/sjit_fault_corpus.py; CLI checks live in tools/run_cli_tests.sh.
+
+func build(tag) -> map: [
+    letx m: #{"a": 1, "b": 2}
+    m["c"] = 3
+    <~ m
+]
+
+func traced(tag) -> str: [
+    letx out: ""
+    letx m: #{"k": 1, "m": 2}
+    letx n: m
+    n["z"] = 26
+    out = out + str.join(map.keys(m), ",") + " | " + str.join(map.keys(n), ",") + " | " + str.from(map.len(m)) + ":" + str.from(map.len(n)) + "\n"
+    m["k"] = 10
+    map.del(m, "m")
+    out = out + str.from(m["k"]) + ":" + str.from(map.has(m, "m")) + ":" + str.from(map.has(m, "k")) + "\n"
+    map.del(m, "nope")
+    out = out + str.join(map.keys(m), ",") + " | " + str.join(map.keys(n), ",") + " | " + str.from(map.len(m)) + ":" + str.from(map.len(n)) + "\n"
+    letx g: map.get(m, "k")
+    out = out + str.from(g) + ":" + str.join(map.vals(m), ",") + "\n"
+    <~ out
+]
+
+func branches(flag, tag) -> str: [
+    letx m: #{"a": 1, "b": 2}
+    if flag: [
+        m["c"] = 30
+    ] else: [
+        m["c"] = 40
+    ]
+    <~ str.from(m["c"]) + ":" + str.join(map.keys(m), ",")
+]
+
+func dup(tag) -> str: [
+    letx m: #{"x": 1, "y": 2, "x": 3}
+    <~ str.from(m["x"]) + ":" + str.join(map.keys(m), ",") + ":" + str.join(map.vals(m), ",")
+]
+
+func readpos(i, tag) -> str: [
+    letx m: #{"a": 1, "b": 2}
+    <~ m[i]
+]
+
+func missing(tag) -> str: [
+    letx m: #{"a": 1}
+    <~ str.from(m["nothere"]) + ":" + str.from(map.get(m, "nothere")) + ":" + str.from(map.has(m, "a")) + ":" + str.from(len(m))
+]
+
+func values(flag, tag) -> str: [
+    letx s: #{"a": "x", "b": "y"}
+    letx i: #{"a": 1, "b": 2}
+    letx f: #{"a": 1.5, "b": 2.25}
+    letx b: #{"a": true, "b": false}
+    letx n: #{"a": none}
+    letx out: ""
+    s["c"] = "z"
+    i["c"] = 3
+    f["c"] = 3.75
+    b["c"] = 1 |> 0
+    n["b"] = none
+    out = out + str.join(map.keys(s), ",") + ":" + s["a"] + s["c"] + "\n"
+    out = out + str.from(i["c"]) + ":" + str.join(map.vals(i), ",") + "\n"
+    out = out + str.from(f["c"]) + ":" + str.from(f["a"]) + "\n"
+    out = out + str.from(b["c"]) + ":" + str.from(b["b"]) + ":" + str.join(map.vals(b), ",") + "\n"
+    out = out + str.from(map.has(n, "a")) + ":" + str.from(map.has(n, "b")) + ":" + str.from(len(map.vals(n))) + "\n"
+    <~ out
+]
+
+write(build("t"))
+write(traced("t"))
+write(branches(true, "t"))
+write(branches(false, "t"))
+write(dup("t"))
+write(missing("t"))
+write(values(true, "t"))
+write(readpos(0, "t"))
+write(readpos(1, "t"))
+try: [ write(readpos(2, "t")) ] catch e: [ write("range: " + str.from(e)) ]
+
+// VM caller mutations on a returned map
+letx r: build("t")
+r["d"] = 4
+map.del(r, "b")
+write(r)
+letx q: r
+r["a"] = 99
+write(q)
+write(r)

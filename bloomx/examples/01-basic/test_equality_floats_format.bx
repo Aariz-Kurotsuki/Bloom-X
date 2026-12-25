@@ -1,0 +1,51 @@
+// Equality across unrelated types, float display, int literal limits,
+// and the str.fmt / str.sprintf builtins.
+
+// == / != across unrelated types never raise; they are simply not equal
+assert((1 == "1") == false)
+assert((1 != "1") == true)
+assert((true == 1) == false)
+assert((true != 1) == true)
+assert((none == 0) == false)
+assert((none != 0) == true)
+assert((/[1, 2] == "1,2") == false)
+assert((12 == "12") == false)
+
+// numeric int/float compare by value; containers compare by contents
+assert(1 == 1.0)
+assert(1 != 1.5)
+assert("abc" != "abd")
+assert(/[1, /[2]] == /[1, /[2]])
+assert(#{ "a": 1 } == #{ "a": 1 })
+
+// ordering comparisons still reject unrelated types
+letx msg: ""
+try: [ write("x" <| 1) ] catch e: [ msg = e ]
+assert(str.has(msg, "type mismatch"))
+
+// floats always print with a decimal point (or exponent)
+assert(str.from(10.0) == "10.0")
+assert(str.from(-0.0) == "-0.0")
+assert(str.from(1.5) == "1.5")
+assert(str.from(10) == "10")
+
+// signed 64-bit integer literal limits
+letx lo: -9223372036854775808
+letx hi: 9223372036854775807
+assert(lo <| hi)
+assert(str.from(lo) == "-9223372036854775808")
+
+// str.fmt / str.sprintf
+assert(str.fmt("Hello, {}!", /["Kuro"]) == "Hello, Kuro!")
+assert(str.fmt("{1} before {0}", /["second", "first"]) == "first before second")
+assert(str.fmt("{0} {}", /["a", "b"]) == "a a")
+assert(str.fmt("{{braces}}", /[]) == "{braces}")
+assert(str.fmt("{unknown} {", /[]) == "{unknown} {")
+assert(str.fmt("n = {}", /[10.0]) == "n = 10.0")
+assert(str.sprintf("{} + {}", /[1, 2]) == "1 + 2")
+
+letx ferr: ""
+try: [ str.fmt("{} {}", /[1]) ] catch e: [ ferr = e ]
+assert(str.has(ferr, "missing argument at index 1 (got 1 argument(s))"))
+
+write("equality, floats and fmt ok")
