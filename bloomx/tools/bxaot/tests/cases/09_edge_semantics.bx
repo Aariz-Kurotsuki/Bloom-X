@@ -1,0 +1,17 @@
+letx xs: /[1, 2, 3]
+cycle each v in xs: [
+  write(v)
+  list.push(xs, v)
+]
+write(xs)
+letx z: 0
+cycle 0: [ z = z + 1 ]
+cycle (-3): [ z = z + 1 ]
+write(z)
+func once() -> int: [
+  write("once")
+  <~ 2
+]
+letx c: 0
+cycle once(): [ c = c + 1 ]
+write(c)

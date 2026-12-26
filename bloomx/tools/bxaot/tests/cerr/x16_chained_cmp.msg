@@ -1,0 +1,1 @@
+comparisons do not chain like 'a <| b <| c'

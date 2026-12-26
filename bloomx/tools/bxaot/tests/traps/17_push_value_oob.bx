@@ -1,0 +1,4 @@
+letx l0: /[1, 2]
+letx l1: /[3, 4, 5]
+write("before", l1)
+list.push(l0, l1[9])

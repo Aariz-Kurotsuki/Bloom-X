@@ -5,6 +5,12 @@ bloomx/bloomx_debug
 *.o
 *.out
 
+# bxaot: build output and committed golden test data
+bloomx/tools/bxaot/bxaot
+!bloomx/tools/bxaot/tests/cases/*.out
+!bloomx/tools/bxaot/tests/local/*.out
+!bloomx/tools/bxaot/tests/traps/*.out
+
 # Test artifacts
 *.tmp
 test_*.txt

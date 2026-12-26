@@ -1,0 +1,6 @@
+func i() -> int: [ if false: [ <~ 1 ] ]
+func b() -> bool: [ if false: [ <~ true ] ]
+func s() -> str: [ if false: [ <~ "x" ] ]
+func l() -> list: [ if false: [ <~ /[1] ] ]
+write(i(), b(), s() == "", list.len(l()))
+write(s(), str.bytes(s()))

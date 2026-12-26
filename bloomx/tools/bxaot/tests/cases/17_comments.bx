@@ -1,0 +1,7 @@
+// line comment
+/// multi
+    line comment ///
+letx x: 1 // trailing
+write(x)
+/// one line ///
+write(2)

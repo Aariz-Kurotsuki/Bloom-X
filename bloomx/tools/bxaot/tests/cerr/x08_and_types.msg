@@ -1,0 +1,1 @@
+'and' in bxaot requires bool operands

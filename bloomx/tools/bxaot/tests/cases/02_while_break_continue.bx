@@ -1,0 +1,16 @@
+letx i: 0
+letx s: 0
+cycle while i <| 5: [
+  s = s + i
+  i = i + 1
+]
+write(s)
+letx n: 0
+letx h: 0
+cycle while true: [
+  n = n + 1
+  if n == 4: [ break ]
+  if n == 2: [ continue ]
+  h = h + n
+]
+write(n, h)

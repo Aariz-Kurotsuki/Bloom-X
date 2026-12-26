@@ -1,0 +1,3 @@
+letx s: "héllo"
+write(str.len(s), str.bytes(s), s[0], s[-1], s == "héllo")
+write(str.char(s, 1) == "é", str.bytes(str.char(s, 1)))

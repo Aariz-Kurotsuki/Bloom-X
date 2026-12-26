@@ -1,0 +1,10 @@
+func t(x: int) -> int: [
+  write("t", x)
+  <~ x
+]
+func sum3(a: int, b: int, c: int) -> int: [
+  <~ a * 100 + b * 10 + c
+]
+write(sum3(t(1), t(2), t(3)))
+write(t(4) + t(5))
+write(t(6), t(7))

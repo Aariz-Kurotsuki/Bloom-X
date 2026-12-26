@@ -1,0 +1,25 @@
+func early(n: int) -> int: [
+  cycle each v in /[1, 2, 3]: [
+    if v == n: [ <~ v * 10 ]
+  ]
+  <~ -1
+]
+write(early(2), early(9))
+func big(a: int, b: int, c: int, d: int, e: int, f: int) -> int: [
+  <~ a + b * 10 + c * 100 + d * 1000 + e * 10000 + f * 100000
+]
+write(big(1, 2, 3, 4, 5, 6))
+func strret(s: str, n: int) -> str: [
+  letx out: s
+  cycle n: [ out = out + s ]
+  <~ out
+]
+write(strret("ab", 3), str.bytes(strret("x", 5)))
+func listret(l: list) -> list: [
+  letx r: /[]
+  cycle each v in l: [
+    if v % 2 == 0: [ list.push(r, v) ]
+  ]
+  <~ r
+]
+write(listret(/[1, 2, 3, 4, 5, 6]))

@@ -1,0 +1,2 @@
+letx a: /[1]
+list.push(a + a, 2)

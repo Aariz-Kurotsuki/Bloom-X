@@ -1,0 +1,1 @@
+function 'f' returns int, got str

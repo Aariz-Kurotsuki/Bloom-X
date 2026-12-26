@@ -1,0 +1,2 @@
+write("before")
+write(1 / 0)

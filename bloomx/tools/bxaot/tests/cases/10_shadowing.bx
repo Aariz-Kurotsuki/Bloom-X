@@ -1,0 +1,18 @@
+letx x: 1
+if true: [
+  letx x: 20
+  write(x)
+]
+write(x)
+letx y: 1
+letx y: 2
+write(y)
+y = 3
+write(y)
+letx i: 0
+cycle while i <| 3: [
+  letx x: i * 10
+  write(x)
+  i = i + 1
+]
+write(x)

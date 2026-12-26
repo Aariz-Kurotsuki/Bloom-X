@@ -1,0 +1,1 @@
+write(str.char("abc", -4))
