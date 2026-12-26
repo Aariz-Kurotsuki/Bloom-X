@@ -1649,6 +1649,74 @@ See "proc.*" in section 14 for the safety rules (never a shell, run-and-wait onl
 
 ---
 
+### `stdlib/sigil.bx`
+
+Pure-BloomX cryptography experiment: SHA-256, HMAC-SHA256, HKDF-SHA256,
+HChaCha20, ChaCha20, Poly1305, ChaCha20-Poly1305 and XChaCha20-Poly1305,
+all implemented in BloomX and operating on byte lists (`list` of ints 0..255).
+
+> **Status: educational / experimental.** BloomX has no bitwise operators, so
+> this module implements them through a 65,536-entry XOR table and arithmetic
+> helpers. It is **not constant-time, not audited, and must not protect real
+> secrets** — use a vetted native crypto library for that. The XOR table costs
+> roughly 0.05 s and ~1 MiB at import.
+
+```text
+resonate sigil          // installed on the stdlib path
+resonate "sigil.bx"     // from a checkout with BLOOMX_STDLIB=bloomx/stdlib
+```
+
+```text
+sigil_sha256(msg)                              // → 32-byte list
+sigil_hmac_sha256(key, msg)                    // → 32-byte list
+sigil_hkdf_sha256(salt, ikm, info, length)     // → list (length 0..8160) or none
+sigil_hchacha20(key, nonce16)                  // key 32 B, nonce 16 B → 32-byte list or none
+sigil_chacha20_block(key, counter, nonce12)    // → 64-byte list or none
+sigil_chacha20_xor(key, counter, nonce12, data)// → list or none
+sigil_poly1305(key, msg)                       // key 32 B → 16-byte tag list or none
+sigil_poly1305_verify(key, msg, tag)           // → bool
+sigil_chacha20_poly1305_seal(key, nonce12, aad, pt)
+sigil_chacha20_poly1305_open(key, nonce12, aad, ct, tag)
+sigil_xchacha20_poly1305_seal(key, nonce24, aad, pt)
+sigil_xchacha20_poly1305_open(key, nonce24, aad, ct, tag)
+sigil_hex(bytes)                               // → lowercase hex str
+sigil_unhex(text)                              // hex str (either case) → list or none
+sigil_text_bytes(text)                         // UTF-8 string → byte list or none
+```
+
+`seal` returns a map `#{"ciphertext": [...], "tag": [...]}`. `open` returns
+the plaintext byte list, or `none` for a wrong key/nonce/AAD, tampered or
+truncated ciphertext, or wrong tag/length; it verifies the tag before
+decrypting. Public key/nonce/tag length checks return `none` on mismatch.
+`sigil_chacha20_xor` accepts counters `0..4294967295` and refuses to wrap the
+32-bit block counter. `sigil_sha256` and `sigil_hmac_sha256` return `/[]` if
+given a non-byte list.
+
+```bloomx
+resonate "sigil.bx"
+
+letx key: sigil_unhex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+letx nonce: sigil_unhex("000102030405060708090a0b0c0d0e0f1011121314151617")
+letx msg: sigil_text_bytes("attack at dawn")
+letx sealed: sigil_xchacha20_poly1305_seal(key, nonce, /[], msg)
+
+write(sigil_hex(sealed["ciphertext"]))
+letx opened: sigil_xchacha20_poly1305_open(
+    key, nonce, /[], sealed["ciphertext"], sealed["tag"])
+write(opened == msg)   // true
+```
+
+Tests live in `examples/03-stdlib/test_sigil.bx` and use FIPS 180-4 SHA-256
+examples, RFC 4231 HMAC-SHA256, RFC 5869 HKDF-SHA256, RFC 8439 ChaCha20 /
+Poly1305 / AEAD vectors, and draft-irtf-cfrg-xchacha-03 HChaCha20 and A.1
+vectors, plus tamper, truncation, wrong-key and round-trip checks:
+
+```sh
+BLOOMX_STDLIB=bloomx/stdlib bloomx --no-cache bloomx/examples/03-stdlib/test_sigil.bx
+```
+
+---
+
 ### `sys.*` Built-ins (always available)
 
 ```

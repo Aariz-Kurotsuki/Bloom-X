@@ -1,0 +1,212 @@
+// test_sigil.bx — pure-BloomX SHA-256, HMAC, HKDF, ChaCha20, Poly1305 and
+// XChaCha20-Poly1305 (stdlib/sigil.bx).
+//
+// Run from the repository root:
+//   BLOOMX_STDLIB=bloomx/stdlib bloomx --no-cache bloomx/examples/03-stdlib/test_sigil.bx
+//
+// Vectors: FIPS 180-4 SHA-256 examples; RFC 4231 HMAC-SHA256 cases 1-4, 6, 7;
+// RFC 5869 HKDF-SHA256 cases 1-3; RFC 8439 §2.3.2, §2.4.2, §2.5.2, §2.8.2;
+// draft-irtf-cfrg-xchacha-03 §2.2.1 and A.1. Patterned SHA-256 inputs match
+// the independent Python-cross-checked vectors in atlas-sigil's test_sha2.c.
+// sigil.bx is an educational pure-language implementation: not constant-time,
+// not audited, not for protecting real secrets.
+
+resonate "sigil.bx"
+
+func _t_rep(n: int, v: int) -> list: [
+    letx out: /[]
+    letx i: 0
+    cycle while i <| n: [
+        list.push(out, v)
+        i = i + 1
+    ]
+    <~ out
+]
+
+func _t_seq(n: int, start: int, step: int) -> list: [
+    letx out: /[]
+    letx i: 0
+    cycle while i <| n: [
+        list.push(out, start + i * step)
+        i = i + 1
+    ]
+    <~ out
+]
+
+func _t_pattern(n: int, mul: int, add: int, mod: int) -> list: [
+    letx out: /[]
+    letx i: 0
+    cycle while i <| n: [
+        list.push(out, (i * mul + add) % mod)
+        i = i + 1
+    ]
+    <~ out
+]
+
+// ── Encoding / UTF-8 helpers ──────────────────────────────────────────────
+assert(sigil_hex(/[0, 15, 16, 255]) == "000f10ff")
+assert(sigil_hex(/[]) == "")
+assert(sigil_unhex("000f10FF") == /[0, 15, 16, 255])
+assert(sigil_unhex("") == /[])
+assert(sigil_unhex("0") == none)
+assert(sigil_unhex("gg") == none)
+assert(sigil_unhex("0g") == none)
+assert(sigil_unhex("00zz") == none)
+assert(sigil_unhex("é") == none)
+assert(sigil_text_bytes("abc") == /[97, 98, 99])
+assert(sigil_text_bytes("") == /[])
+assert(sigil_hex(sigil_text_bytes("hé€")) == "68c3a9e282ac")
+assert(sigil_hex(sigil_text_bytes("Hi There")) == "4869205468657265")
+
+// ── SHA-256 (FIPS 180-4) ──────────────────────────────────────────────────
+letx sha_sub: "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+assert(sigil_hex(sigil_sha256(/[])) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+assert(sigil_hex(sigil_sha256(sigil_text_bytes("abc"))) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+assert(sigil_hex(sigil_sha256(sigil_text_bytes(sha_sub))) == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1")
+assert(sigil_hex(sigil_sha256(_t_pattern(130, 1, 0, 251))) == "8d39b60b9c767c58975b270c1d6b13c9b4507e5aee7ad496a3528e4c7f880721")
+assert(sigil_hex(sigil_sha256(_t_pattern(1000, 1, 0, 251))) == "4e4c294b331f7a2099a379bec34b9f9fc03dc46ab465d998f4d683da53487e6d")
+assert(sigil_sha256(/[256]) == /[])
+assert(sigil_sha256(/["a"]) == /[])
+
+// ── HMAC-SHA256 (RFC 4231) ────────────────────────────────────────────────
+letx hm_k1: _t_rep(20, 11)
+assert(sigil_hex(sigil_hmac_sha256(hm_k1, sigil_text_bytes("Hi There"))) == "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7")
+assert(sigil_hex(sigil_hmac_sha256(sigil_text_bytes("Jefe"), sigil_text_bytes("what do ya want for nothing?"))) == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843")
+assert(sigil_hex(sigil_hmac_sha256(_t_rep(20, 170), _t_rep(50, 221))) == "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe")
+assert(sigil_hex(sigil_hmac_sha256(_t_seq(25, 1, 1), _t_rep(50, 205))) == "82558a389a443c0ea4cc819899f2083a85f0faa3e578f8077a2e3ff46729665b")
+letx hm_k6: _t_rep(131, 170)
+assert(sigil_hex(sigil_hmac_sha256(hm_k6, sigil_text_bytes("Test Using Larger Than Block-Size Key - Hash Key First"))) == "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54")
+letx hm_long: "This is a test using a larger than block-size key and a larger than block-size data. The key needs to be hashed before being used by the HMAC algorithm."
+assert(sigil_hex(sigil_hmac_sha256(hm_k6, sigil_text_bytes(hm_long))) == "9b09ffa71b942fcb27635fbcd5b0e944bfdc63644f0713938a7f51535c3a35e2")
+assert(sigil_hmac_sha256(/[256], /[]) == /[])
+
+// ── HKDF-SHA256 (RFC 5869) ────────────────────────────────────────────────
+letx hk_salt1: _t_seq(13, 0, 1)
+letx hk_ikm1: _t_rep(22, 11)
+letx hk_info1: _t_seq(10, 240, 1)
+assert(sigil_hex(sigil_hkdf_sha256(hk_salt1, hk_ikm1, hk_info1, 42)) == "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865")
+assert(sigil_hex(sigil_hkdf_sha256(_t_seq(80, 96, 1), _t_seq(80, 0, 1), _t_seq(80, 176, 1), 82)) == "b11e398dc80327a1c8e7f78c596a49344f012eda2d4efad8a050cc4c19afa97c59045a99cac7827271cb41c65e590e09da3275600c2f09b8367793a9aca3db71cc30c58179ec3e87c14c01d5c1f3434f1d87")
+assert(sigil_hex(sigil_hkdf_sha256(/[], hk_ikm1, /[], 42)) == "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8")
+assert(sigil_hkdf_sha256(hk_salt1, hk_ikm1, hk_info1, 0) == /[])
+assert(sigil_hkdf_sha256(hk_salt1, hk_ikm1, hk_info1, 8161) == none)
+assert(sigil_hkdf_sha256(hk_salt1, hk_ikm1, hk_info1, -1) == none)
+assert(sigil_hkdf_sha256(hk_salt1, /[256], /[], 32) == none)
+
+// ── HChaCha20 / ChaCha20 (RFC 8439, draft-irtf-cfrg-xchacha) ──────────────
+letx cc_key: _t_seq(32, 0, 1)
+letx cc_nonce: sigil_unhex("000000090000004a00000000")
+assert(sigil_hex(sigil_hchacha20(cc_key, sigil_unhex("000000090000004a0000000031415927"))) == "82413b4227b27bfed30e42508a877d73a0f9e4d58a74a853c12ec41326d3ecdc")
+assert(sigil_hchacha20(cc_key, sigil_unhex("00")) == none)
+assert(sigil_hex(sigil_chacha20_block(cc_key, 1, cc_nonce)) == "10f1e7e4d13b5915500fdd1fa32071c4c7d1f4c733c068030422aa9ac3d46c4ed2826446079faa0914c2d705d98b02a2b5129cd1de164eb9cbd083e8a2503c4e")
+assert(sigil_chacha20_block(cc_key, -1, cc_nonce) == none)
+assert(sigil_chacha20_block(cc_key, 4294967296, cc_nonce) == none)
+assert(sigil_chacha20_block(cc_key, 0, sigil_unhex("0000000000")) == none)
+
+letx cc_pt: "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it."
+letx cc_ptb: sigil_text_bytes(cc_pt)
+letx cc_nc: sigil_unhex("000000000000004a00000000")
+assert(sigil_hex(sigil_chacha20_xor(cc_key, 1, cc_nc, cc_ptb)) == "6e2e359a2568f98041ba0728dd0d6981e97e7aec1d4360c20a27afccfd9fae0bf91b65c5524733ab8f593dabcd62b3571639d624e65152ab8f530c359f0861d807ca0dbf500d6a6156a38e088a22b65e52bc514d16ccf806818ce91ab77937365af90bbf74a35be6b40b8eedf2785e42874d")
+
+letx cc_b1: sigil_chacha20_block(cc_key, 1, cc_nc)
+letx cc_b2: sigil_chacha20_block(cc_key, 2, cc_nc)
+assert(sigil_chacha20_xor(cc_key, 1, cc_nc, _t_rep(100, 0)) == list.merge(cc_b1, list.slice(cc_b2, 0, 36)))
+assert(sigil_chacha20_xor(cc_key, 4294967295, cc_nc, _t_rep(64, 0)) != none)
+assert(sigil_chacha20_xor(cc_key, 4294967295, cc_nc, _t_rep(65, 0)) == none)
+assert(sigil_chacha20_xor(cc_key, 0, cc_nc, /[]) == /[])
+
+// ── Poly1305 (RFC 8439 §2.5.2) ────────────────────────────────────────────
+letx pl_key: sigil_unhex("85d6be7857556d337f4452fe42d506a80103808afb0db2fd4abff6af4149f51b")
+letx pl_msg: sigil_text_bytes("Cryptographic Forum Research Group")
+letx pl_tag: sigil_poly1305(pl_key, pl_msg)
+assert(sigil_hex(pl_tag) == "a8061dc1305136c6c22b8baf0c0127a9")
+assert(sigil_poly1305_verify(pl_key, pl_msg, pl_tag) == true)
+letx pl_bad: pl_tag
+pl_bad[0] = (pl_bad[0] + 1) % 256
+assert(sigil_poly1305_verify(pl_key, pl_msg, pl_bad) == false)
+assert(sigil_poly1305_verify(pl_key, pl_msg, list.slice(pl_tag, 0, 15)) == false)
+assert(sigil_poly1305_verify(sigil_unhex("00"), pl_msg, pl_tag) == false)
+assert(sigil_hex(sigil_poly1305(pl_key, /[])) == "0103808afb0db2fd4abff6af4149f51b")
+assert(sigil_poly1305(sigil_unhex("00"), pl_msg) == none)
+letx pl_badkey: pl_key
+pl_badkey[0] = (pl_badkey[0] + 1) % 256
+assert(sigil_poly1305_verify(pl_badkey, pl_msg, pl_tag) == false)
+
+// ── ChaCha20-Poly1305 AEAD (RFC 8439 §2.8.2) ──────────────────────────────
+letx ae_key: _t_seq(32, 128, 1)
+letx ae_nonce: sigil_unhex("070000004041424344454647")
+letx ae_aad: sigil_unhex("50515253c0c1c2c3c4c5c6c7")
+letx ae_seal: sigil_chacha20_poly1305_seal(ae_key, ae_nonce, ae_aad, cc_ptb)
+assert(type(ae_seal) == "map")
+assert(sigil_hex(ae_seal["ciphertext"]) == "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b6116")
+assert(sigil_hex(ae_seal["tag"]) == "1ae10b594f09e26a7e902ecbd0600691")
+assert(sigil_chacha20_poly1305_open(ae_key, ae_nonce, ae_aad, ae_seal["ciphertext"], ae_seal["tag"]) == cc_ptb)
+
+letx ae_badtag: ae_seal["tag"]
+ae_badtag[15] = (ae_badtag[15] + 1) % 256
+assert(sigil_chacha20_poly1305_open(ae_key, ae_nonce, ae_aad, ae_seal["ciphertext"], ae_badtag) == none)
+letx ae_badct: ae_seal["ciphertext"]
+ae_badct[5] = (ae_badct[5] + 1) % 256
+assert(sigil_chacha20_poly1305_open(ae_key, ae_nonce, ae_aad, ae_badct, ae_seal["tag"]) == none)
+letx ae_badaad: ae_aad
+ae_badaad[0] = (ae_badaad[0] + 1) % 256
+assert(sigil_chacha20_poly1305_open(ae_key, ae_nonce, ae_badaad, ae_seal["ciphertext"], ae_seal["tag"]) == none)
+letx ae_badnonce: ae_nonce
+ae_badnonce[11] = (ae_badnonce[11] + 1) % 256
+assert(sigil_chacha20_poly1305_open(ae_key, ae_badnonce, ae_aad, ae_seal["ciphertext"], ae_seal["tag"]) == none)
+letx ae_badkey: ae_key
+ae_badkey[0] = (ae_badkey[0] + 1) % 256
+assert(sigil_chacha20_poly1305_open(ae_badkey, ae_nonce, ae_aad, ae_seal["ciphertext"], ae_seal["tag"]) == none)
+assert(sigil_chacha20_poly1305_open(ae_key, ae_nonce, ae_aad, list.slice(ae_seal["ciphertext"], 0, 113), ae_seal["tag"]) == none)
+assert(sigil_chacha20_poly1305_open(ae_key, ae_nonce, ae_aad, ae_seal["ciphertext"], list.slice(ae_seal["tag"], 0, 15)) == none)
+assert(sigil_chacha20_poly1305_seal(sigil_unhex("00"), ae_nonce, ae_aad, cc_ptb) == none)
+assert(sigil_chacha20_poly1305_seal(ae_key, list.slice(ae_nonce, 0, 11), ae_aad, cc_ptb) == none)
+assert(sigil_chacha20_poly1305_seal(ae_key, ae_nonce, /[256], cc_ptb) == none)
+assert(sigil_chacha20_poly1305_seal(ae_key, ae_nonce, ae_aad, /[-1]) == none)
+
+// ── XChaCha20-Poly1305 (draft A.1) ────────────────────────────────────────
+letx xc_nonce: sigil_unhex("404142434445464748494a4b4c4d4e4f5051525354555657")
+letx xc_seal: sigil_xchacha20_poly1305_seal(ae_key, xc_nonce, ae_aad, cc_ptb)
+assert(type(xc_seal) == "map")
+assert(sigil_hex(xc_seal["ciphertext"]) == "bd6d179d3e83d43b9576579493c0e939572a1700252bfaccbed2902c21396cbb731c7f1b0b4aa6440bf3a82f4eda7e39ae64c6708c54c216cb96b72e1213b4522f8c9ba40db5d945b11b69b982c1bb9e3f3fac2bc369488f76b2383565d3fff921f9664c97637da9768812f615c68b13b52e")
+assert(sigil_hex(xc_seal["tag"]) == "c0875924c1c7987947deafd8780acf49")
+assert(sigil_xchacha20_poly1305_open(ae_key, xc_nonce, ae_aad, xc_seal["ciphertext"], xc_seal["tag"]) == cc_ptb)
+
+letx xc_badtag: xc_seal["tag"]
+xc_badtag[3] = (xc_badtag[3] + 16) % 256
+assert(sigil_xchacha20_poly1305_open(ae_key, xc_nonce, ae_aad, xc_seal["ciphertext"], xc_badtag) == none)
+letx xc_badct: xc_seal["ciphertext"]
+xc_badct[0] = (xc_badct[0] + 1) % 256
+assert(sigil_xchacha20_poly1305_open(ae_key, xc_nonce, ae_aad, xc_badct, xc_seal["tag"]) == none)
+letx xc_badaad: ae_aad
+xc_badaad[3] = (xc_badaad[3] + 1) % 256
+assert(sigil_xchacha20_poly1305_open(ae_key, xc_nonce, xc_badaad, xc_seal["ciphertext"], xc_seal["tag"]) == none)
+letx xc_badkey: ae_key
+xc_badkey[31] = (xc_badkey[31] + 1) % 256
+assert(sigil_xchacha20_poly1305_open(xc_badkey, xc_nonce, ae_aad, xc_seal["ciphertext"], xc_seal["tag"]) == none)
+letx xc_badnonce: xc_nonce
+xc_badnonce[23] = (xc_badnonce[23] + 1) % 256
+assert(sigil_xchacha20_poly1305_open(ae_key, xc_badnonce, ae_aad, xc_seal["ciphertext"], xc_seal["tag"]) == none)
+assert(sigil_xchacha20_poly1305_open(ae_key, xc_nonce, ae_aad, list.slice(xc_seal["ciphertext"], 0, 113), xc_seal["tag"]) == none)
+letx xc_longer: xc_seal["ciphertext"]
+list.push(xc_longer, 0)
+assert(sigil_xchacha20_poly1305_open(ae_key, xc_nonce, ae_aad, xc_longer, xc_seal["tag"]) == none)
+assert(sigil_xchacha20_poly1305_open(ae_key, xc_nonce, ae_aad, xc_seal["ciphertext"], list.slice(xc_seal["tag"], 0, 15)) == none)
+assert(sigil_xchacha20_poly1305_seal(ae_key, list.slice(xc_nonce, 0, 23), ae_aad, cc_ptb) == none)
+assert(sigil_xchacha20_poly1305_open(ae_key, list.slice(xc_nonce, 0, 23), ae_aad, xc_seal["ciphertext"], xc_seal["tag"]) == none)
+assert(sigil_xchacha20_poly1305_open(sigil_unhex("00"), xc_nonce, ae_aad, xc_seal["ciphertext"], xc_seal["tag"]) == none)
+
+// ── Round-trips: empty, 1, 64, 65 and 1000 bytes with AAD ────────────────
+letx rt_key: _t_pattern(32, 13, 5, 256)
+letx rt_nonce: _t_pattern(24, 7, 1, 256)
+letx rt_aad: _t_pattern(37, 3, 0, 256)
+cycle each rt_n in /[0, 1, 64, 65, 1000]: [
+    letx rt_pt: _t_pattern(rt_n, 29, 11, 256)
+    letx rt_sealed: sigil_xchacha20_poly1305_seal(rt_key, rt_nonce, rt_aad, rt_pt)
+    assert(type(rt_sealed) == "map")
+    assert(list.len(rt_sealed["ciphertext"]) == rt_n)
+    assert(list.len(rt_sealed["tag"]) == 16)
+    letx rt_open: sigil_xchacha20_poly1305_open(rt_key, rt_nonce, rt_aad, rt_sealed["ciphertext"], rt_sealed["tag"])
+    assert(rt_open == rt_pt)
+]
+
+write("sigil tests: all passed")

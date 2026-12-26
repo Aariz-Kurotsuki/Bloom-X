@@ -326,6 +326,7 @@ Load with `resonate`. All libs live in `stdlib/`.
 | net  | `resonate net`  | `net_send_all`, `net_recv_exact`, `net_recv_until_eof`, `net_send_file`, `net_recv_file`, `net_server` |
 | os   | `resonate os`   | `join`, `basename`, `dirname`, `exists`, `args` |
 | time | `resonate time` | `now`, `elapsed`, `bench`, `fmt`, `sleep` |
+| sigil | `resonate sigil` | pure-language SHA-256, HMAC-SHA256, HKDF-SHA256, HChaCha20, ChaCha20, Poly1305 and XChaCha20-Poly1305 (experimental, not constant-time; see docs) |
 
 Both `resonate math` and the quoted path form `resonate "stdlib/math.bx"`
 load a module.

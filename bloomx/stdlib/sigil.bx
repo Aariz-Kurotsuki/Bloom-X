@@ -1,0 +1,776 @@
+// stdlib/sigil.bx — pure-BloomX cryptography (M9 experiment).
+//
+// This module implements SHA-256, HMAC-SHA256, HKDF-SHA256, HChaCha20,
+// ChaCha20, Poly1305, ChaCha20-Poly1305 and XChaCha20-Poly1305 from scratch
+// in BloomX, operating on byte lists (list of ints 0..255).
+//
+// HONEST STATUS: educational / experimental. BloomX has no bitwise
+// operators, so bitwise operations go through a 65536-entry XOR table and
+// arithmetic helpers. This code is NOT constant-time, NOT audited, and NOT
+// suitable for protecting real secrets. Use atlas-sigil's C engine when you
+// need a hardened implementation.
+//
+// Public API (all byte lists are ints 0..255):
+//   sigil_hex(bytes) -> str
+//   sigil_unhex(text) -> list | none
+//   sigil_text_bytes(text) -> list | none      (UTF-8 encoding)
+//   sigil_sha256(msg) -> list (32 bytes)
+//   sigil_hmac_sha256(key, msg) -> list (32 bytes)
+//   sigil_hkdf_sha256(salt, ikm, info, length) -> list | none
+//   sigil_hchacha20(key, nonce16) -> list | none (32 bytes)
+//   sigil_chacha20_block(key, counter, nonce12) -> list | none (64 bytes)
+//   sigil_chacha20_xor(key, counter, nonce12, data) -> list | none
+//   sigil_poly1305(key, msg) -> list | none (16 bytes)
+//   sigil_poly1305_verify(key, msg, tag) -> bool
+//   sigil_chacha20_poly1305_seal(key, nonce12, aad, pt) -> map | none
+//   sigil_chacha20_poly1305_open(key, nonce12, aad, ct, tag) -> list | none
+//   sigil_xchacha20_poly1305_seal(key, nonce24, aad, pt) -> map | none
+//   sigil_xchacha20_poly1305_open(key, nonce24, aad, ct, tag) -> list | none
+//
+// seal() returns #{"ciphertext": [...], "tag": [...]}; open() returns the
+// plaintext byte list, or none on wrong key / bad tag / malformed input.
+
+resonate "str.bx" as _sigil_str
+
+// ── Bit helpers ────────────────────────────────────────────────────────────
+// BloomX has no bitwise operators, so XOR/AND on 32-bit words are built from
+// an 8-bit XOR lookup table. The table costs ~0.05 s and ~1 MiB at import.
+
+letx _SIGIL_POW2: /[1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576, 2097152, 4194304, 8388608, 16777216, 33554432, 67108864, 134217728, 268435456, 536870912, 1073741824, 2147483648, 4294967296]
+
+func _sigil_build_x8() -> list: [
+    letx t: /[]
+    letx i: 0
+    cycle while i <| 65536: [
+        letx a: i / 256
+        letx b: i % 256
+        letx r: 0
+        letx bit: 1
+        letx k: 0
+        cycle while k <| 8: [
+            letx xa: a % 2
+            letx xb: b % 2
+            if xa != xb: [ r = r + bit ]
+            a = a / 2
+            b = b / 2
+            bit = bit * 2
+            k = k + 1
+        ]
+        list.push(t, r)
+        i = i + 1
+    ]
+    <~ t
+]
+
+letx _SIGIL_X8: _sigil_build_x8()
+
+func _sigil_xor8(a: int, b: int) -> int: [
+    <~ _SIGIL_X8[a * 256 + b]
+]
+
+func _sigil_and8(a: int, b: int) -> int: [
+    <~ (a + b - _SIGIL_X8[a * 256 + b]) / 2
+]
+
+func _sigil_xor32(a: int, b: int) -> int: [
+    letx r: _SIGIL_X8[(a % 256) * 256 + (b % 256)]
+    r = r + _SIGIL_X8[((a / 256) % 256) * 256 + ((b / 256) % 256)] * 256
+    r = r + _SIGIL_X8[((a / 65536) % 256) * 256 + ((b / 65536) % 256)] * 65536
+    r = r + _SIGIL_X8[((a / 16777216) % 256) * 256 + ((b / 16777216) % 256)] * 16777216
+    <~ r
+]
+
+// a + b = (a XOR b) + 2*(a AND b) holds for all non-negative integers.
+func _sigil_and32(a: int, b: int) -> int: [
+    <~ (a + b - _sigil_xor32(a, b)) / 2
+]
+
+func _sigil_not32(a: int) -> int: [
+    <~ 4294967295 - a
+]
+
+func _sigil_add32(a: int, b: int) -> int: [
+    <~ (a + b) % 4294967296
+]
+
+func _sigil_rotr32(x: int, n: int) -> int: [
+    letx p: _SIGIL_POW2[n]
+    <~ x / p + (x % p) * _SIGIL_POW2[32 - n]
+]
+
+func _sigil_rotl32(x: int, n: int) -> int: [
+    <~ _sigil_rotr32(x, 32 - n)
+]
+
+func _sigil_load32le(b: list, off: int) -> int: [
+    <~ b[off] + b[off + 1] * 256 + b[off + 2] * 65536 + b[off + 3] * 16777216
+]
+
+func _sigil_load32be(b: list, off: int) -> int: [
+    <~ b[off] * 16777216 + b[off + 1] * 65536 + b[off + 2] * 256 + b[off + 3]
+]
+
+func _sigil_push32le(out: list, v: int) -> list: [
+    list.push(out, v % 256)
+    list.push(out, (v / 256) % 256)
+    list.push(out, (v / 65536) % 256)
+    list.push(out, (v / 16777216) % 256)
+    <~ out
+]
+
+func _sigil_push32be(out: list, v: int) -> list: [
+    list.push(out, (v / 16777216) % 256)
+    list.push(out, (v / 65536) % 256)
+    list.push(out, (v / 256) % 256)
+    list.push(out, v % 256)
+    <~ out
+]
+
+func _sigil_push64le(out: list, v: int) -> list: [
+    letx x: v
+    letx i: 0
+    cycle while i <| 8: [
+        list.push(out, x % 256)
+        x = x / 256
+        i = i + 1
+    ]
+    <~ out
+]
+
+func _sigil_zero_bytes(n: int) -> list: [
+    letx out: /[]
+    letx i: 0
+    cycle while i <| n: [
+        list.push(out, 0)
+        i = i + 1
+    ]
+    <~ out
+]
+
+func _sigil_all_bytes(x: any) -> bool: [
+    if type(x) != "list": [ <~ false ]
+    cycle each b in x: [
+        if type(b) != "int": [ <~ false ]
+        if b <| 0 or b |> 255: [ <~ false ]
+    ]
+    <~ true
+]
+
+// ── SHA-256 (FIPS 180-4) ───────────────────────────────────────────────────
+
+letx _SIGIL_SHA256_IV: /[1779033703, 3144134277, 1013904242, 2773480762, 1359893119, 2600822924, 528734635, 1541459225]
+
+letx _SIGIL_SHA256_K: /[
+    1116352408, 1899447441, 3049323471, 3921009573, 961987163, 1508970993, 2453635748, 2870763221,
+    3624381080, 310598401, 607225278, 1426881987, 1925078388, 2162078206, 2614888103, 3248222580,
+    3835390401, 4022224774, 264347078, 604807628, 770255983, 1249150122, 1555081692, 1996064986,
+    2554220882, 2821834349, 2952996808, 3210313671, 3336571891, 3584528711, 113926993, 338241895,
+    666307205, 773529912, 1294757372, 1396182291, 1695183700, 1986661051, 2177026350, 2456956037,
+    2730485921, 2820302411, 3259730800, 3345764771, 3516065817, 3600352804, 4094571909, 275423344,
+    430227734, 506948616, 659060556, 883997877, 958139571, 1322822218, 1537002063, 1747873779,
+    1955562222, 2024104815, 2227730452, 2361852424, 2428436474, 2756734187, 3204031479, 3329325298
+]
+
+func _sigil_sha256_compress(h: list, block: list) -> list: [
+    letx w: /[]
+    letx i: 0
+    cycle while i <| 16: [
+        list.push(w, _sigil_load32be(block, i * 4))
+        i = i + 1
+    ]
+    i = 16
+    cycle while i <| 64: [
+        letx x15: w[i - 15]
+        letx x2: w[i - 2]
+        letx s0: _sigil_xor32(_sigil_xor32(_sigil_rotr32(x15, 7), _sigil_rotr32(x15, 18)), x15 / 8)
+        letx s1: _sigil_xor32(_sigil_xor32(_sigil_rotr32(x2, 17), _sigil_rotr32(x2, 19)), x2 / 1024)
+        letx wi: _sigil_add32(_sigil_add32(w[i - 16], s0), _sigil_add32(w[i - 7], s1))
+        list.push(w, wi)
+        i = i + 1
+    ]
+
+    letx a: h[0]
+    letx b: h[1]
+    letx c: h[2]
+    letx d: h[3]
+    letx e: h[4]
+    letx f: h[5]
+    letx g: h[6]
+    letx hh: h[7]
+    i = 0
+    cycle while i <| 64: [
+        letx S1: _sigil_xor32(_sigil_xor32(_sigil_rotr32(e, 6), _sigil_rotr32(e, 11)), _sigil_rotr32(e, 25))
+        letx ch: _sigil_xor32(_sigil_and32(e, f), _sigil_and32(_sigil_not32(e), g))
+        letx t1: (hh + S1 + ch + _SIGIL_SHA256_K[i] + w[i]) % 4294967296
+        letx S0: _sigil_xor32(_sigil_xor32(_sigil_rotr32(a, 2), _sigil_rotr32(a, 13)), _sigil_rotr32(a, 22))
+        letx maj: _sigil_xor32(_sigil_xor32(_sigil_and32(a, b), _sigil_and32(a, c)), _sigil_and32(b, c))
+        letx t2: (S0 + maj) % 4294967296
+        hh = g
+        g = f
+        f = e
+        e = (d + t1) % 4294967296
+        d = c
+        c = b
+        b = a
+        a = (t1 + t2) % 4294967296
+        i = i + 1
+    ]
+
+    h[0] = (h[0] + a) % 4294967296
+    h[1] = (h[1] + b) % 4294967296
+    h[2] = (h[2] + c) % 4294967296
+    h[3] = (h[3] + d) % 4294967296
+    h[4] = (h[4] + e) % 4294967296
+    h[5] = (h[5] + f) % 4294967296
+    h[6] = (h[6] + g) % 4294967296
+    h[7] = (h[7] + hh) % 4294967296
+    <~ h
+]
+
+func sigil_sha256(msg: list) -> list: [
+    if not _sigil_all_bytes(msg): [ <~ /[] ]
+    letx padded: /[]
+    cycle each b in msg: [
+        list.push(padded, b)
+    ]
+    letx bits: list.len(msg) * 8
+    list.push(padded, 128)
+    cycle while (list.len(padded) % 64) != 56: [
+        list.push(padded, 0)
+    ]
+    list.push(padded, (bits / 72057594037927936) % 256)
+    list.push(padded, (bits / 281474976710656) % 256)
+    list.push(padded, (bits / 1099511627776) % 256)
+    list.push(padded, (bits / 4294967296) % 256)
+    list.push(padded, (bits / 16777216) % 256)
+    list.push(padded, (bits / 65536) % 256)
+    list.push(padded, (bits / 256) % 256)
+    list.push(padded, bits % 256)
+
+    letx H: list.merge(_SIGIL_SHA256_IV, /[])
+    letx off: 0
+    letx total: list.len(padded)
+    cycle while off <| total: [
+        letx block: list.slice(padded, off, off + 64)
+        H = _sigil_sha256_compress(H, block)
+        off = off + 64
+    ]
+    letx out: /[]
+    cycle each x in H: [
+        out = _sigil_push32be(out, x)
+    ]
+    <~ out
+]
+
+// ── HMAC-SHA256 (RFC 2104) and HKDF-SHA256 (RFC 5869) ─────────────────────
+
+func sigil_hmac_sha256(key: list, msg: list) -> list: [
+    if not _sigil_all_bytes(key) or not _sigil_all_bytes(msg): [ <~ /[] ]
+    letx k: key
+    if list.len(k) |> 64: [
+        k = sigil_sha256(k)
+    ]
+    letx ipad: /[]
+    letx opad: /[]
+    letx i: 0
+    cycle while i <| 64: [
+        letx kb: 0
+        if i <| list.len(k): [ kb = k[i] ]
+        list.push(ipad, _sigil_xor8(kb, 54))
+        list.push(opad, _sigil_xor8(kb, 92))
+        i = i + 1
+    ]
+    letx inner: sigil_sha256(list.merge(ipad, msg))
+    <~ sigil_sha256(list.merge(opad, inner))
+]
+
+func sigil_hkdf_sha256(salt: list, ikm: list, info: list, length: int) -> any: [
+    if not _sigil_all_bytes(salt) or not _sigil_all_bytes(ikm) or not _sigil_all_bytes(info): [ <~ none ]
+    if length <| 0 or length |> 8160: [ <~ none ]
+    letx s: salt
+    if list.len(s) == 0: [
+        s = _sigil_zero_bytes(32)
+    ]
+    letx prk: sigil_hmac_sha256(s, ikm)
+    letx out: /[]
+    letx t: /[]
+    letx counter: 1
+    cycle while list.len(out) <| length: [
+        letx inp: list.merge(t, info)
+        list.push(inp, counter)
+        t = sigil_hmac_sha256(prk, inp)
+        letx j: 0
+        cycle while j <| 32 and list.len(out) <| length: [
+            list.push(out, t[j])
+            j = j + 1
+        ]
+        counter = counter + 1
+    ]
+    <~ out
+]
+
+// ── ChaCha20 / HChaCha20 (RFC 8439 / draft-irtf-cfrg-xchacha) ─────────────
+
+// One quarter-round on four words; returns /[a, b, c, d].
+func _sigil_qr4(a: int, b: int, c: int, d: int) -> list: [
+    a = _sigil_add32(a, b)
+    d = _sigil_rotl32(_sigil_xor32(d, a), 16)
+    c = _sigil_add32(c, d)
+    b = _sigil_rotl32(_sigil_xor32(b, c), 12)
+    a = _sigil_add32(a, b)
+    d = _sigil_rotl32(_sigil_xor32(d, a), 8)
+    c = _sigil_add32(c, d)
+    b = _sigil_rotl32(_sigil_xor32(b, c), 7)
+    <~ /[a, b, c, d]
+]
+
+// 20 rounds (10 double-rounds) on a 16-word state list; returns the state.
+func _sigil_chacha_rounds(x: list) -> list: [
+    letx round: 0
+    cycle while round <| 10: [
+        letx q: _sigil_qr4(x[0], x[4], x[8], x[12])
+        x[0] = q[0]
+        x[4] = q[1]
+        x[8] = q[2]
+        x[12] = q[3]
+        q = _sigil_qr4(x[1], x[5], x[9], x[13])
+        x[1] = q[0]
+        x[5] = q[1]
+        x[9] = q[2]
+        x[13] = q[3]
+        q = _sigil_qr4(x[2], x[6], x[10], x[14])
+        x[2] = q[0]
+        x[6] = q[1]
+        x[10] = q[2]
+        x[14] = q[3]
+        q = _sigil_qr4(x[3], x[7], x[11], x[15])
+        x[3] = q[0]
+        x[7] = q[1]
+        x[11] = q[2]
+        x[15] = q[3]
+        q = _sigil_qr4(x[0], x[5], x[10], x[15])
+        x[0] = q[0]
+        x[5] = q[1]
+        x[10] = q[2]
+        x[15] = q[3]
+        q = _sigil_qr4(x[1], x[6], x[11], x[12])
+        x[1] = q[0]
+        x[6] = q[1]
+        x[11] = q[2]
+        x[12] = q[3]
+        q = _sigil_qr4(x[2], x[7], x[8], x[13])
+        x[2] = q[0]
+        x[7] = q[1]
+        x[8] = q[2]
+        x[13] = q[3]
+        q = _sigil_qr4(x[3], x[4], x[9], x[14])
+        x[3] = q[0]
+        x[4] = q[1]
+        x[9] = q[2]
+        x[14] = q[3]
+        round = round + 1
+    ]
+    <~ x
+]
+
+func sigil_hchacha20(key: list, nonce: list) -> any: [
+    if not _sigil_all_bytes(key) or not _sigil_all_bytes(nonce): [ <~ none ]
+    if list.len(key) != 32 or list.len(nonce) != 16: [ <~ none ]
+    letx init: /[1634760805, 857760878, 2036477234, 1797285236]
+    letx i: 0
+    cycle while i <| 8: [
+        list.push(init, _sigil_load32le(key, i * 4))
+        i = i + 1
+    ]
+    i = 0
+    cycle while i <| 4: [
+        list.push(init, _sigil_load32le(nonce, i * 4))
+        i = i + 1
+    ]
+    letx x: _sigil_chacha_rounds(init)
+    letx out: /[]
+    out = _sigil_push32le(out, x[0])
+    out = _sigil_push32le(out, x[1])
+    out = _sigil_push32le(out, x[2])
+    out = _sigil_push32le(out, x[3])
+    out = _sigil_push32le(out, x[12])
+    out = _sigil_push32le(out, x[13])
+    out = _sigil_push32le(out, x[14])
+    out = _sigil_push32le(out, x[15])
+    <~ out
+]
+
+func sigil_chacha20_block(key: list, counter: int, nonce: list) -> any: [
+    if not _sigil_all_bytes(key) or not _sigil_all_bytes(nonce): [ <~ none ]
+    if list.len(key) != 32 or list.len(nonce) != 12: [ <~ none ]
+    if type(counter) != "int": [ <~ none ]
+    if counter <| 0 or counter |> 4294967295: [ <~ none ]
+    letx init: /[1634760805, 857760878, 2036477234, 1797285236]
+    letx i: 0
+    cycle while i <| 8: [
+        list.push(init, _sigil_load32le(key, i * 4))
+        i = i + 1
+    ]
+    list.push(init, counter)
+    i = 0
+    cycle while i <| 3: [
+        list.push(init, _sigil_load32le(nonce, i * 4))
+        i = i + 1
+    ]
+    letx x: _sigil_chacha_rounds(init)
+    letx out: /[]
+    i = 0
+    cycle while i <| 16: [
+        out = _sigil_push32le(out, (x[i] + init[i]) % 4294967296)
+        i = i + 1
+    ]
+    <~ out
+]
+
+func sigil_chacha20_xor(key: list, counter: int, nonce: list, data: list) -> any: [
+    if not _sigil_all_bytes(key) or not _sigil_all_bytes(nonce) or not _sigil_all_bytes(data): [ <~ none ]
+    if list.len(key) != 32 or list.len(nonce) != 12: [ <~ none ]
+    if type(counter) != "int": [ <~ none ]
+    if counter <| 0 or counter |> 4294967295: [ <~ none ]
+    letx n: list.len(data)
+    letx blocks: (n + 63) / 64
+    if n |> 0 and counter + blocks |> 4294967296: [ <~ none ]
+    letx out: /[]
+    letx off: 0
+    letx ctr: counter
+    cycle while off <| n: [
+        letx blk: sigil_chacha20_block(key, ctr, nonce)
+        letx j: 0
+        cycle while j <| 64 and off + j <| n: [
+            list.push(out, _sigil_xor8(data[off + j], blk[j]))
+            j = j + 1
+        ]
+        off = off + 64
+        if off <| n: [
+            ctr = (ctr + 1) % 4294967296
+        ]
+    ]
+    <~ out
+]
+
+// ── Poly1305 (RFC 8439 §2.5) ──────────────────────────────────────────────
+// 5 limbs of 26 bits. Products stay below 2^57, so signed 64-bit BloomX ints
+// never overflow.
+
+func _sigil_bits(b: list, start: int, count: int) -> int: [
+    letx v: 0
+    letx p: 1
+    letx i: 0
+    cycle while i <| count: [
+        letx bitpos: start + i
+        letx byte: b[bitpos / 8]
+        letx bit: (byte / _SIGIL_POW2[bitpos % 8]) % 2
+        if bit == 1: [ v = v + p ]
+        p = p * 2
+        i = i + 1
+    ]
+    <~ v
+]
+
+func _sigil_poly1305_core(key: list, msg: list) -> list: [
+    // Clamp r = key[0..15] per RFC 8439 §2.5, then split into 26-bit limbs.
+    letx rb: /[]
+    letx i: 0
+    cycle while i <| 16: [
+        list.push(rb, key[i])
+        i = i + 1
+    ]
+    rb[3] = _sigil_and8(rb[3], 15)
+    rb[7] = _sigil_and8(rb[7], 15)
+    rb[11] = _sigil_and8(rb[11], 15)
+    rb[15] = _sigil_and8(rb[15], 15)
+    rb[4] = _sigil_and8(rb[4], 252)
+    rb[8] = _sigil_and8(rb[8], 252)
+    rb[12] = _sigil_and8(rb[12], 252)
+    list.push(rb, 0)
+    letx r0: _sigil_bits(rb, 0, 26)
+    letx r1: _sigil_bits(rb, 26, 26)
+    letx r2: _sigil_bits(rb, 52, 26)
+    letx r3: _sigil_bits(rb, 78, 26)
+    letx r4: _sigil_bits(rb, 104, 26)
+    letx s1: r1 * 5
+    letx s2: r2 * 5
+    letx s3: r3 * 5
+    letx s4: r4 * 5
+    letx h0: 0
+    letx h1: 0
+    letx h2: 0
+    letx h3: 0
+    letx h4: 0
+
+    letx n: list.len(msg)
+    letx off: 0
+    cycle while off <| n: [
+        // 17-byte block: up to 16 message bytes, then 0x01 at index take.
+        letx chunk: /[]
+        letx j: 0
+        cycle while j <| 17: [
+            letx bv: 0
+            if j <| 16 and off + j <| n: [ bv = msg[off + j] ]
+            list.push(chunk, bv)
+            j = j + 1
+        ]
+        letx take: n - off
+        if take |> 16: [ take = 16 ]
+        if take <| 16: [
+            chunk[take] = 1
+        ] else: [
+            chunk[16] = 1
+        ]
+        h0 = h0 + _sigil_bits(chunk, 0, 26)
+        h1 = h1 + _sigil_bits(chunk, 26, 26)
+        h2 = h2 + _sigil_bits(chunk, 52, 26)
+        h3 = h3 + _sigil_bits(chunk, 78, 26)
+        h4 = h4 + _sigil_bits(chunk, 104, 26)
+
+        letx d0: h0 * r0 + h1 * s4 + h2 * s3 + h3 * s2 + h4 * s1
+        letx d1: h0 * r1 + h1 * r0 + h2 * s4 + h3 * s3 + h4 * s2
+        letx d2: h0 * r2 + h1 * r1 + h2 * r0 + h3 * s4 + h4 * s3
+        letx d3: h0 * r3 + h1 * r2 + h2 * r1 + h3 * r0 + h4 * s4
+        letx d4: h0 * r4 + h1 * r3 + h2 * r2 + h3 * r1 + h4 * r0
+        letx c: d0 / 67108864
+        h0 = d0 % 67108864
+        d1 = d1 + c
+        c = d1 / 67108864
+        h1 = d1 % 67108864
+        d2 = d2 + c
+        c = d2 / 67108864
+        h2 = d2 % 67108864
+        d3 = d3 + c
+        c = d3 / 67108864
+        h3 = d3 % 67108864
+        d4 = d4 + c
+        c = d4 / 67108864
+        h4 = d4 % 67108864
+        h0 = h0 + c * 5
+        c = h0 / 67108864
+        h0 = h0 % 67108864
+        h1 = h1 + c
+        off = off + 16
+    ]
+
+    // Full carry.
+    letx c2: h1 / 67108864
+    h1 = h1 % 67108864
+    h2 = h2 + c2
+    c2 = h2 / 67108864
+    h2 = h2 % 67108864
+    h3 = h3 + c2
+    c2 = h3 / 67108864
+    h3 = h3 % 67108864
+    h4 = h4 + c2
+    c2 = h4 / 67108864
+    h4 = h4 % 67108864
+    h0 = h0 + c2 * 5
+    c2 = h0 / 67108864
+    h0 = h0 % 67108864
+    h1 = h1 + c2
+
+    // Select h - p when h >= p, where p = 2^130 - 5.
+    letx g0: h0 + 5
+    letx gc: g0 / 67108864
+    g0 = g0 % 67108864
+    letx g1: h1 + gc
+    gc = g1 / 67108864
+    g1 = g1 % 67108864
+    letx g2: h2 + gc
+    gc = g2 / 67108864
+    g2 = g2 % 67108864
+    letx g3: h3 + gc
+    gc = g3 / 67108864
+    g3 = g3 % 67108864
+    letx g4: h4 + gc - 67108864
+    if g4 >= 0: [
+        h0 = g0
+        h1 = g1
+        h2 = g2
+        h3 = g3
+        h4 = g4
+    ]
+
+    // Add pad s = key[16..31] as a 128-bit little-endian integer.
+    letx pad0: _sigil_load32le(key, 16)
+    letx pad1: _sigil_load32le(key, 20)
+    letx pad2: _sigil_load32le(key, 24)
+    letx pad3: _sigil_load32le(key, 28)
+    letx f: ((h0 + h1 * 67108864) % 4294967296) + pad0
+    letx w0: f % 4294967296
+    letx carry: f / 4294967296
+    f = ((h1 / 64 + h2 * 1048576) % 4294967296) + pad1 + carry
+    letx w1: f % 4294967296
+    carry = f / 4294967296
+    f = ((h2 / 4096 + h3 * 16384) % 4294967296) + pad2 + carry
+    letx w2: f % 4294967296
+    carry = f / 4294967296
+    f = ((h3 / 262144 + h4 * 256) % 4294967296) + pad3 + carry
+    letx w3: f % 4294967296
+
+    letx out: /[]
+    out = _sigil_push32le(out, w0)
+    out = _sigil_push32le(out, w1)
+    out = _sigil_push32le(out, w2)
+    out = _sigil_push32le(out, w3)
+    <~ out
+]
+
+func sigil_poly1305(key: list, msg: list) -> any: [
+    if not _sigil_all_bytes(key) or not _sigil_all_bytes(msg): [ <~ none ]
+    if list.len(key) != 32: [ <~ none ]
+    <~ _sigil_poly1305_core(key, msg)
+]
+
+func _sigil_tag_equal(a: list, b: list) -> bool: [
+    if list.len(a) != 16 or list.len(b) != 16: [ <~ false ]
+    letx diff: 0
+    letx i: 0
+    cycle while i <| 16: [
+        diff = diff + _sigil_xor8(a[i], b[i])
+        i = i + 1
+    ]
+    <~ diff == 0
+]
+
+func sigil_poly1305_verify(key: list, msg: list, tag: list) -> bool: [
+    if not _sigil_all_bytes(key) or not _sigil_all_bytes(msg) or not _sigil_all_bytes(tag): [ <~ false ]
+    if list.len(key) != 32 or list.len(tag) != 16: [ <~ false ]
+    letx want: _sigil_poly1305_core(key, msg)
+    <~ _sigil_tag_equal(want, tag)
+]
+
+// ── ChaCha20-Poly1305 AEAD (RFC 8439 §2.8) ────────────────────────────────
+
+func _sigil_aead_tag(key: list, nonce: list, aad: list, ct: list) -> list: [
+    letx block: sigil_chacha20_block(key, 0, nonce)
+    letx otk: list.slice(block, 0, 32)
+    letx mac: /[]
+    cycle each b in aad: [
+        list.push(mac, b)
+    ]
+    cycle while (list.len(mac) % 16) != 0: [
+        list.push(mac, 0)
+    ]
+    cycle each b in ct: [
+        list.push(mac, b)
+    ]
+    cycle while (list.len(mac) % 16) != 0: [
+        list.push(mac, 0)
+    ]
+    mac = _sigil_push64le(mac, list.len(aad))
+    mac = _sigil_push64le(mac, list.len(ct))
+    <~ _sigil_poly1305_core(otk, mac)
+]
+
+func sigil_chacha20_poly1305_seal(key: list, nonce: list, aad: list, pt: list) -> any: [
+    if not _sigil_all_bytes(key) or not _sigil_all_bytes(nonce): [ <~ none ]
+    if not _sigil_all_bytes(aad) or not _sigil_all_bytes(pt): [ <~ none ]
+    if list.len(key) != 32 or list.len(nonce) != 12: [ <~ none ]
+    letx ct: sigil_chacha20_xor(key, 1, nonce, pt)
+    letx tag: _sigil_aead_tag(key, nonce, aad, ct)
+    <~ #{"ciphertext": ct, "tag": tag}
+]
+
+func sigil_chacha20_poly1305_open(key: list, nonce: list, aad: list, ct: list, tag: list) -> any: [
+    if not _sigil_all_bytes(key) or not _sigil_all_bytes(nonce): [ <~ none ]
+    if not _sigil_all_bytes(aad) or not _sigil_all_bytes(ct): [ <~ none ]
+    if not _sigil_all_bytes(tag): [ <~ none ]
+    if list.len(key) != 32 or list.len(nonce) != 12 or list.len(tag) != 16: [ <~ none ]
+    letx want: _sigil_aead_tag(key, nonce, aad, ct)
+    if not _sigil_tag_equal(want, tag): [ <~ none ]
+    <~ sigil_chacha20_xor(key, 1, nonce, ct)
+]
+
+// ── XChaCha20-Poly1305 (draft-irtf-cfrg-xchacha) ──────────────────────────
+
+func sigil_xchacha20_poly1305_seal(key: list, nonce: list, aad: list, pt: list) -> any: [
+    if not _sigil_all_bytes(key) or not _sigil_all_bytes(nonce): [ <~ none ]
+    if not _sigil_all_bytes(aad) or not _sigil_all_bytes(pt): [ <~ none ]
+    if list.len(key) != 32 or list.len(nonce) != 24: [ <~ none ]
+    letx sub: sigil_hchacha20(key, list.slice(nonce, 0, 16))
+    letx n12: /[0, 0, 0, 0]
+    letx j: 16
+    cycle while j <| 24: [
+        list.push(n12, nonce[j])
+        j = j + 1
+    ]
+    <~ sigil_chacha20_poly1305_seal(sub, n12, aad, pt)
+]
+
+func sigil_xchacha20_poly1305_open(key: list, nonce: list, aad: list, ct: list, tag: list) -> any: [
+    if not _sigil_all_bytes(key) or not _sigil_all_bytes(nonce): [ <~ none ]
+    if not _sigil_all_bytes(aad) or not _sigil_all_bytes(ct): [ <~ none ]
+    if not _sigil_all_bytes(tag): [ <~ none ]
+    if list.len(key) != 32 or list.len(nonce) != 24 or list.len(tag) != 16: [ <~ none ]
+    letx sub: sigil_hchacha20(key, list.slice(nonce, 0, 16))
+    letx n12: /[0, 0, 0, 0]
+    letx j: 16
+    cycle while j <| 24: [
+        list.push(n12, nonce[j])
+        j = j + 1
+    ]
+    <~ sigil_chacha20_poly1305_open(sub, n12, aad, ct, tag)
+]
+
+// ── Encoding / text helpers ───────────────────────────────────────────────
+
+func sigil_hex(bytes: list) -> str: [
+    if not _sigil_all_bytes(bytes): [ <~ "" ]
+    letx digits: "0123456789abcdef"
+    letx out: ""
+    cycle each b in bytes: [
+        out = out + str.char(digits, b / 16) + str.char(digits, b % 16)
+    ]
+    <~ out
+]
+
+func _sigil_hex_val(ch: str) -> int: [
+    if str.len(ch) != 1: [ <~ -1 ]
+    <~ str.index("0123456789abcdef", str.lower(ch))
+]
+
+func sigil_unhex(text: str) -> any: [
+    if (str.len(text) % 2) != 0: [ <~ none ]
+    letx out: /[]
+    letx i: 0
+    letx n: str.len(text)
+    cycle while i <| n: [
+        letx hi: _sigil_hex_val(str.char(text, i))
+        letx lo: _sigil_hex_val(str.char(text, i + 1))
+        if hi <| 0 or lo <| 0: [ <~ none ]
+        list.push(out, hi * 16 + lo)
+        i = i + 2
+    ]
+    <~ out
+]
+
+// Encode a BloomX string as UTF-8 bytes (useful for ASCII test messages).
+func sigil_text_bytes(text: str) -> any: [
+    letx out: /[]
+    letx i: 0
+    letx n: str.len(text)
+    cycle while i <| n: [
+        letx cp: _sigil_str.ord(str.char(text, i))
+        if cp == none: [ <~ none ]
+        if cp <= 127: [
+            list.push(out, cp)
+        ] elif cp <= 2047: [
+            list.push(out, 192 + cp / 64)
+            list.push(out, 128 + cp % 64)
+        ] elif cp <= 65535: [
+            list.push(out, 224 + cp / 4096)
+            list.push(out, 128 + (cp / 64) % 64)
+            list.push(out, 128 + cp % 64)
+        ] else: [
+            list.push(out, 240 + cp / 262144)
+            list.push(out, 128 + (cp / 4096) % 64)
+            list.push(out, 128 + (cp / 64) % 64)
+            list.push(out, 128 + cp % 64)
+        ]
+        i = i + 1
+    ]
+    <~ out
+]
