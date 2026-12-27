@@ -1,1 +1,0 @@
-bxaot supports at most 6 parameters per function

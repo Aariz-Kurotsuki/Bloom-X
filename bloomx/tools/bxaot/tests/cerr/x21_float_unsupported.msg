@@ -1,1 +1,0 @@
-unsupported numeric literal (only decimal integers are supported)

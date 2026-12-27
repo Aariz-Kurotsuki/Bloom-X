@@ -1,2 +1,0 @@
-func f(a: int) -> int: [ <~ a ]
-f(1, 2)

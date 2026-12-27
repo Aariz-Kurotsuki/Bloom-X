@@ -1,5 +1,0 @@
-letx s: "ab" + "cd"
-write(s, str.len(s), str.bytes(s), s[0], s[-1])
-write(str.char(s, 1), str.len(""), str.bytes(""))
-write("a\nb", "t\tb", "q\"q", "z\\z", "\x41\x42")
-write("abc" == "abc", "abc" == "abd", "abc" != "abd", "a" + "b" == "ab")

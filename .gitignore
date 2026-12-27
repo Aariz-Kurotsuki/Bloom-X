@@ -50,16 +50,3 @@ bloomx/shim/bxgfx_selftest_asan
 
 # Benchmark build outputs (rebuilt on demand)
 bloomx/benchmarks/.build/
-
-# bxaot: local tool kept alongside the release tree
-bloomx/tools/bxaot/bxaot
-!bloomx/tools/bxaot/tests/cases/*.out
-!bloomx/tools/bxaot/tests/local/*.out
-!bloomx/tools/bxaot/tests/traps/*.out
-
-# Build/test outputs
-bloomx/build/
-bloomx/libbloomx.a
-bloomx/gmon.out
-__pycache__/
-*.pyc

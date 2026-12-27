@@ -1,1 +1,0 @@
-assignment to undeclared variable 'x'

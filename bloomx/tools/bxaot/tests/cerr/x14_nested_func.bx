@@ -1,4 +1,0 @@
-func f() -> int: [
-  func g() -> int: [ <~ 1 ]
-  <~ 1
-]

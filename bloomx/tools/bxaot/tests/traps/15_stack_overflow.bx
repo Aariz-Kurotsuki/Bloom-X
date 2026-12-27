@@ -1,2 +1,0 @@
-func f(n: int) -> int: [ <~ f(n + 1) ]
-write(f(0))

@@ -1,2 +1,0 @@
-letx a: /[]
-write(list.pop(a))

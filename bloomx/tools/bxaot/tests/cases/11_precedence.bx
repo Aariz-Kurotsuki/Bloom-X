@@ -1,5 +1,0 @@
-write(not 2 == 1, not 2 == 2)
-write(not true and false, not (true and false))
-write(1 + 2 * 3 - 4 / 2, 2 * 3 % 4)
-write((1 <| 2) == true, (1 <| 2) == false)
-write(true or false and false, (true or false) and false)

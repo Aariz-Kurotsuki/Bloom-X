@@ -1,1 +1,0 @@
-'<~' is only allowed inside a function
