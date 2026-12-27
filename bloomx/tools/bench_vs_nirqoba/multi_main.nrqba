@@ -1,0 +1,15 @@
+module multi_main;
+
+import benchlib;
+
+int function main() {
+    var int n = 20000000;
+    var int h = 123456789;
+    var int i = 0;
+    while (i < n) {
+        h = mix_step(h, i);
+        i = i + 1;
+    }
+    print(h);
+    return 0;
+}

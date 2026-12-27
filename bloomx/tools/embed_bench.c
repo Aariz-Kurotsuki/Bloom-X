@@ -6,6 +6,7 @@
  *   call  : bloomx_call("join", 2 strs) -> str (copied out)
  *   get   : bloomx_get(int var)
  *   set   : bloomx_set(int var)
+ *   get/set on a second instance created with BX_MEM_UNLIMITED (item A)
  *
  * Build + run: make bench-embed
  */
@@ -83,6 +84,31 @@ int main(void) {
     for (int i = 0; i < N; i++) bloomx_get(in, "x", &out);
     double t_get = now_ms() - t0;
 
+    /* Item A: the same boundary on an instance with no memory budget
+       (mem_bytes = BX_MEM_UNLIMITED): the limit machinery is gated off. */
+    double t_set_u = 0, t_get_u = 0;
+    long long last_x_u = -1;
+    BloomXInstance *un = bloomx_create(NULL);
+    BxLimits ulim = { 0, BX_MEM_UNLIMITED };
+    if (un && bloomx_set_limits(un, &ulim) == BX_OK &&
+        bloomx_load_source(un, src, "bench") == BX_OK) {
+        BxValue uv = bxv_int(0), uo;
+        for (int i = 0; i < 1000; i++) bloomx_set(un, "x", &uv);
+        t0 = now_ms();
+        for (int i = 0; i < N; i++) {
+            uv.v.i = i;
+            bloomx_set(un, "x", &uv);
+        }
+        t_set_u = now_ms() - t0;
+        t0 = now_ms();
+        for (int i = 0; i < N; i++) bloomx_get(un, "x", &uo);
+        t_get_u = now_ms() - t0;
+        last_x_u = (long long)uo.v.i;
+    } else {
+        printf("unlimited instance setup failed\n");
+    }
+    if (un) bloomx_destroy(un);
+
 #define NS(ms, n) ((ms) * 1e6 / (double)(n))
     printf("\n  Embedding boundary (median-free single run, x86-64, -O2)\n");
     printf("    call add(int, int) -> int     %7.1f ns/op   (%d calls)\n", NS(t_add, N), N);
@@ -90,8 +116,10 @@ int main(void) {
     printf("    call join(str, str) -> str    %7.1f ns/op   (%d calls)\n", NS(t_join, N / 2), N / 2);
     printf("    bloomx_set(int)               %7.1f ns/op   (%d sets)\n", NS(t_set, N), N);
     printf("    bloomx_get(int)               %7.1f ns/op   (%d gets)\n", NS(t_get, N), N);
-    printf("    final x = %lld, last add = %lld, last join = \"%s\"\n",
-           (long long)out.v.i, last_add, last_join);
+    printf("    bloomx_set(int), unlimited    %7.1f ns/op   (%d sets)\n", NS(t_set_u, N), N);
+    printf("    bloomx_get(int), unlimited    %7.1f ns/op   (%d gets)\n", NS(t_get_u, N), N);
+    printf("    final x = %lld, last add = %lld, last join = \"%s\", unlimited x = %lld\n",
+           (long long)out.v.i, last_add, last_join, last_x_u);
 
     bloomx_destroy(in);
     return 0;

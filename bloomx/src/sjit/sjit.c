@@ -1,13 +1,36 @@
 /* sjit/sjit.c — SJIT Stage 1 runtime: switches, sites, spec cache, stats. */
 #include "sjit_internal.h"
 #include "sjit.h"
+#include "sjit_rt.h"      /* sjit_rt_abort_settle (U1b) */
 #include "../bx_tls.h"
 #include "../parser.h"
+#include "../error.h"      /* ErrorGuard, error_rethrow (U1/U1b) */
 
+#include <setjmp.h>
 #include <stdint.h>
 #include <stdio.h>
+
 #include <stdlib.h>
 #include <string.h>
+
+/* U1b: copy the owned cells out of a dead native frame after a helper
+   longjmp.  This MUST stay a tiny, call-free function compiled without ASan
+   instrumentation: the dead frame starts only 64 bytes below the rsp of the
+   call that entered native code, so any larger stack frame (e.g. an ASan
+   check or unpoison call emitted for an instrumented load) would overwrite
+   cells not yet read, and ASan would otherwise flag the read itself as a
+   stack-buffer-underflow.  The frame is plain memory (longjmp restored only
+   rsp/rbp/callee-saved registers). */
+#if defined(__GNUC__)
+__attribute__((no_sanitize_address, noinline))
+#endif
+static void sjit_dead_copy(const SjitSlot *ds, int n, const char *base, SjitSnap *out) {
+    for (int i = 0; i < n; i++) {
+        const char *cell = base + ds[i].off;
+        if (ds[i].kind == SJIT_SLOT_BOX) out[i].box = *(const BloomValue *)cell;
+        else memcpy(&out[i].bits, cell, sizeof(unsigned long long));
+    }
+}
 
 static BX_TLS unsigned long g_entries;
 static BX_TLS unsigned long g_native;
@@ -106,21 +129,24 @@ static int shape_vm_builtin_name(const char *name) {
 static int shape_builtin(const char *name, int argc) {
     if ((!strcmp(name, "len") || !strcmp(name, "str.len")) && argc == 1) return 1;
     if ((!strcmp(name, "str.from") || !strcmp(name, "str.upper") ||
-         !strcmp(name, "str.lower") || !strcmp(name, "str.trim")) && argc == 1) return 1;
+         !strcmp(name, "str.lower") || !strcmp(name, "str.trim") ||
+         !strcmp(name, "str.bytes")) && argc == 1) return 1;
     if ((!strcmp(name, "str.starts_with") || !strcmp(name, "str.ends_with") ||
          !strcmp(name, "str.has") || !strcmp(name, "str.index") ||
          !strcmp(name, "str.repeat") || !strcmp(name, "str.split") ||
-         !strcmp(name, "str.join")) && argc == 2) return 1;
+         !strcmp(name, "str.join") || !strcmp(name, "str.char")) && argc == 2) return 1;
     if (!strcmp(name, "str.replace") && argc == 3) return 1;
     if ((!strcmp(name, "list.len") || !strcmp(name, "list.first") ||
          !strcmp(name, "list.last") || !strcmp(name, "list.pop") ||
          !strcmp(name, "list.sort")) && argc == 1) return 1;
     if (!strcmp(name, "list.push") && argc == 2) return 1;
     if (!strcmp(name, "list.slice") && argc == 3) return 1;
+    if (!strcmp(name, "list.merge") && argc == 2) return 1;
     if ((!strcmp(name, "map.len") || !strcmp(name, "map.keys") ||
          !strcmp(name, "map.vals")) && argc == 1) return 1;
     if ((!strcmp(name, "map.get") || !strcmp(name, "map.has") ||
          !strcmp(name, "map.del")) && argc == 2) return 1;
+    if (!strcmp(name, "map.merge") && argc == 2) return 1;
     return 0;
 }
 
@@ -205,11 +231,13 @@ static int shape_expr(Shape *sh, ASTNode *n) {
                 if (strncmp(name, "map.", 4) == 0) shape_mark_map(sh);
                 if (strcmp(name, "str.split") == 0 ||
                     strcmp(name, "list.slice") == 0 ||
+                    strcmp(name, "list.merge") == 0 ||
                     strcmp(name, "map.keys") == 0 || strcmp(name, "map.vals") == 0) {
                     if (strcmp(name, "map.keys") == 0 || strcmp(name, "map.vals") == 0)
                         shape_mark_list(sh);
                     return K_LIST;
                 }
+                if (strcmp(name, "map.merge") == 0) return K_MAP;
                 return K_SCALAR;
             }
             /* Stage 5a candidate direct call to a known function: a plain
@@ -495,6 +523,11 @@ static void spec_release_owned(SjitSpec *s) {
         s->templates = NULL;
         s->template_count = 0;
     }
+    if (s->slots) {
+        free(s->slots);
+        s->slots = NULL;
+        s->slot_count = 0;
+    }
 }
 
 void sjit_site_free(void *vs) {
@@ -622,6 +655,19 @@ static int cap_container_ok(const SjitCap *cp, const BloomValue *slot) {
     return 1;
 }
 
+static void run_spec_finish(SjitSpec *s, BloomValue *capbuf,
+                            BloomValue **slots, int nc, int export) {
+    for (int i = 0; i < nc; i++) {
+        if (export && s->caps[i].written && slots[i]) {
+            value_drop(slots[i]);
+            *slots[i] = capbuf[i];
+            memset(&capbuf[i], 0, sizeof(capbuf[i]));
+            capbuf[i].type = VAL_NONE;
+        }
+        value_drop(&capbuf[i]);
+    }
+}
+
 static int run_spec(SjitSpec *s, const BloomValue *args, Env *lookup_env,
                     SjitExec *ex) {
     BloomValue capbuf[SJIT_MAX_CAPS];
@@ -631,6 +677,40 @@ static int run_spec(SjitSpec *s, const BloomValue *args, Env *lookup_env,
     for (int i = 0; i < nc; i++) {
         capbuf[i].type = VAL_NONE;
         slots[i] = NULL;
+    }
+    /* ex is cleared before the guard: frame_base stays NULL (so the settle
+       is a no-op) until the native prologue records rbp. */
+    memset(ex, 0, sizeof(*ex));
+    ex->args = args;
+    ex->caps = nc > 0 ? capbuf : NULL;
+    /* U1/U1b: a helper longjmp out of native code (e.g. bx_alloc_fail on the
+       per-request allocation ceiling) discards the native frame, so the
+       epilogue that exports written captures and releases owned cells never
+       runs.  Guard the clone loop and the native call: the handler copies
+       the owned cells out of the dead frame without calling anything, then
+       settles them (exporting written captures to their env slots, releasing
+       every other owned cell), releases the snapshot clones and continues
+       the unwind. */
+    ErrorGuard g;
+    error_guard_push(&g);
+    SjitSnap snaps[SJIT_MAX_ABORT_SLOTS];   /* filled only on the abort path */
+    if (setjmp(g.jmp) != 0) {
+        /* First pass: copy the owned cells out of the dead frame WITHOUT
+           calling anything (a call's frame would reuse that stack and
+           overwrite cells not yet read).  This code runs in run_spec's own
+           frame, which lies above the dead frame. */
+        int ns = 0;
+        if (ex->frame_base && s->slot_count > 0 &&
+            s->slot_count <= SJIT_MAX_ABORT_SLOTS) {
+            sjit_dead_copy(s->slots, s->slot_count,
+                           (const char *)ex->frame_base, snaps);
+            ns = s->slot_count;
+        }
+        error_guard_pop(&g);
+        if (ns > 0)
+            sjit_rt_abort_settle(s->slots, snaps, ns, slots, s->caps, nc);
+        run_spec_finish(s, capbuf, slots, nc, 0);
+        error_rethrow();
     }
     for (int i = 0; i < nc; i++) {
         const SjitCap *cp = &s->caps[i];
@@ -652,20 +732,10 @@ static int run_spec(SjitSpec *s, const BloomValue *args, Env *lookup_env,
         slots[i] = slot;
         capbuf[i] = value_clone(*slot);
     }
-    memset(ex, 0, sizeof(*ex));
-    ex->args = args;
-    ex->caps = nc > 0 ? capbuf : NULL;
     int (*fn)(SjitExec *) = (int (*)(SjitExec *))s->code;
     int rc = fn(ex);
-    for (int i = 0; i < nc; i++) {
-        if (s->caps[i].written && slots[i]) {
-            value_drop(slots[i]);
-            *slots[i] = capbuf[i];
-            memset(&capbuf[i], 0, sizeof(capbuf[i]));
-            capbuf[i].type = VAL_NONE;
-        }
-        value_drop(&capbuf[i]);
-    }
+    error_guard_pop(&g);
+    run_spec_finish(s, capbuf, slots, nc, 1);
     if (rc == 0) {
         g_native++;
         return 1;
@@ -673,7 +743,8 @@ static int run_spec(SjitSpec *s, const BloomValue *args, Env *lookup_env,
     g_errors++;
     return -1;
 cap_fail:
-    for (int i = 0; i < nc; i++) value_drop(&capbuf[i]);
+    error_guard_pop(&g);
+    run_spec_finish(s, capbuf, slots, nc, 0);
     return 0;
 }
 

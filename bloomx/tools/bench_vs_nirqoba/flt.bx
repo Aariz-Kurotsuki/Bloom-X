@@ -1,0 +1,8 @@
+letx n: 100000000
+letx sum: 0.0
+letx i: 0
+cycle while i <| n: [
+    sum = sum + 1.0 / num.float(i + 1)
+    i = i + 1
+]
+write(str.from(num.int(sum * 1000000.0)) + "\n")

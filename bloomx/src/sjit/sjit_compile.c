@@ -35,9 +35,10 @@ enum {
     IR_REPEAT, IR_SPLIT, IR_JOIN,
     IR_LIST_NEW, IR_LIST_SET, IR_LIST_GET, IR_LIST_WRITE, IR_STR_GET,
     IR_LIST_PUSH, IR_LIST_POP, IR_LIST_SORT, IR_LIST_FIRST, IR_LIST_LAST,
-    IR_LIST_SLICE,
+    IR_LIST_SLICE, IR_LIST_MERGE,
+    IR_STR_BYTES, IR_STR_CHAR,
     IR_MAP_NEW, IR_MAP_TMPL, IR_MAP_SET, IR_MAP_GET, IR_MAP_HAS, IR_MAP_DEL,
-    IR_MAP_KEYS, IR_MAP_VALS,
+    IR_MAP_KEYS, IR_MAP_VALS, IR_MAP_MERGE,
     IR_RET, IR_RET_NONE, IR_LABEL, IR_JMP, IR_JZ
 };
 
@@ -1231,6 +1232,38 @@ static int comp_call(Ctx *c, ASTNode *n) {
         emit(c, IR_JOIN, a, b, t, 0, 0, n->line, n->col);
         return t;
     }
+    /* P4: str.bytes(s) -> int byte length (BxStrHdr.len, like OP_STR_BYTES);
+       a non-string argument declines so the VM raises its exact error. */
+    if (!strcmp(name, "str.bytes") && argc == 1) {
+        int a = comp_expr(c, n->children[0]);
+        if (a < 0) return -1;
+        if (c->vregs[a].type != VAL_STR) { c->fail = 1; return -1; }
+        if (c->vregs[a].is_const) {
+            long long bytes = (long long)bx_str_byte_len(const_str(c, a));
+            return make_const(c, VAL_INT, (uint64_t)bytes, n->line, n->col);
+        }
+        int t = new_temp(c, VAL_INT);
+        if (t < 0) return -1;
+        if (emit(c, IR_STR_BYTES, a, 0, t, 0, 0, n->line, n->col) < 0) return -1;
+        return t;
+    }
+    /* P4: str.char(s, i) -> one UTF-8 code point (negative index counts
+       from the end).  Non-string s or non-int i declines so the VM raises
+       its exact argument errors; the runtime helper raises the range error
+       with the VM's "str.char() index out of range" text. */
+    if (!strcmp(name, "str.char") && argc == 2) {
+        int a = comp_expr(c, n->children[0]);
+        if (a < 0) return -1;
+        int b = comp_expr(c, n->children[1]);
+        if (b < 0) return -1;
+        if (c->vregs[a].type != VAL_STR || c->vregs[b].type != VAL_INT) {
+            c->fail = 1; return -1;
+        }
+        int t = new_temp(c, VAL_STR);
+        if (t < 0) return -1;
+        if (emit(c, IR_STR_CHAR, a, b, t, 0, 0, n->line, n->col) < 0) return -1;
+        return t;
+    }
     if (!strcmp(name, "str.replace") && argc == 3) {
         int a = comp_expr(c, n->children[0]);
         if (a < 0) return -1;
@@ -1276,6 +1309,27 @@ static int comp_call(Ctx *c, ASTNode *n) {
         if (t < 0) return -1;
         c->vregs[t].elem = c->vregs[a].elem;
         emit(c, IR_LIST_SLICE, a, b, t, 0, (uint64_t)d, n->line, n->col);
+        return t;
+    }
+    /* P4-4: list.merge(a, b) -> new list, a's items then b's items (cloned).
+       Both arguments must be typed lists with the same (or both unset,
+       unlocked = known-empty) element type; anything else declines so the
+       VM raises its own error or handles the mixed/untyped case. */
+    if (!strcmp(name, "list.merge") && argc == 2) {
+        int a = comp_expr(c, n->children[0]);
+        if (a < 0) return -1;
+        int b = comp_expr(c, n->children[1]);
+        if (b < 0) return -1;
+        VReg *va = &c->vregs[a], *vb = &c->vregs[b];
+        if (va->type != VAL_LIST || vb->type != VAL_LIST) { c->fail = 1; return -1; }
+        if (va->elem != vb->elem) { c->fail = 1; return -1; }
+        if (va->elem == ELEM_UNSET && (va->elem_locked || vb->elem_locked)) {
+            c->fail = 1; return -1;
+        }
+        int t = new_temp(c, VAL_LIST);
+        if (t < 0) return -1;
+        c->vregs[t].elem = va->elem;
+        if (emit(c, IR_LIST_MERGE, a, b, t, 0, 0, n->line, n->col) < 0) return -1;
         return t;
     }
     if (!strcmp(name, "list.push") && argc == 2) {
@@ -1383,6 +1437,36 @@ static int comp_call(Ctx *c, ASTNode *n) {
         else
             map_key_untrack(&c->vregs[lv]);
         return make_const(c, VAL_NONE, 0, n->line, n->col);
+    }
+    /* P4-4: map.merge(a, b) -> new map, a's entries then b's (b wins on a
+       key conflict and moves the key to the end, as in OP_MAP_MERGE).  Both
+       arguments must be maps with the same element type (both unset only
+       when unlocked = known-empty); otherwise decline.  Key tracking needs
+       both inputs tracked; the result's keys are the union (a's then b's). */
+    if (!strcmp(name, "map.merge") && argc == 2) {
+        int a = comp_expr(c, n->children[0]);
+        if (a < 0) return -1;
+        int b = comp_expr(c, n->children[1]);
+        if (b < 0) return -1;
+        VReg *va = &c->vregs[a], *vb = &c->vregs[b];
+        if (va->type != VAL_MAP || vb->type != VAL_MAP) { c->fail = 1; return -1; }
+        if (va->elem != vb->elem) { c->fail = 1; return -1; }
+        if (va->elem == ELEM_UNSET && (va->elem_locked || vb->elem_locked)) {
+            c->fail = 1; return -1;
+        }
+        int t = new_temp(c, VAL_MAP);
+        if (t < 0) return -1;
+        c->vregs[t].elem = va->elem;
+        if (va->map_tracked && vb->map_tracked) {
+            c->vregs[t].map_tracked = 1;
+            c->vregs[t].map_nkeys = 0;
+            for (int i = 0; i < va->map_nkeys; i++)
+                map_key_add(&c->vregs[t], va->map_keys[i]);
+            for (int i = 0; i < vb->map_nkeys; i++)
+                map_key_add(&c->vregs[t], vb->map_keys[i]);
+        }
+        if (emit(c, IR_MAP_MERGE, a, b, t, 0, 0, n->line, n->col) < 0) return -1;
+        return t;
     }
     /* ── Stage 5a/5b: call to a known function (inlined) ──
        A caller local named like the callee is a function value held in a
@@ -2351,12 +2435,19 @@ static void compute_intervals(Ctx *c) {
             case IR_LIST_NEW: case IR_LIST_POP:
                 if (in->c >= 0 && i < c->vregs[in->c].def) c->vregs[in->c].def = i;
                 break;
-            case IR_LIST_SET: case IR_LIST_GET: case IR_STR_GET:
+            case IR_STR_BYTES:
+                if (in->a >= 0 && i > c->vregs[in->a].last_use)
+                    c->vregs[in->a].last_use = i;
+                if (in->c >= 0 && i < c->vregs[in->c].def)
+                    c->vregs[in->c].def = i;
+                break;
+            case IR_LIST_SET: case IR_LIST_GET: case IR_STR_GET: case IR_STR_CHAR:
                 if (in->a >= 0 && i > c->vregs[in->a].last_use)
                     c->vregs[in->a].last_use = i;
                 if (in->b >= 0 && i > c->vregs[in->b].last_use)
                     c->vregs[in->b].last_use = i;
-                if ((in->op == IR_LIST_GET || in->op == IR_STR_GET) &&
+                if ((in->op == IR_LIST_GET || in->op == IR_STR_GET ||
+                     in->op == IR_STR_CHAR) &&
                     in->c >= 0 && i < c->vregs[in->c].def)
                     c->vregs[in->c].def = i;
                 break;
@@ -2366,6 +2457,14 @@ static void compute_intervals(Ctx *c) {
                 if (in->op == IR_LIST_WRITE && in->c >= 0 &&
                     i > c->vregs[in->c].last_use)
                     c->vregs[in->c].last_use = i;
+                break;
+            case IR_LIST_MERGE: case IR_MAP_MERGE:
+                if (in->a >= 0 && i > c->vregs[in->a].last_use)
+                    c->vregs[in->a].last_use = i;
+                if (in->b >= 0 && i > c->vregs[in->b].last_use)
+                    c->vregs[in->b].last_use = i;
+                if (in->c >= 0 && i < c->vregs[in->c].def)
+                    c->vregs[in->c].def = i;
                 break;
             case IR_LIST_FIRST: case IR_LIST_LAST:
                 if (in->a >= 0 && i > c->vregs[in->a].last_use)
@@ -2436,10 +2535,14 @@ static int alloc_registers(Ctx *c) {
         VReg *vr = &c->vregs[v];
         if (is_box_type(vr->type)) {
             vr->loc = LOC_BOX;
-        } else if (vr->type == VAL_STR && !vr->is_local) {
-            /* Owned string temps stay in their own zero-initialised slot:
-               register reuse would make the error epilogue's cleanup of
-               not-yet-defined temps alias a live value. */
+        } else if (vr->type == VAL_STR || vr->is_cap) {
+            /* Owned string locals and temps, and every capture cell (scalar
+               captures included), stay in their own zero-initialised frame
+               slot.  Temps: register reuse would make the error epilogue's
+               cleanup of not-yet-defined temps alias a live value.  Locals /
+               captures: the U1b abort settle walks the dead frame by offset
+               after a helper longjmp (registers are restored by longjmp), so
+               their cells must live in memory. */
             vr->loc = LOC_SLOT;
         } else {
             order[n++] = v;
@@ -2694,6 +2797,16 @@ static int cg_compile(Ctx *c, SjitSpec *out) {
         else if (vr->loc == LOC_BOX) vr->off = NEXT_BOX();
     }
     if (cursor > SJIT_MAX_FRAME) return 0;
+    /* U1b: count owned frame cells (same predicate as the descriptor build
+       below); a body with more cells than run_spec's abort snapshot array
+       declines to the VM. */
+    int ns_owned = 0;
+    for (int v = 0; v < c->vcount; v++) {
+        const VReg *vr = &c->vregs[v];
+        if (vr->is_const) continue;
+        if (vr->loc == LOC_BOX || vr->type == VAL_STR || vr->is_cap) ns_owned++;
+    }
+    if (ns_owned > SJIT_MAX_ABORT_SLOTS) { sjit_asm_free(&as); return 0; }
     int frame = (cursor + 15) & ~15;
     frame += 8;                     /* rsp must be 0 mod 16 at a call */
     g.frame_size = frame;
@@ -2723,6 +2836,10 @@ static int cg_compile(Ctx *c, SjitSpec *out) {
         sjit_asm_sub_rr(&as, JIT_RSP, JIT_RAX);
     }
     sjit_asm_store(&as, JIT_RBP, -1, 0, g.ex_off, JIT_RDI);
+    /* U1b: record the frame base for the run_spec abort settle (RDI still
+       holds ex). */
+    sjit_asm_store(&as, JIT_RDI, -1, 0, (int)offsetof(SjitExec, frame_base),
+                   JIT_RBP);
 
     /* Shared scratch BloomValue for list/map helpers that return a value. */
     clear_box_off(&g, g.scratch_off);
@@ -3231,6 +3348,25 @@ static int cg_compile(Ctx *c, SjitSpec *out) {
                 cg_take_scratch(&g, in->c);
                 break;
             }
+            case IR_STR_BYTES: {
+                load_v(&g, in->a, JIT_RDI);
+                sjit_asm_call_abs(&as, (void *)sjit_rt_str_bytes);
+                store_v(&g, in->c, JIT_RAX);
+                release_temp(&g, in->a);
+                break;
+            }
+            case IR_STR_CHAR: {
+                load_v(&g, in->a, JIT_RDI);
+                load_v(&g, in->b, JIT_RSI);
+                sjit_asm_lea(&as, JIT_RDX, JIT_RBP, g.scratch_off);
+                load_ex(&g, JIT_RCX);
+                sjit_asm_call_abs(&as, (void *)sjit_rt_str_char);
+                cg_check_rc(&g, in);
+                cg_take_scratch(&g, in->c);
+                release_temp(&g, in->a);
+                release_temp(&g, in->b);
+                break;
+            }
             case IR_LIST_WRITE: {
                 VReg *vv = &c->vregs[in->c];
                 lea_box(&g, in->a, JIT_RDI);
@@ -3295,6 +3431,19 @@ static int cg_compile(Ctx *c, SjitSpec *out) {
                 release_temp(&g, in->a);
                 release_temp(&g, in->b);
                 release_temp(&g, d);
+                break;
+            }
+            case IR_LIST_MERGE: case IR_MAP_MERGE: {
+                lea_box(&g, in->a, JIT_RDI);
+                lea_box(&g, in->b, JIT_RSI);
+                lea_box(&g, in->c, JIT_RDX);
+                load_ex(&g, JIT_RCX);
+                sjit_asm_call_abs(&as, in->op == IR_LIST_MERGE
+                                        ? (void *)sjit_rt_list_merge
+                                        : (void *)sjit_rt_map_merge);
+                cg_check_rc(&g, in);
+                release_temp(&g, in->a);
+                release_temp(&g, in->b);
                 break;
             }
             case IR_MAP_NEW:
@@ -3495,6 +3644,33 @@ static int cg_compile(Ctx *c, SjitSpec *out) {
     void *entry = jitbuf_finalize(buf);
     sjit_asm_free(&as);
     if (!entry) { jitbuf_free(buf); return 0; }
+
+    /* U1b: build the slot descriptor for abort cleanup.  Every owned cell
+       of the frame that can hold a heap reference (boxes, owned strings) is
+       listed, plus scalar capture cells so their last value can be exported.
+       Offsets were fixed by the frame layout above. */
+    SjitSlot *ds = NULL;
+    if (ns_owned > 0) {
+        ds = (SjitSlot *)malloc((size_t)ns_owned * sizeof(SjitSlot));
+        if (!ds) { jitbuf_free(buf); return 0; }
+        int si = 0;
+        for (int v = 0; v < c->vcount; v++) {
+            const VReg *vr = &c->vregs[v];
+            if (vr->is_const) continue;
+            uint8_t kind;
+            if (vr->loc == LOC_BOX) kind = SJIT_SLOT_BOX;
+            else if (vr->type == VAL_STR) kind = SJIT_SLOT_STR;
+            else if (vr->is_cap) kind = SJIT_SLOT_SCALAR;
+            else continue;
+            ds[si].off = vr->off;
+            ds[si].cap = (int16_t)(vr->is_cap ? vr->cap_idx : -1);
+            ds[si].kind = kind;
+            ds[si].type = vr->type;
+            si++;
+        }
+        out->slot_count = si;
+        out->slots = ds;
+    }
 
     out->code = entry;
     out->buf = buf;

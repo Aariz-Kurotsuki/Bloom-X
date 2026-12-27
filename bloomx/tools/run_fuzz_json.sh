@@ -4,17 +4,17 @@
 # Usage:
 #   tools/run_fuzz_json.sh [seconds] [corpus_dir]
 # Env:
-#   FUZZ_BIN    output binary path (default: /tmp/bloomx/bloomx_fuzz_json)
-#   FUZZ_CORPUS corpus directory (default: /tmp/bloomx/bloomx_fuzz_json_corpus)
+#   FUZZ_BIN    output binary path (default: /tmp/opencode/bloomx_fuzz_json)
+#   FUZZ_CORPUS corpus directory (default: /tmp/opencode/bloomx_fuzz_json_corpus)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
 SECONDS_TO_RUN="${1:-${FUZZ_SECONDS:-60}}"
-OUT="${FUZZ_BIN:-/tmp/bloomx/bloomx_fuzz_json}"
-CORPUS="${2:-${FUZZ_CORPUS:-/tmp/bloomx/bloomx_fuzz_json_corpus}}"
-ARTIFACT_DIR="${FUZZ_ARTIFACTS:-/tmp/bloomx/bloomx_fuzz_json_artifacts}"
+OUT="${FUZZ_BIN:-/tmp/opencode/bloomx_fuzz_json}"
+CORPUS="${2:-${FUZZ_CORPUS:-/tmp/opencode/bloomx_fuzz_json_corpus}}"
+ARTIFACT_DIR="${FUZZ_ARTIFACTS:-/tmp/opencode/bloomx_fuzz_json_artifacts}"
 
 mkdir -p "$CORPUS" "$ARTIFACT_DIR"
 # Seed with small valid/invalid JSON samples.

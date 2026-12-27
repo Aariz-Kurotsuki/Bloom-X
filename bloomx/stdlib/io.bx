@@ -2,10 +2,17 @@
 // Built-in: write(x), read(prompt), io.read_file, io.write_file, io.append_file, io.exists, io.time
 
 // read_lines(path) - read file and return list of lines
+// A trailing newline ends the last line and does not create an extra empty
+// line; an empty file has no lines.
 func read_lines(path: str) -> list: [
     letx content: io.read_file(path)
+    if str.len(content) == 0: [ <~ /[] ]
     // Note: str.split is built-in primary function
-    <~ str.split(content, "\n")
+    letx lines: str.split(content, "\n")
+    if str.ends_with(content, "\n"): [
+        <~ list.slice(lines, 0, list.len(lines) - 1)
+    ]
+    <~ lines
 ]
 
 // read_int(prompt) - read integer from user

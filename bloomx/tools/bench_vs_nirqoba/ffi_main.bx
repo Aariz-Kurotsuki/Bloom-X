@@ -1,0 +1,11 @@
+foreign "/tmp/bench/libbxffi.so": [
+    func ffi_step(a: int64, b: int64) -> int64
+]
+letx n: 10000000
+letx h: 123456789
+letx i: 0
+cycle while i <| n: [
+    h = ffi_step(h, i)
+    i = i + 1
+]
+write(str.from(h) + "\n")

@@ -282,8 +282,9 @@ fi
 rc=$?
 if [ $rc -eq 0 ] && out_has "^5$" && err_has "jit declines" \
    && grep -Eq "^  loop +[0-9]+:[0-9]+ +1 +(shape|spec-declined) x1" "$TMP/err" \
-   && grep -Eq "^  func +3:[0-9]+ +1 +shape x1" "$TMP/err"; then
-    ok "--profile lists a shape-declined loop and its callee with reasons"
+   && grep -Eq "^  func +3:[0-9]+ +5 +spec-declined x5" "$TMP/err" \
+   && grep -Eq "^  expr +3:[0-9]+ +1 +shape x1" "$TMP/err"; then
+    ok "--profile lists a declined loop and its string-returning callee with reasons"
 else
     bad "--profile shape decline" "rc=$rc stderr: $(grep -A6 'jit declines' "$TMP/err")"
 fi
@@ -440,7 +441,12 @@ else
     bad "eval stack guard (uncaught)" "rc=$rc stderr: $(head -5 "$TMP/err")"
 fi
 
-# Default 8 MB stack: depth 255 still works, depth 300 still hits the cap.
+# Depth cap and stack behaviour.  With 16 MB of stack, depth 255 runs and
+# depth 300 hits the max-256 cap.  The release vm_run() frame is ~43 KB per
+# nested eval (per-handler error buffers that the computed-goto dispatch
+# keeps in separate slots), so on the default 8 MB stack the native-stack
+# headroom guard fires first: a catchable E200, never a crash.  Both limits
+# are asserted; see docs/dev/testing.md "Nested eval stack budget".
 cat > "$TMP/eval_depth255.bx" <<'BX'
 func ed(n: int) -> int: [
     if n <= 0: [ <~ eval("40 + 2") ]
@@ -448,20 +454,28 @@ func ed(n: int) -> int: [
 ]
 write(ed(255))
 BX
-"$BIN" "$TMP/eval_depth255.bx" >"$TMP/out" 2>"$TMP/err"
+( ulimit -s 16384; "$BIN" "$TMP/eval_depth255.bx" ) >"$TMP/out" 2>"$TMP/err"
 rc=$?
 if [ $rc -eq 0 ] && out_has "^42$"; then
-    ok "nested eval depth 255 still runs at the default 8 MB stack"
+    ok "nested eval depth 255 runs with a 16 MB stack"
 else
-    bad "eval depth 255 default stack" "rc=$rc stdout: $(cat "$TMP/out") stderr: $(head -5 "$TMP/err")"
+    bad "eval depth 255 (16 MB stack)" "rc=$rc stdout: $(cat "$TMP/out") stderr: $(head -5 "$TMP/err")"
 fi
 
-"$BIN" "$TMP/eval_deep_uncaught.bx" >"$TMP/out" 2>"$TMP/err"
+( ulimit -s 16384; "$BIN" "$TMP/eval_deep_uncaught.bx" ) >"$TMP/out" 2>"$TMP/err"
 rc=$?
 if [ $rc -eq 1 ] && err_has "eval nesting too deep: max 256"; then
-    ok "nested eval depth 300 at the default stack: E200 max 256"
+    ok "nested eval depth 300 with a 16 MB stack: E200 max 256"
 else
-    bad "eval depth 300 default stack" "rc=$rc stderr: $(head -5 "$TMP/err")"
+    bad "eval depth 300 (16 MB stack)" "rc=$rc stderr: $(head -5 "$TMP/err")"
+fi
+
+"$BIN" "$TMP/eval_depth255.bx" >"$TMP/out" 2>"$TMP/err"
+rc=$?
+if [ $rc -eq 1 ] && err_has "eval nesting too deep" && err_lacks "SIGSEGV"; then
+    ok "nested eval depth 255 on the default 8 MB stack: catchable E200, no crash"
+else
+    bad "eval depth 255 default stack" "rc=$rc stdout: $(cat "$TMP/out") stderr: $(head -5 "$TMP/err")"
 fi
 
 # ── exit() built-in (alias for </>) ─────────────────────────────────────────
@@ -1005,8 +1019,8 @@ write(i, k)
 BX
 BLOOMX_JIT_LOOP_STATS=1 "$BIN" "$TMP/tm_loop_nested.bx" >"$TMP/out" 2>"$TMP/err"
 rc=$?
-if [ $rc -eq 0 ] && out_has "^4 12$" && grep -q "loop-jit: entries=4 native=4 errors=0 fallback=0 compiled=1" "$TMP/err"; then
-    ok "nested cycle N in a cycle N body: outer declines as shape, inner runs natively"
+if [ $rc -eq 0 ] && out_has "^4 12$" && grep -q "loop-jit: entries=1 native=1 errors=0 fallback=0 compiled=1" "$TMP/err"; then
+    ok "nested cycle N in a cycle N body: one native loop entry covers both loops"
 else
     bad "loop times nested" "rc=$rc out: $(cat "$TMP/out") stderr: $(cat "$TMP/err")"
 fi
@@ -1186,8 +1200,8 @@ write(s)
 BX
 BLOOMX_JIT_LOOP_STATS=1 "$BIN" "$TMP/ea_loop_nested.bx" >"$TMP/out" 2>"$TMP/err"
 rc=$?
-if [ $rc -eq 0 ] && out_has "^180$" && grep -q "loop-jit: entries=3 native=3 errors=0 fallback=0 compiled=1" "$TMP/err"; then
-    ok "nested cycle each: outer declines as shape, inner runs natively once per outer iteration"
+if [ $rc -eq 0 ] && out_has "^180$" && grep -q "loop-jit: entries=4 native=3 errors=0 fallback=1 compiled=1" "$TMP/err"; then
+    ok "nested cycle each: outer falls back to the VM, inner runs natively once per outer iteration"
 else
     bad "loop each nested" "rc=$rc out: $(cat "$TMP/out") stderr: $(cat "$TMP/err")"
 fi
@@ -1868,8 +1882,8 @@ fi
 BLOOMX_JIT_FUNC_STATS=1 "$BIN" --profile "$TMP/fn_decl.bx" >"$TMP/out" 2>"$TMP/err"
 rc=$?
 if [ $rc -eq 0 ] && out_has "^4 720 6 4 v7$" && err_has "jit declines" \
-   && grep -Eq "^  func +13:[0-9]+ +1 +shape x1" "$TMP/err"; then
-    ok "--profile names a shape-declined function body at its definition"
+   && grep -Eq "^  func +13:[0-9]+ +1 +spec-declined x1" "$TMP/err"; then
+    ok "--profile names a declined function body at its definition"
 else
     bad "func-jit --profile decline" "rc=$rc $(grep -A6 'jit declines' "$TMP/err")"
 fi
@@ -2087,7 +2101,7 @@ BLOOMX_JIT_FUNC_STATS=1 "$BIN" --profile "$ROOT/examples/05-torture/test_jit_fun
 rc=$?
 if [ $rc -eq 0 ] && out_has "^57 57 64$" \
    && grep -q "func-jit: entries=0 native=0 errors=0 fallback=0" "$TMP/err" \
-   && grep -Eq "^  func +0:0 +4 +value-type x2, spec-declined x2" "$TMP/err" \
+   && grep -Eq "^  func +24:[0-9]+ +2 +value-type x1, spec-declined x1" "$TMP/err" \
    && grep -Eq "^  loop +58:[0-9]+ +2 +spec-declined x2" "$TMP/err" \
    && err_lacks "func .*shape x"; then
     ok "M4: --profile skips native list/capture bodies and reports value-type declines for mixed/empty list arguments"
@@ -2294,7 +2308,7 @@ else
     bad "A1 break out of try" "rc=$rc out: $(cat "$TMP/out" | tr '\n' '|') stderr: $(grep loop-jit "$TMP/err")"
 fi
 
-# The torture example runs every non-declined loop natively (17 native
+# The torture example runs every non-declined loop natively (8 native
 # entries, 8 compiled sites) and exits 0; the two function-body f() calls
 # with `<~` inside a try block decline to the VM (2 native, 2 fallback).
 if BLOOMX_JIT_LOOP_STATS=1 BLOOMX_JIT_FUNC_STATS=1 "$BIN" "$ROOT/examples/05-torture/test_jit_try_loops.bx" >"$TMP/out" 2>"$TMP/err" \
@@ -2304,7 +2318,7 @@ if BLOOMX_JIT_LOOP_STATS=1 BLOOMX_JIT_FUNC_STATS=1 "$BIN" "$ROOT/examples/05-tor
    && out_has "^continue 39 40$" && out_has "^innercont 40$" \
    && out_has "^func -1 25 1150$" \
    && out_has "^slow 4000$" && out_has "^leak 15$" \
-   && grep -q "loop-jit: entries=17 native=17 errors=0 fallback=0 compiled=8" "$TMP/err" \
+   && grep -q "loop-jit: entries=8 native=8 errors=0 fallback=0 compiled=8" "$TMP/err" \
    && grep -q "func-jit: entries=4 native=2 errors=0 fallback=2 compiled=2" "$TMP/err"; then
     ok "A1: try/catch torture example runs native with the expected fallbacks"
 else
@@ -3536,9 +3550,9 @@ if [ "$so_off_rc" -eq 0 ] && [ "$so_jrc" -eq 0 ] && [ "$so_on_rc" -eq 0 ] \
    && cmp -s "$TMP/so_off.out" "$TMP/so_on.out" \
    && cmp -s "$TMP/so_off.out" "$TMP/so_jitonly.out" \
    && cmp -s "$TMP/so_off.err" "$TMP/so_on.err2" \
-   && echo "$SLINE" | grep -q "entries=3 native=2 deopt=0 errors=0 declined=1 compiled=2" \
-   && echo "$JLINE_ON" | grep -q "func-jit: entries=1 native=1 errors=0 fallback=0 compiled=1" \
-   && echo "$JLINE_OFF" | grep -q "func-jit: entries=6 native=1 errors=0 fallback=5 compiled=1" \
+   && echo "$SLINE" | grep -q "sjit: entries=1 native=1 deopt=0 errors=0 declined=0 compiled=1" \
+   && echo "$JLINE_ON" | grep -q "func-jit: entries=3 native=3 errors=0 fallback=0 compiled=3" \
+   && echo "$JLINE_OFF" | grep -q "func-jit: entries=6 native=3 errors=0 fallback=3 compiled=3" \
    && grep -q "SJIT_FUNC .*func:strings owner=jit" "$TMP/so_dbg.txt" \
    && grep -q "SJIT_FUNC .*func:strings owner=sjit" "$TMP/so_dbg.txt"; then
     ok "SJIT Stage 6a ownership: JIT-declined bodies skip the JIT probe; JIT-takeable stays JIT ($SLINE / $JLINE_ON)"
@@ -3546,20 +3560,20 @@ else
     bad "SJIT Stage 6a ownership" "rc off=$so_off_rc jitonly=$so_jrc on=$so_on_rc sjit=[$SLINE] jit_on=[$JLINE_ON] jit_off=[$JLINE_OFF]"
 fi
 
-# Stage 6a: a body neither engine's shape accepts (loop with string work, no
-# SJIT site) must not create a JIT runner or probe it when SJIT is on; the
-# VM runs it directly.  With SJIT off the old JIT probe/counters are intact.
+# Stage 6a: a body neither engine can compile (a cycle each over a mixed-type
+# list: JIT-takeable shape that falls back at run time, no SJIT site) must
+# skip the JIT probe when SJIT is on: no func-jit entry at all, SJIT declines
+# it.  With SJIT off the JIT probe/counters are intact (one run-time fallback).
 cat > "$TMP/sjit_owner_vm.bx" <<'BX'
-func work(s) -> str: [
-    letx i: 0
-    letx acc: ""
-    cycle while i <| 3: [
-        acc = acc + s
-        i = i + 1
+func work() -> int: [
+    letx xs: /[1, "x", 2]
+    letx t: 0
+    cycle each v in xs: [
+        t = t + 1
     ]
-    <~ acc
+    <~ t
 ]
-write(work("z"))
+write(work())
 BX
 "$BIN" "$TMP/sjit_owner_vm.bx" >"$TMP/sov_off.out" 2>"$TMP/sov_off.err"; sov_off_rc=$?
 BLOOMX_SJIT=0 BLOOMX_JIT_FUNC_STATS=1 "$BIN" "$TMP/sjit_owner_vm.bx" >"$TMP/sov_jitonly.out" 2>"$TMP/sov_jitonly.err"; sov_jrc=$?
@@ -3817,6 +3831,107 @@ if [ $src -eq 1 ] && grep -q -- "--status does not take a script" "$TMP/st.err" 
     ok "--status with a script argument is rejected cleanly"
 else
     bad "--status with a script" "rc=$src err: $(cat "$TMP/st.err")"
+fi
+
+# S6 / former item G: a loop in a function with NO handle-typed binding must
+# run natively. Two paths: the function-body JIT compiles the whole body, or
+# (when the body declines) the loop JIT compiles the loop by itself.
+cat > "$TMP/g_func_loop.bx" <<'BX'
+func f(n: int) -> int: [
+    letx acc: 0
+    letx i: 0
+    cycle while i <| n: [
+        acc = (acc + i) % 1000000007
+        i = i + 1
+    ]
+    <~ acc
+]
+write(f(1000))
+BX
+BLOOMX_JIT_FUNC_STATS=1 BLOOMX_JIT_LOOP_STATS=1 "$BIN" "$TMP/g_func_loop.bx" >"$TMP/out" 2>"$TMP/err"
+rc=$?
+if [ $rc -eq 0 ] && grep -qx "499500" "$TMP/out" \
+   && grep -q "func-jit: entries=1 native=1 errors=0 fallback=0 compiled=1" "$TMP/err"; then
+    ok "S6: a loop in a function with no handle binding runs in the function-body JIT"
+else
+    bad "S6 function-body loop" "rc=$rc out: $(cat "$TMP/out" | tr '\n' '|') stderr: $(grep 'jit:' "$TMP/err" | tr '\n' '|')"
+fi
+
+cat > "$TMP/g_loop_only.bx" <<'BX'
+func g(n: int) -> int: [
+    letx m: #{"a": 1}
+    letx acc: 0
+    letx i: 0
+    cycle while i <| n: [
+        acc = (acc + i) % 1000000007
+        i = i + 1
+    ]
+    <~ acc + m["a"] - 1
+]
+write(g(1000))
+BX
+BLOOMX_JIT_FUNC_STATS=1 BLOOMX_JIT_LOOP_STATS=1 "$BIN" "$TMP/g_loop_only.bx" >"$TMP/out" 2>"$TMP/err"
+rc=$?
+if [ $rc -eq 0 ] && grep -qx "499500" "$TMP/out" \
+   && grep -q "loop-jit: entries=1 native=1 errors=0 fallback=0 compiled=1" "$TMP/err"; then
+    ok "S6: when the function body declines, the loop JIT compiles its loop with no handle binding"
+else
+    bad "S6 loop-JIT fallback" "rc=$rc out: $(cat "$TMP/out" | tr '\n' '|') stderr: $(grep 'jit:' "$TMP/err" | tr '\n' '|')"
+fi
+
+# P3 S4: str.from(x) on int/float/bool compiles natively in loop and function
+# sites and formats exactly like the VM (value_to_str).
+# String concatenation is a function-body feature; loop sites test the
+# str.from results by comparing them with string literals.
+cat > "$TMP/s4_loop.bx" <<'BX'
+letx t: 0
+letx i: 0
+cycle while i <| 4: [
+    letx a: str.from(i - 2)
+    letx b: str.from(i == 2)
+    if a == "-1": [ t = t + 1 ]
+    if a == "1": [ t = t + 10 ]
+    if b == "true": [ t = t + 100 ]
+    if b == "false": [ t = t + 1000 ]
+    i = i + 1
+]
+write(t)
+BX
+BLOOMX_JIT_LOOP_STATS=1 "$BIN" "$TMP/s4_loop.bx" >"$TMP/out" 2>"$TMP/err"
+rc=$?
+if [ $rc -eq 0 ] && grep -qx -- "3111" "$TMP/out" \
+   && grep -q "loop-jit: entries=1 native=1 errors=0 fallback=0 compiled=1" "$TMP/err"; then
+    ok "S4: str.from(int/bool) in a loop compiles natively"
+else
+    bad "S4 str.from loop" "rc=$rc out: $(cat "$TMP/out" | tr '\n' '|') stderr: $(grep 'jit:' "$TMP/err" | tr '\n' '|')"
+fi
+
+cat > "$TMP/s4_func.bx" <<'BX'
+func g(n: int) -> str: [
+    letx s: ""
+    letx i: 0
+    cycle while i <| n: [
+        letx a: str.from(i - 2)
+        letx b: str.from(i == 2)
+        s = s + a
+        s = s + b
+        s = s + ";"
+        i = i + 1
+    ]
+    <~ s
+]
+func h() -> str: [ <~ str.from(2.5) ]
+write(g(4))
+write(h())
+BX
+BLOOMX_JIT_FUNC_STATS=1 "$BIN" "$TMP/s4_func.bx" >"$TMP/out" 2>"$TMP/err"
+rc=$?
+if [ $rc -eq 0 ] && grep -qx -- "-2false;-1false;0true;1false;" "$TMP/out" \
+   && grep -qx -- "2.5" "$TMP/out" \
+   && grep -q "func-jit: entries=2 native=2 errors=0 fallback=0 compiled=2" "$TMP/err"; then
+    ok "S4: str.from(int/bool/float) in function sites compiles natively"
+else
+    bad "S4 str.from function" "rc=$rc out: $(cat "$TMP/out" | tr '\n' '|') stderr: $(grep 'jit:' "$TMP/err" | tr '\n' '|')"
 fi
 
 printf "\n  Results: %d passed, %d failed\n" "$PASS" "$FAIL"

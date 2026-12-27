@@ -1,0 +1,18 @@
+import list;
+
+int function main() {
+    var list.List<int> xs = list_new<int>(16);
+    var int i = 0;
+    while (i < 1000000) {
+        list_push<int>(&xs, i);
+        i = i + 1;
+    }
+    var int s = 0;
+    i = 0;
+    while (i < list_len<int>(&xs)) {
+        s = s + list_get<int>(&xs, i);
+        i = i + 1;
+    }
+    print(s);
+    return 0;
+}

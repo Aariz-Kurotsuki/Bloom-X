@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # tools/run_differential.sh — compare two BloomX interpreters on the same scripts.
 #
-# Phase 0 groundwork for the JIT work (bloomx/docs/JIT_PLAN.md): a new or
+# Phase 0 groundwork for the JIT work (docs/archive/jit/JIT_PLAN.md): a new or
 # optimised backend must produce the same observable behaviour as the
 # reference interpreter.  For every script both binaries are run and their
 # exit status, stdout and stderr must match exactly.

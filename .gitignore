@@ -5,12 +5,6 @@ bloomx/bloomx_debug
 *.o
 *.out
 
-# bxaot: build output and committed golden test data
-bloomx/tools/bxaot/bxaot
-!bloomx/tools/bxaot/tests/cases/*.out
-!bloomx/tools/bxaot/tests/local/*.out
-!bloomx/tools/bxaot/tests/traps/*.out
-
 # Test artifacts
 *.tmp
 test_*.txt
@@ -45,6 +39,8 @@ jit_loop_fuzz
 # Generated AppDir (run packaging/appimage/build.sh)
 packaging/appimage/BloomX.AppDir/
 
+# Local workspace binaries present in restored snapshot
+bloomx/jit_loop_fuzz
 
 # bxgfx shim build artifacts
 bloomx/shim/libbxgfx.so
@@ -55,7 +51,13 @@ bloomx/shim/bxgfx_selftest_asan
 # Benchmark build outputs (rebuilt on demand)
 bloomx/benchmarks/.build/
 
-# Embedding library / generated directories
+# bxaot: local tool kept alongside the release tree
+bloomx/tools/bxaot/bxaot
+!bloomx/tools/bxaot/tests/cases/*.out
+!bloomx/tools/bxaot/tests/local/*.out
+!bloomx/tools/bxaot/tests/traps/*.out
+
+# Build/test outputs
 bloomx/build/
 bloomx/libbloomx.a
 bloomx/gmon.out

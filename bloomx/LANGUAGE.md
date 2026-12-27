@@ -1,5 +1,5 @@
 # BloomX Language Reference
-### v1.5.1.0
+### v1.6.2.5
 
 BloomX is a dynamically-typed scripting language that compiles to bytecode and runs on a stack-based VM written in C. Built for speed and clarity on resource-constrained hardware.
 
@@ -1283,6 +1283,38 @@ write(str.fmt("{} changed file(s)", /[list.len(changed)]))
 
 See [proc.*](#proc-linuxposix-only) above for the safety rules (never a shell, run-and-wait only).
 
+### sigil
+
+```
+resonate sigil
+resonate "stdlib/sigil.bx"   // same module, full path form
+```
+
+Pure-BloomX SHA-256, HMAC-SHA256, HKDF-SHA256, HChaCha20, ChaCha20, Poly1305,
+ChaCha20-Poly1305 and XChaCha20-Poly1305 over byte lists (`0..255`).
+
+```
+sigil_sha256(msg)                                  // 32 bytes
+sigil_hmac_sha256(key, msg)                        // 32 bytes
+sigil_hkdf_sha256(salt, ikm, info, length)         // length bytes, or none
+sigil_hchacha20(key, nonce16)                      // 32 bytes, or none
+sigil_chacha20_block(key, counter, nonce12)        // 64 bytes, or none
+sigil_chacha20_xor(key, counter, nonce12, data)    // bytes, or none
+sigil_poly1305(key, msg)                           // 16 bytes, or none
+sigil_poly1305_verify(key, msg, tag)               // bool
+sigil_chacha20_poly1305_seal(key, nonce12, aad, pt) // #{"ciphertext", "tag"} or none
+sigil_chacha20_poly1305_open(key, nonce12, aad, ct, tag) // bytes, or none
+sigil_xchacha20_poly1305_seal(key, nonce24, aad, pt)     // same as seal
+sigil_xchacha20_poly1305_open(key, nonce24, aad, ct, tag) // bytes, or none
+sigil_hex(bytes) / sigil_unhex(text) / sigil_text_bytes(text)
+```
+
+**Security notes.** Pure BloomX with no bitwise operators, so XOR/AND go
+through a 65,536-entry XOR table built at load. It is **not constant-time**
+and **has not been audited** — do not use it to protect real secrets; use a
+vetted native crypto library (or atlas-sigil's C engine) for that. It is also
+slow: every step runs in the interpreter.
+
 ---
 
 ## Modules
@@ -1349,7 +1381,7 @@ resonate "mylib/utils.bx"   // relative to current script
 ### Absolute path
 
 ```
-resonate "/path/to/libs/mylib.bx"
+resonate "/home/kuro/libs/mylib.bx"
 ```
 
 ### Namespaced resonate

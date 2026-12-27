@@ -1,0 +1,66 @@
+// tools/jithandlebench/bench_handle.bx — Gate 3a handle-argument JIT
+// benchmark driver.  Usage: bloomx bench_handle.bx <handle|i32|plain> [n]
+// Prints one line: "bloomx <workload> <n> <seconds> <checksum>"
+//
+//   handle — loop calls use_handle(h) with a token minted before the loop
+//            (the bx_jit_ffi_handle_arg path in the loop JIT)
+//   i32    — same loop calling use_i32(i), same FFI bridge without a handle
+//   plain  — same loop with no foreign call (loop-overhead baseline)
+foreign "./handlebenchlib.so": [
+    func mk_handle(x: int32) -> handle
+    func use_handle(h: handle) -> int32
+    func use_i32(x: int32) -> int32
+]
+
+letx args: sys.args()
+letx wl: "handle"
+letx n: 5000000
+if str.len(args) |> 0: [ wl = args[0] ]
+if str.len(args) |> 1: [ n = num.int(args[1]) ]
+
+func run_handle(n: int) -> int: [
+    letx h: mk_handle(5)
+    letx acc: 0
+    letx i: 0
+    letx t0: time()
+    cycle while i <| n: [
+        acc = (acc + use_handle(h)) % 1000000007
+        i = i + 1
+    ]
+    letx dt: time() - t0
+    write("bloomx", "handle", n, dt, acc)
+    <~ 0
+]
+
+func run_i32(n: int) -> int: [
+    // No handle binding here: this loop compiles natively without one
+    // (function-body JIT declines at the foreign call, loop JIT runs it).
+    letx acc: 0
+    letx i: 0
+    letx t0: time()
+    cycle while i <| n: [
+        acc = (acc + use_i32(i)) % 1000000007
+        i = i + 1
+    ]
+    letx dt: time() - t0
+    write("bloomx", "i32", n, dt, acc)
+    <~ 0
+]
+
+func run_plain(n: int) -> int: [
+    // No handle binding, same as run_i32: the loop compiles natively.
+    letx acc: 0
+    letx i: 0
+    letx t0: time()
+    cycle while i <| n: [
+        acc = (acc + i) % 1000000007
+        i = i + 1
+    ]
+    letx dt: time() - t0
+    write("bloomx", "plain", n, dt, acc)
+    <~ 0
+]
+
+if wl == "handle": [ run_handle(n) ]
+if wl == "i32": [ run_i32(n) ]
+if wl == "plain": [ run_plain(n) ]

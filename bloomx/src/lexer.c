@@ -339,12 +339,23 @@ static Token lex_string(Lexer *l) {
     int line = l->line;
     int col  = l->col;
     /* """...""" may span lines; "..." may not */
-    int triple = (peek(l) == '"' && l->src[l->pos + 2] == '"');
+    volatile int triple = (peek(l) == '"' && l->src[l->pos + 2] == '"');
     adv(l); /* skip opening quote */
     if (triple) { adv(l); adv(l); }
 
-    size_t cap = 64, len = 0;
-    char *buf = (char *)bx_malloc(cap);
+    /* buf grows by bx_realloc, which raises an uncatchable memory-limit
+       longjmp when the budget is exhausted.  Free the partial buffer before
+       unwinding so an aborted parse (e.g. inside an import) leaks nothing. */
+    volatile size_t cap = 64, len = 0;
+    char *volatile buf = NULL;
+    ErrorGuard sg;
+    error_guard_push(&sg);
+    if (setjmp(sg.jmp) != 0) {
+        error_guard_pop(&sg);
+        if (buf) bx_free((void *)buf);
+        error_rethrow();
+    }
+    buf = (char *)bx_malloc(cap);
 
     while (cur(l)) {
         char c = cur(l);
@@ -368,17 +379,17 @@ static Token lex_string(Lexer *l) {
             int n = lex_escape(l, line, col, buf, esc);
             if (len + (size_t)n + 1 > cap) {
                 while (len + (size_t)n + 1 > cap) cap *= 2;
-                buf = (char *)bx_realloc(buf, cap);
+                buf = (char *)bx_realloc((void *)buf, cap);
             }
-            memcpy(buf + len, esc, (size_t)n);
+            memcpy((char *)buf + len, esc, (size_t)n);
             len += (size_t)n;
             continue;
         }
-        if (len + 1 >= cap) { cap *= 2; buf = (char *)bx_realloc(buf, cap); }
-        buf[len++] = c;
+        if (len + 1 >= cap) { cap *= 2; buf = (char *)bx_realloc((void *)buf, cap); }
+        ((char *)buf)[len++] = c;
         adv(l);
     }
-    buf[len] = '\0';
+    ((char *)buf)[len] = '\0';
     if (triple) {
         if (!cur(l)) {
             bx_free(buf);
@@ -395,9 +406,10 @@ static Token lex_string(Lexer *l) {
 
     Token t;
     t.type  = TOKEN_STRING_LIT;
-    t.value = buf;
+    t.value = (char *)buf;
     t.line  = line;
     t.col   = col;
+    error_guard_pop(&sg);   /* t now owns buf */
     return t;
 }
 
@@ -443,9 +455,19 @@ static Token lex_number(Lexer *l) {
 static Token lex_fstring_v2(Lexer *l, int line, int col) {
     adv(l); /* skip the opening " */
 
-    size_t cap = 64, len = 0;
+    /* See lex_string(): buf grows by bx_realloc and must not leak if the
+       memory limit aborts the parse mid-string. */
+    volatile size_t cap = 64, len = 0;
     int closed = 0;
-    char *buf = (char *)bx_malloc(cap);
+    char *volatile buf = NULL;
+    ErrorGuard sg;
+    error_guard_push(&sg);
+    if (setjmp(sg.jmp) != 0) {
+        error_guard_pop(&sg);
+        if (buf) bx_free((void *)buf);
+        error_rethrow();
+    }
+    buf = (char *)bx_malloc(cap);
 
     while (cur(l)) {
         /* check for closing "/> */
@@ -468,17 +490,17 @@ static Token lex_fstring_v2(Lexer *l, int line, int col) {
             int n = lex_escape(l, line, col, buf, esc);
             if (len + (size_t)n + 1 > cap) {
                 while (len + (size_t)n + 1 > cap) cap *= 2;
-                buf = (char *)bx_realloc(buf, cap);
+                buf = (char *)bx_realloc((void *)buf, cap);
             }
-            memcpy(buf + len, esc, (size_t)n);
+            memcpy((char *)buf + len, esc, (size_t)n);
             len += (size_t)n;
             continue;
         }
-        if (len + 1 >= cap) { cap *= 2; buf = (char *)bx_realloc(buf, cap); }
-        buf[len++] = c;
+        if (len + 1 >= cap) { cap *= 2; buf = (char *)bx_realloc((void *)buf, cap); }
+        ((char *)buf)[len++] = c;
         adv(l);
     }
-    buf[len] = '\0';
+    ((char *)buf)[len] = '\0';
     if (!closed) {
         bx_free(buf);
         error_lexer(line, col,
@@ -487,9 +509,10 @@ static Token lex_fstring_v2(Lexer *l, int line, int col) {
 
     Token t;
     t.type  = TOKEN_FSTRING;
-    t.value = buf;
+    t.value = (char *)buf;
     t.line  = line;
     t.col   = col;
+    error_guard_pop(&sg);   /* t now owns buf */
     return t;
 }
 

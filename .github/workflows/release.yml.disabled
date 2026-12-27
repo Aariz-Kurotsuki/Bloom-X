@@ -1,11 +1,3 @@
-# DISABLED (renamed from release.yml) — GitHub Actions only runs *.yml / *.yaml.
-# It stays disabled until the following are verified:
-#   - the Homebrew tap repository and its SSH deploy key / authentication
-#   - a release tag and matching formula URL + checksum
-#   - the Homebrew formula license and packaging files (removed for now)
-# To re-enable, restore the formula/packaging, fix the Homebrew job, and
-# rename this file back to release.yml.
-#
 name: Release
 
 on:

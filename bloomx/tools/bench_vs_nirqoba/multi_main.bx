@@ -1,0 +1,9 @@
+resonate "modlib.bx"
+letx n: 20000000
+letx h: 123456789
+letx i: 0
+cycle while i <| n: [
+    h = mix_step(h, i)
+    i = i + 1
+]
+write(str.from(h) + "\n")

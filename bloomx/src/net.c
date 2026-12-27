@@ -35,6 +35,7 @@
 #endif
 #include "net.h"
 #include "vm.h"      /* g_bx_cur_ctx: per-instance socket table */
+#include "limit.h"    /* g_bx_limit_flag: stop byte of the entered instance (N2/N1) */
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -396,6 +397,7 @@ typedef struct {
     size_t rx_consumed;    /* bytes of rx_frame belonging to the frame already handed out */
     unsigned char *rxbuf;  /* unread user bytes for net.recv */
     size_t rxlen, rxcap;
+    size_t rxoff;          /* read offset of the unread bytes in rxbuf */
     NetPending *pending;   /* unacknowledged frames, in send order */
     int pending_count, pending_cap;
     size_t pending_bytes;
@@ -444,7 +446,7 @@ static BxNetSock g_socks_default[BX_NET_MAX_HANDLES];
 static BxNetSock *net_table(void) {
     if (g_bx_cur_ctx) {
         if (!g_bx_cur_ctx->net_socks)
-            g_bx_cur_ctx->net_socks = calloc(BX_NET_MAX_HANDLES, sizeof(BxNetSock));
+            g_bx_cur_ctx->net_socks = bx_calloc(BX_NET_MAX_HANDLES, sizeof(BxNetSock));
         return (BxNetSock *)g_bx_cur_ctx->net_socks;
     }
     return g_socks_default;
@@ -468,6 +470,28 @@ static double sock_timeout(const BxNetSock *s) {
     return s->timeout > 0.0 ? s->timeout : 0.0;
 }
 
+/* N2: the entered instance's time-budget stop byte is set (watchdog fired).
+   Checked between blocking slices so an over-budget call returns quickly; the
+   VM's post-call limit_check() then raises E901.  One TLS pointer test when
+   no limit is active (CLI / unlimited instances). */
+static int net_stopped(void) {
+    return g_bx_limit_flag != NULL &&
+           __atomic_load_n(g_bx_limit_flag, __ATOMIC_RELAXED) != 0;
+}
+
+/* N2: absolute deadline and per-wait slice for a bounded retry loop.  The
+   whole loop may run for at most (BX_NET_MAX_RETRIES + 1) socket timeouts,
+   even if the peer keeps sending unrelated frames that would otherwise reset
+   the per-pump timeout.  A zero timeout (non-blocking socket) keeps the old
+   "immediate" slice and relies on the retry counter alone. */
+static double net_loop_abs_deadline(double tmo) {
+    return tmo > 0.0 ? now_s() + (double)(BX_NET_MAX_RETRIES + 1) * tmo : 0.0;
+}
+static double net_loop_slice(double now, double tmo, double abs_dl) {
+    double slice = tmo > 0.0 ? now + tmo : now;
+    return (abs_dl > 0.0 && abs_dl < slice) ? abs_dl : slice;
+}
+
 /* handle (1..N) -> slot, or NULL for invalid/free handles */
 static BxNetSock *sock_at(int h) {
     if (h < 1 || h > BX_NET_MAX_HANDLES) return NULL;
@@ -488,22 +512,41 @@ static int set_nonblock(int fd) {
     return fcntl(fd, F_SETFL, fl | O_NONBLOCK);
 }
 
-/* poll wrapper: 1 ready, 0 timeout, -1 error */
+/* N1: clamp a wait to the entered instance's remaining time budget.  Returns
+   `want` unchanged when no time limit is active (CLI / unlimited instance). */
+static double net_wait_cap(double want) {
+    uint64_t rem = bx_limit_remaining_ns();
+    if (rem == BX_LIMIT_NO_DEADLINE) return want;
+    double left = (double)rem / 1e9;
+    return left < want ? left : want;
+}
+
+/* poll wrapper: 1 ready, 0 timeout (or stopped / budget used up), -1 error.
+   N1: every wait is split into <=100 ms slices and each slice is clamped to
+   the entered instance's remaining time budget, so the stop byte and the
+   deadline are observed promptly even inside a long socket timeout. */
 static int wait_fd(int fd, short events, double timeout_s) {
     struct pollfd p;
     p.fd = fd;
     p.events = events;
     p.revents = 0;
-    int ms;
-    if (timeout_s <= 0.0) ms = 0;
-    else if (timeout_s > 3600.0) ms = 3600000;
-    else ms = (int)(timeout_s * 1000.0);
+    if (!(timeout_s > 0.0)) timeout_s = 0.0;
+    double end = now_s() + timeout_s;
     for (;;) {
+        if (net_stopped()) return 0;
+        double remain = end - now_s();
+        if (remain < 0.0) remain = 0.0;
+        double slice = remain < 0.1 ? remain : 0.1;
+        slice = net_wait_cap(slice);
+        int ms = (int)(slice * 1000.0);
+        if (slice > 0.0 && ms == 0) ms = 1;
         int r = poll(&p, 1, ms);
         if (r < 0 && errno == EINTR) continue;
-        if (r == 0) return 0;
+        if (r > 0) return 1;
         if (r < 0) return -1;
-        return 1;
+        if (net_stopped()) return 0;
+        if (net_wait_cap(1.0) <= 0.0) return 0;   /* time budget used up */
+        if (now_s() >= end) return 0;             /* overall timeout */
     }
 }
 
@@ -567,8 +610,8 @@ static int write_all(int fd, const void *buf, size_t n, double deadline,
 /* ── pending (unacknowledged) frames ─────────────────────────────────────── */
 
 static void pending_clear(BxNetSock *s) {
-    for (int i = 0; i < s->pending_count; i++) free(s->pending[i].data);
-    free(s->pending);
+    for (int i = 0; i < s->pending_count; i++) bx_free(s->pending[i].data);
+    bx_free(s->pending);
     s->pending = NULL;
     s->pending_count = 0;
     s->pending_cap = 0;
@@ -580,14 +623,14 @@ static int pending_add(BxNetSock *s, uint32_t tag, unsigned type,
     if (s->pending_bytes + len > BX_NET_MAX_PENDING_BYTES) return 0;
     if (s->pending_count >= s->pending_cap) {
         int nc = s->pending_cap ? s->pending_cap * 2 : 8;
-        NetPending *np = (NetPending *)realloc(s->pending, (size_t)nc * sizeof(NetPending));
+        NetPending *np = (NetPending *)bx_realloc(s->pending, (size_t)nc * sizeof(NetPending));
         if (!np) return 0;
         s->pending = np;
         s->pending_cap = nc;
     }
     unsigned char *copy = NULL;
     if (len > 0) {
-        copy = (unsigned char *)malloc(len);
+        copy = (unsigned char *)bx_malloc(len);
         if (!copy) return 0;
         memcpy(copy, payload, len);
     }
@@ -602,7 +645,7 @@ static int pending_add(BxNetSock *s, uint32_t tag, unsigned type,
 
 static void pending_remove_at(BxNetSock *s, int i) {
     s->pending_bytes -= s->pending[i].len;
-    free(s->pending[i].data);
+    bx_free(s->pending[i].data);
     for (int j = i; j + 1 < s->pending_count; j++)
         s->pending[j] = s->pending[j + 1];
     s->pending_count--;
@@ -717,19 +760,19 @@ static int pending_resend(BxNetSock *s, char *err, size_t cap) {
 
 static void out_clear(BxNetSock *s) {
     for (uint32_t i = 0; i < s->out.count; i++) {
-        if (s->out.pkgs[i].data) free(s->out.pkgs[i].data - BX_NET_PKG_FRAME_HEAD);
+        if (s->out.pkgs[i].data) bx_free(s->out.pkgs[i].data - BX_NET_PKG_FRAME_HEAD);
     }
-    free(s->out.pkgs);
+    bx_free(s->out.pkgs);
     uint32_t keep_next = s->out_tid_next;
     memset(&s->out, 0, sizeof(s->out));
     s->out_tid_next = keep_next;
 }
 
 static void in_clear(BxNetSock *s) {
-    for (uint32_t i = 0; i < s->in.cap; i++) free(s->in.pkgs[i].data);
-    free(s->in.pkgs);
-    free(s->in.list_part_seen);
-    free(s->in.listed_map);
+    for (uint32_t i = 0; i < s->in.cap; i++) bx_free(s->in.pkgs[i].data);
+    bx_free(s->in.pkgs);
+    bx_free(s->in.list_part_seen);
+    bx_free(s->in.listed_map);
     memset(&s->in, 0, sizeof(s->in));
 }
 
@@ -740,8 +783,8 @@ static void sock_free(BxNetSock *s) {
     pending_clear(s);
     out_clear(s);
     in_clear(s);
-    free(s->rx_frame);
-    free(s->rxbuf);
+    bx_free(s->rx_frame);
+    bx_free(s->rxbuf);
     memset(s, 0, sizeof(*s));
     s->state = ST_FREE;
     s->fd = -1;
@@ -792,7 +835,7 @@ static int recv_frame_raw(BxNetSock *s, BxFrame *f, double deadline,
     const size_t maxbuf = BX_NET_MAX_PAYLOAD + BX_NET_HEADER_BYTES;
     if (!s->rx_frame) {
         /* header + payload live in one buffer so a small frame is a single recv() */
-        s->rx_frame = (unsigned char *)malloc(maxbuf);
+        s->rx_frame = (unsigned char *)bx_malloc(maxbuf);
         if (!s->rx_frame) { set_err(err, cap, "out of memory"); return -1; }
     }
     unsigned char *buf = s->rx_frame;
@@ -864,16 +907,26 @@ static int rx_append(BxNetSock *s, const unsigned char *p, size_t n,
                 (unsigned)BX_NET_MAX_RX_BUFFER);
         return 0;
     }
-    if (s->rxlen + n > s->rxcap) {
-        size_t nc = s->rxcap ? s->rxcap : 4096;
-        while (nc < s->rxlen + n) nc *= 2;
-        if (nc > BX_NET_MAX_RX_BUFFER) nc = BX_NET_MAX_RX_BUFFER;
-        unsigned char *nb = (unsigned char *)realloc(s->rxbuf, nc);
-        if (!nb) { set_err(err, cap, "out of memory"); return 0; }
-        s->rxbuf = nb;
-        s->rxcap = nc;
+    /* Unread bytes live at rxbuf[rxoff .. rxoff+rxlen).  Consumed head room
+       is reclaimed by compaction before the buffer is grown, so a stream of
+       small appends does not need a fresh copy of the whole remainder once
+       the read offset has advanced. */
+    if (s->rxoff + s->rxlen + n > s->rxcap) {
+        if (s->rxoff > 0) {
+            if (s->rxlen > 0) memmove(s->rxbuf, s->rxbuf + s->rxoff, s->rxlen);
+            s->rxoff = 0;
+        }
+        if (s->rxlen + n > s->rxcap) {
+            size_t nc = s->rxcap ? s->rxcap : 4096;
+            while (nc < s->rxlen + n) nc *= 2;
+            if (nc > BX_NET_MAX_RX_BUFFER) nc = BX_NET_MAX_RX_BUFFER;
+            unsigned char *nb = (unsigned char *)bx_realloc(s->rxbuf, nc);
+            if (!nb) { set_err(err, cap, "out of memory"); return 0; }
+            s->rxbuf = nb;
+            s->rxcap = nc;
+        }
     }
-    memcpy(s->rxbuf + s->rxlen, p, n);
+    memcpy(s->rxbuf + s->rxoff + s->rxlen, p, n);
     s->rxlen += n;
     return 1;
 }
@@ -941,12 +994,12 @@ static int out_add_package(BxNetSock *s, const unsigned char *data, uint32_t len
     if (s->out.count == s->out.cap) {
         uint32_t nc = s->out.cap ? s->out.cap * 2 : 64;
         if (nc > BX_NET_MAX_PKGS) nc = BX_NET_MAX_PKGS;
-        OutPkg *np = (OutPkg *)realloc(s->out.pkgs, (size_t)nc * sizeof(OutPkg));
+        OutPkg *np = (OutPkg *)bx_realloc(s->out.pkgs, (size_t)nc * sizeof(OutPkg));
         if (!np) { set_err(err, cap, "out of memory"); return 0; }
         s->out.pkgs = np;
         s->out.cap = nc;
     }
-    unsigned char *buf = (unsigned char *)malloc(BX_NET_PKG_FRAME_HEAD + (size_t)len);
+    unsigned char *buf = (unsigned char *)bx_malloc(BX_NET_PKG_FRAME_HEAD + (size_t)len);
     if (!buf) { set_err(err, cap, "out of memory"); return 0; }
     unsigned char *copy = buf + BX_NET_PKG_FRAME_HEAD;
     if (len > 0) memcpy(copy, data, len);
@@ -958,7 +1011,7 @@ static int out_add_package(BxNetSock *s, const unsigned char *data, uint32_t len
     if (!out_send_pkg_owned(s, s->out.tid, pid, copy, len, err, cap)) {
         s->out.count--;
         s->out.bytes -= len;
-        free(buf);
+        bx_free(buf);
         return 0;
     }
     return 1;
@@ -1026,7 +1079,7 @@ static int in_ensure_slot(BxNetSock *s, uint32_t pid) {
     uint32_t nc = s->in.cap ? s->in.cap : 64;
     while (nc <= pid) nc *= 2;
     if (nc > BX_NET_MAX_PKGS) nc = BX_NET_MAX_PKGS;
-    InPkg *np = (InPkg *)realloc(s->in.pkgs, (size_t)nc * sizeof(InPkg));
+    InPkg *np = (InPkg *)bx_realloc(s->in.pkgs, (size_t)nc * sizeof(InPkg));
     if (!np) return 0;
     memset(np + s->in.cap, 0, (size_t)(nc - s->in.cap) * sizeof(InPkg));
     s->in.pkgs = np;
@@ -1127,7 +1180,7 @@ static int in_deliver_ready(BxNetSock *s, char *err, size_t cap) {
         } else {
             if (!rx_append(s, p->data, p->len, err, cap)) return 0;
         }
-        free(p->data);
+        bx_free(p->data);
         p->data = NULL;
         p->len = 0;
         /* present stays 1: the package was received and handed over; the
@@ -1239,7 +1292,7 @@ static int in_on_package(BxNetSock *s, const BxFrame *f, char *err, size_t cap) 
     }
     unsigned char *copy = NULL;
     if (dlen > 0) {
-        copy = (unsigned char *)malloc(dlen);
+        copy = (unsigned char *)bx_malloc(dlen);
         if (!copy) { set_err(err, cap, "out of memory"); return 0; }
         memcpy(copy, data, dlen);
     }
@@ -1349,8 +1402,8 @@ static int in_on_list_part(BxNetSock *s, const BxFrame *f, char *err, size_t cap
     if (in->list_parts == 0) {
         in->list_parts = parts;
         in->list_total = total;
-        in->list_part_seen = (unsigned char *)calloc(parts, 1);
-        if (total > 0) in->listed_map = (unsigned char *)calloc(total, 1);
+        in->list_part_seen = (unsigned char *)bx_calloc(parts, 1);
+        if (total > 0) in->listed_map = (unsigned char *)bx_calloc(total, 1);
         if (!in->list_part_seen || (total > 0 && !in->listed_map)) {
             set_err(err, cap, "out of memory");
             return 0;
@@ -1470,9 +1523,15 @@ static int answer_duplicate(BxNetSock *s, const BxFrame *f, char *err, size_t ca
  * mode 1: file recv — FILE_START / FILE_END are handed to the caller in
  *                     s->uf_* and return 1; DATA is a protocol error
  * mode 2: control   — DATA is ACKed and discarded (flush / close / handshake)
+ * mode 3: drain     — like mode 0, but a FILE_START / FILE_END frame is left
+ *                     unread in the stream and reported as return value 2,
+ *                     so net.recv()'s post-read drain never consumes the
+ *                     start of a file transfer that the next net.recv_file()
+ *                     must see (the peer may start sending it right after
+ *                     the ACK this drain sends).
  *
  * Returns: 1 = caller event, 0 = frame consumed (*progress=1) or timeout
- * (*timedout=1) or EOF (*eof=1), -1 = error in `err`.
+ * (*timedout=1) or EOF (*eof=1), 2 = mode-3 file frame deferred, -1 = error.
  */
 static int pump_once(BxNetSock *s, int mode, double deadline,
                      int *timedout, int *eof, int *progress,
@@ -1485,6 +1544,14 @@ static int pump_once(BxNetSock *s, int mode, double deadline,
         if (ce) { *eof = 1; s->peer_eof = 1; return 0; }
         *timedout = 1;
         return 0;
+    }
+    /* mode 3: leave a file-transfer frame in the stream untouched so the
+       next recv_file() sees it in mode 1.  Its bytes stay in rx_frame /
+       rx_stash because rx_consumed is reset, so recv_frame_raw() re-parses
+       the same frame on the next call. */
+    if (mode == 3 && (f.type == BX_NET_FILE_START || f.type == BX_NET_FILE_END)) {
+        s->rx_consumed = 0;
+        return 2;
     }
     *progress = 1;
 
@@ -1594,7 +1661,7 @@ static int pump_once(BxNetSock *s, int mode, double deadline,
                 return 0;
             }
             if (!send_u32(s, BX_NET_DATA_ACK, f.tag, 0, err, cap)) return -1;
-            if (mode == 0) {
+            if (mode == 0 || mode == 3) {
                 if (!rx_append(s, f.payload, f.length, err, cap)) return -1;
                 return 1;
             }
@@ -1732,8 +1799,16 @@ static int ensure_ready(BxNetSock *s, char *err, size_t cap) {
         return 0;
     }
     int retries = 0;
+    /* N2: one absolute deadline bounds the handshake; unrelated frames no
+       longer reset the retry counter. */
+    double tmo = sock_timeout(s);
+    double abs_dl = net_loop_abs_deadline(tmo);
     for (;;) {
-        double deadline = now_s() + sock_timeout(s);
+        if (net_stopped()) return 0;
+        double now = now_s();
+        if (abs_dl > 0.0 && now >= abs_dl)
+            return force_timeout_close(s, err, cap);
+        double deadline = net_loop_slice(now, tmo, abs_dl);
         int to = 0, ce = 0, prog = 0;
         int r = pump_once(s, 2, deadline, &to, &ce, &prog, err, cap);
         if (r < 0) return 0;
@@ -1742,7 +1817,7 @@ static int ensure_ready(BxNetSock *s, char *err, size_t cap) {
             set_err(err, cap, "peer closed the connection during the handshake");
             return 0;
         }
-        if (prog) { retries = 0; continue; }
+        if (prog) continue;
         if (++retries > BX_NET_MAX_RETRIES)
             return force_timeout_close(s, err, cap);
         if (!pending_resend(s, err, cap)) return 0;
@@ -1945,6 +2020,10 @@ int bx_net_accept(int sock, int *out, char *err, size_t cap) {
     double deadline = now_s() + sock_timeout(s);
     int fd = -1;
     for (;;) {
+        if (net_stopped()) {
+            set_err(err, cap, "net.accept: time budget exhausted");
+            return 0;
+        }
         fd = accept4(s->fd, NULL, NULL, SOCK_CLOEXEC);
         if (fd >= 0) break;
         if (errno == EINTR) continue;
@@ -2015,23 +2094,58 @@ int bx_net_connect(const char *host, int port, int force_size, int *out,
         return 0;
     }
 
-    char portbuf[16];
-    snprintf(portbuf, sizeof(portbuf), "%d", port);
-    struct addrinfo hints, *res = NULL;
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    hints.ai_flags = AI_NUMERICSERV;
-    int gai = getaddrinfo(host, portbuf, &hints, &res);
-    if (gai != 0 || !res) {
-        set_err(err, cap, "net.connect: cannot resolve '%s': %s",
-                host, gai_strerror(gai));
-        return 0;
+    /* N1: numeric hosts (127.0.0.1, ::1, ...) skip the resolver entirely so
+       the whole connect is bounded by the socket timeout and the instance
+       time budget.  Only a hostname goes through getaddrinfo(), a blocking
+       libc call that cannot be interrupted portably: resolving a hostname is
+       therefore not bounded by the time budget, while the socket connect and
+       every wait after it are. */
+    struct sockaddr_storage num_addr;
+    socklen_t num_len = 0;
+    struct sockaddr_in sin4;
+    memset(&sin4, 0, sizeof(sin4));
+    sin4.sin_family = AF_INET;
+    sin4.sin_port = htons((uint16_t)port);
+    if (inet_pton(AF_INET, host, &sin4.sin_addr) == 1) {
+        memcpy(&num_addr, &sin4, sizeof(sin4));
+        num_len = sizeof(sin4);
+    } else {
+        struct sockaddr_in6 sin6;
+        memset(&sin6, 0, sizeof(sin6));
+        sin6.sin6_family = AF_INET6;
+        sin6.sin6_port = htons((uint16_t)port);
+        if (inet_pton(AF_INET6, host, &sin6.sin6_addr) == 1) {
+            memcpy(&num_addr, &sin6, sizeof(sin6));
+            num_len = sizeof(sin6);
+        }
+    }
+    struct addrinfo num_ai, hints, *res = NULL;
+    memset(&num_ai, 0, sizeof(num_ai));
+    if (num_len > 0) {
+        num_ai.ai_family = num_addr.ss_family;
+        num_ai.ai_socktype = SOCK_STREAM;
+        num_ai.ai_addr = (struct sockaddr *)&num_addr;
+        num_ai.ai_addrlen = num_len;
+        res = &num_ai;
+    } else {
+        char portbuf[16];
+        snprintf(portbuf, sizeof(portbuf), "%d", port);
+        memset(&hints, 0, sizeof(hints));
+        hints.ai_family = AF_UNSPEC;
+        hints.ai_socktype = SOCK_STREAM;
+        hints.ai_flags = AI_NUMERICSERV;
+        int gai = getaddrinfo(host, portbuf, &hints, &res);
+        if (gai != 0 || !res) {
+            set_err(err, cap, "net.connect: cannot resolve '%s': %s",
+                    host, gai_strerror(gai));
+            return 0;
+        }
     }
 
     int fd = -1, saved = 0;
     double deadline = now_s() + BX_NET_DEFAULT_TIMEOUT;
     for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+        if (net_stopped()) { saved = ETIMEDOUT; break; }
         int f = socket(ai->ai_family, ai->ai_socktype | SOCK_CLOEXEC, ai->ai_protocol);
         if (f < 0) { saved = errno; continue; }
         if (set_nonblock(f) < 0) { saved = errno; close(f); continue; }
@@ -2055,7 +2169,7 @@ int bx_net_connect(const char *host, int port, int force_size, int *out,
         if (cr != 0 && saved == 0) saved = errno;
         close(f);
     }
-    freeaddrinfo(res);
+    if (res != &num_ai) freeaddrinfo(res);
     if (fd < 0) {
         set_err(err, cap, "net.connect: cannot connect to %s:%d: %s",
                 host, port, strerror(saved ? saved : ECONNREFUSED));
@@ -2185,6 +2299,10 @@ static int net_flush_impl(BxNetSock *s, char *err, size_t cap) {
     if (!ensure_ready(s, err, cap)) return 0;
 
     int retries = 0;
+    /* N2: one absolute deadline bounds each drain loop; the retry counter is
+       no longer reset by progress frames, so total resends stay bounded. */
+    double tmo = sock_timeout(s);
+    double abs_dl = net_loop_abs_deadline(tmo);
     if (!s->legacy) {
         /* Package ACK flush: close the transfer with DONE + PACKAGE_LIST (or
            FILE_END + list), answer MISSING_LIST requests, and wait for the
@@ -2193,7 +2311,11 @@ static int net_flush_impl(BxNetSock *s, char *err, size_t cap) {
             if (!out_send_done_and_list(s, err, cap)) return 0;
         }
         while (s->out.active) {
-            double deadline = now_s() + sock_timeout(s);
+            if (net_stopped()) return 0;
+            double now = now_s();
+            if (abs_dl > 0.0 && now >= abs_dl)
+                return force_timeout_close(s, err, cap);
+            double deadline = net_loop_slice(now, tmo, abs_dl);
             int to = 0, ce = 0, prog = 0;
             int r = pump_once(s, 2, deadline, &to, &ce, &prog, err, cap);
             if (r < 0) return 0;
@@ -2202,7 +2324,7 @@ static int net_flush_impl(BxNetSock *s, char *err, size_t cap) {
                 set_err(err, cap, "peer closed the connection while waiting for transfer confirmation");
                 return 0;
             }
-            if (prog) { retries = 0; continue; }
+            if (prog) continue;
             /* Timeout: re-send DONE/FILE_END + the full list (the receiver's
                tombstone answers a duplicate DONE with TRANSFER_OK again). */
             if (++retries > BX_NET_MAX_RETRIES)
@@ -2213,8 +2335,15 @@ static int net_flush_impl(BxNetSock *s, char *err, size_t cap) {
     /* Drain remaining pending control frames (CONNECT, PING heartbeat, or
        legacy DATA/FILE_START/FILE_END) exactly as before. */
     retries = 0;
+    /* N2: same absolute bound and non-resetting retry counter as above. */
+    tmo = sock_timeout(s);
+    abs_dl = net_loop_abs_deadline(tmo);
     while (s->pending_count > 0) {
-        double deadline = now_s() + sock_timeout(s);
+        if (net_stopped()) return 0;
+        double now = now_s();
+        if (abs_dl > 0.0 && now >= abs_dl)
+            return force_timeout_close(s, err, cap);
+        double deadline = net_loop_slice(now, tmo, abs_dl);
         int to = 0, ce = 0, prog = 0;
         int r = pump_once(s, 2, deadline, &to, &ce, &prog, err, cap);
         if (r < 0) return 0;
@@ -2227,7 +2356,7 @@ static int net_flush_impl(BxNetSock *s, char *err, size_t cap) {
             set_err(err, cap, "peer closed the connection while waiting for ACK");
             return 0;
         }
-        if (prog) { retries = 0; continue; }
+        if (prog) continue;
         /* timeout with frames still unacknowledged: resend the same tags */
         if (++retries > BX_NET_MAX_RETRIES)
             return force_timeout_close(s, err, cap);
@@ -2365,10 +2494,11 @@ int bx_net_recv(int sock, size_t max_bytes, char **out, size_t *outlen,
        it with bx_free(). */
     char *buf = (char *)bx_malloc(n + 1);
     if (!buf) { set_err(err, cap, "out of memory"); return 0; }
-    memcpy(buf, s->rxbuf, n);
+    memcpy(buf, s->rxbuf + s->rxoff, n);
     buf[n] = '\0';
-    memmove(s->rxbuf, s->rxbuf + n, s->rxlen - n);
+    s->rxoff += n;
     s->rxlen -= n;
+    if (s->rxlen == 0) s->rxoff = 0;
     if (out) *out = buf; else bx_free(buf);
     if (outlen) *outlen = n;
     /* Pick up control frames that are already buffered (DONE, PACKAGE_LIST,
@@ -2379,8 +2509,8 @@ int bx_net_recv(int sock, size_t max_bytes, char **out, size_t *outlen,
         size_t before = s->rxlen;
         int cto = 0, cce = 0, cprog = 0;
         char scratch[128];
-        int pr = pump_once(s, 0, now_s(), &cto, &cce, &cprog, scratch, sizeof(scratch));
-        if (pr < 0 || cce || !cprog) break;
+        int pr = pump_once(s, 3, now_s(), &cto, &cce, &cprog, scratch, sizeof(scratch));
+        if (pr != 0 || cce || !cprog) break;
         if (s->rxlen > before) break;
     }
     return 1;
@@ -2388,6 +2518,106 @@ int bx_net_recv(int sock, size_t max_bytes, char **out, size_t *outlen,
 
 /* ── file transfer ───────────────────────────────────────────────────────── */
 
+/* Body of net.send_file: sends FILE_START and the file content once `fp` is
+   open and checked by bx_net_send_file() (the caller closes fp afterwards).
+   The read buffer and the per-socket package buffers are counted allocations
+   (bx_malloc family), so a memory-limit abort (E901) can fire inside
+   out_add_package() / send_seq() while buf and fp are held.  The guard frees
+   the buffer and closes fp, then re-raises the same error.  D7. */
+static int send_file_body(BxNetSock *s, FILE *fp, unsigned long long fsz,
+                          const char *base, size_t nlen, const char *path,
+                          unsigned long long *bytes, char *err, size_t cap) {
+    unsigned char *volatile buf = NULL;
+    ErrorGuard cg;
+    error_guard_push(&cg);
+    if (setjmp(cg.jmp) != 0) {
+        bx_free(buf);
+        fclose(fp);
+        error_guard_pop(&cg);
+        error_rethrow();
+    }
+    int rc = 1;
+    if (!s->legacy && s->out.active) {
+        set_err(err, cap, "net.send_file: a transfer is already open; call net.flush() first");
+        rc = 0; goto out;
+    }
+    /* FILE_START payload: [name_len:2][name][file_size:8] */
+    unsigned char pl[10 + BX_NET_MAX_NAME];
+    put16(pl, (uint16_t)nlen);
+    memcpy(pl + 2, base, nlen);
+    put64(pl + 2 + nlen, (uint64_t)fsz);
+    if (!send_seq(s, BX_NET_FILE_START, pl, (uint32_t)(10 + nlen), 1, NULL, err, cap)) {
+        rc = 0; goto out;
+    }
+
+    uint32_t chunk = s->chunk;
+    if (chunk < BX_NET_MIN_CHUNK || chunk > BX_NET_MAX_CHUNK) chunk = BX_NET_MIN_CHUNK;
+    if (!s->legacy) {
+        /* Normal path: the file body travels as PACKAGE frames in an outbound
+           file transfer; FILE_END + PACKAGE_LIST are sent by net.flush(). */
+        if (s->out.active) {
+            set_err(err, cap, "net.send_file: a transfer is already open; call net.flush() first");
+            rc = 0; goto out;
+        }
+        if (!out_begin(s, 1, err, cap)) { rc = 0; goto out; }
+        s->out.file_bytes = (uint64_t)fsz;
+        uint32_t dmax = chunk - BX_NET_PKG_HDR;
+        buf = (unsigned char *)bx_malloc(dmax);
+        if (!buf) { set_err(err, cap, "out of memory"); rc = 0; goto out; }
+        unsigned long long total = 0;
+        for (;;) {
+            size_t n = fread(buf, 1, dmax, fp);
+            if (n == 0) {
+                if (ferror(fp)) {
+                    set_err(err, cap, "net.send_file: read error on '%s'", path);
+                    rc = 0; goto out;
+                }
+                break;
+            }
+            if (!out_add_package(s, buf, (uint32_t)n, err, cap)) { rc = 0; goto out; }
+            total += n;
+            if (total > BX_NET_MAX_FILE_BYTES) {
+                set_err(err, cap, "net.send_file: file grew past the %llu byte limit",
+                        (unsigned long long)BX_NET_MAX_FILE_BYTES);
+                rc = 0; goto out;
+            }
+        }
+        if (bytes) *bytes = total;
+        goto out;
+    }
+
+    /* Legacy path (compatibility tests only): per-frame DATA + DATA_ACK. */
+    buf = (unsigned char *)bx_malloc(chunk);
+    if (!buf) { set_err(err, cap, "out of memory"); rc = 0; goto out; }
+    unsigned long long total = 0;
+    for (;;) {
+        size_t n = fread(buf, 1, chunk, fp);
+        if (n == 0) {
+            if (ferror(fp)) {
+                set_err(err, cap, "net.send_file: read error on '%s'", path);
+                rc = 0; goto out;
+            }
+            break;
+        }
+        if (!send_seq(s, BX_NET_DATA, buf, (uint32_t)n, 1, NULL, err, cap)) { rc = 0; goto out; }
+        total += n;
+        if (total > BX_NET_MAX_FILE_BYTES) {
+            set_err(err, cap, "net.send_file: file grew past the %llu byte limit",
+                    (unsigned long long)BX_NET_MAX_FILE_BYTES);
+            rc = 0; goto out;
+        }
+    }
+
+    /* FILE_END payload: [byte_count:8] */
+    unsigned char endp[8];
+    put64(endp, (uint64_t)total);
+    if (!send_seq(s, BX_NET_FILE_END, endp, 8, 1, NULL, err, cap)) { rc = 0; goto out; }
+    if (bytes) *bytes = total;
+out:
+    bx_free(buf);
+    error_guard_pop(&cg);
+    return rc;
+}
 int bx_net_send_file(int sock, const char *path, unsigned long long *bytes,
                      char *err, size_t cap) {
     if (bytes) *bytes = 0;
@@ -2434,114 +2664,10 @@ int bx_net_send_file(int sock, const char *path, unsigned long long *bytes,
     size_t nlen = strlen(base);
     if (nlen > BX_NET_MAX_NAME) nlen = BX_NET_MAX_NAME;
 
-    if (!s->legacy && s->out.active) {
-        fclose(fp);
-        set_err(err, cap, "net.send_file: a transfer is already open; call net.flush() first");
-        return 0;
-    }
-    /* FILE_START payload: [name_len:2][name][file_size:8] */
-    unsigned char pl[10 + BX_NET_MAX_NAME];
-    put16(pl, (uint16_t)nlen);
-    memcpy(pl + 2, base, nlen);
-    put64(pl + 2 + nlen, (uint64_t)fsz);
-    if (!send_seq(s, BX_NET_FILE_START, pl, (uint32_t)(10 + nlen), 1, NULL, err, cap)) {
-        fclose(fp);
-        return 0;
-    }
-
-    uint32_t chunk = s->chunk;
-    if (chunk < BX_NET_MIN_CHUNK || chunk > BX_NET_MAX_CHUNK) chunk = BX_NET_MIN_CHUNK;
-    if (!s->legacy) {
-        /* Normal path: the file body travels as PACKAGE frames in an outbound
-           file transfer; FILE_END + PACKAGE_LIST are sent by net.flush(). */
-        if (s->out.active) {
-            fclose(fp);
-            set_err(err, cap, "net.send_file: a transfer is already open; call net.flush() first");
-            return 0;
-        }
-        if (!out_begin(s, 1, err, cap)) { fclose(fp); return 0; }
-        s->out.file_bytes = (uint64_t)fsz;
-        uint32_t dmax = chunk - BX_NET_PKG_HDR;
-        unsigned char *buf = (unsigned char *)malloc(dmax);
-        if (!buf) {
-            fclose(fp);
-            set_err(err, cap, "out of memory");
-            return 0;
-        }
-        unsigned long long total = 0;
-        for (;;) {
-            size_t n = fread(buf, 1, dmax, fp);
-            if (n == 0) {
-                if (ferror(fp)) {
-                    free(buf);
-                    fclose(fp);
-                    set_err(err, cap, "net.send_file: read error on '%s'", path);
-                    return 0;
-                }
-                break;
-            }
-            if (!out_add_package(s, buf, (uint32_t)n, err, cap)) {
-                free(buf);
-                fclose(fp);
-                return 0;
-            }
-            total += n;
-            if (total > BX_NET_MAX_FILE_BYTES) {
-                free(buf);
-                fclose(fp);
-                set_err(err, cap, "net.send_file: file grew past the %llu byte limit",
-                        (unsigned long long)BX_NET_MAX_FILE_BYTES);
-                return 0;
-            }
-        }
-        free(buf);
-        fclose(fp);
-        if (bytes) *bytes = total;
-        return 1;
-    }
-
-    /* Legacy path (compatibility tests only): per-frame DATA + DATA_ACK. */
-    unsigned char *buf = (unsigned char *)malloc(chunk);
-    if (!buf) {
-        fclose(fp);
-        set_err(err, cap, "out of memory");
-        return 0;
-    }
-    unsigned long long total = 0;
-    for (;;) {
-        size_t n = fread(buf, 1, chunk, fp);
-        if (n == 0) {
-            if (ferror(fp)) {
-                free(buf);
-                fclose(fp);
-                set_err(err, cap, "net.send_file: read error on '%s'", path);
-                return 0;
-            }
-            break;
-        }
-        if (!send_seq(s, BX_NET_DATA, buf, (uint32_t)n, 1, NULL, err, cap)) {
-            free(buf);
-            fclose(fp);
-            return 0;
-        }
-        total += n;
-        if (total > BX_NET_MAX_FILE_BYTES) {
-            free(buf);
-            fclose(fp);
-            set_err(err, cap, "net.send_file: file grew past the %llu byte limit",
-                    (unsigned long long)BX_NET_MAX_FILE_BYTES);
-            return 0;
-        }
-    }
-    free(buf);
+    int ok = send_file_body(s, fp, (unsigned long long)fsz, base, nlen, path,
+                            bytes, err, cap);
     fclose(fp);
-
-    /* FILE_END payload: [byte_count:8] */
-    unsigned char endp[8];
-    put64(endp, (uint64_t)total);
-    if (!send_seq(s, BX_NET_FILE_END, endp, 8, 1, NULL, err, cap)) return 0;
-    if (bytes) *bytes = total;
-    return 1;
+    return ok;
 }
 
 /* True when a message sent before the file is still pending: bytes in rxbuf
@@ -2555,6 +2681,25 @@ static int recv_file_unread_data(const BxNetSock *s) {
     if (s->in.active && !s->in.is_file && s->in.nrecv > s->in.next_deliver)
         return 1;
     return 0;
+}
+
+/* N4: abandon an inbound file transfer after an error or timeout.  Closes
+   the destination file (bytes already written remain on disk for the caller
+   to inspect) and drops the receive-side file-transfer state so a later
+   recv_file() is not rejected with "a file transfer is already in progress".
+   A FILE_* frame held in uf_pending for the next call and the completed
+   transfer tombstone are left untouched. */
+static void recv_file_abort(BxNetSock *s) {
+    if (s->file_fp) { fclose(s->file_fp); s->file_fp = NULL; }
+    s->file_active = 0;
+    s->file_announced = 0;
+    s->file_end_seen = 0;
+    s->in_expect_file = 0;
+    s->file_expected = 0;
+    s->file_total = 0;
+    s->file_end_announced = 0;
+    s->in_file_completed = 0;
+    if (s->in.active && s->in.is_file) in_clear(s);
 }
 
 int bx_net_recv_file(int sock, const char *path, char *name, size_t name_cap,
@@ -2590,6 +2735,7 @@ int bx_net_recv_file(int sock, const char *path, char *name, size_t name_cap,
         }
         if (now_s() >= deadline) {
             set_err(err, cap, "net.recv_file: timed out waiting for file data");
+            recv_file_abort(s);
             return 0;
         }
         int to = 0, ce = 0, prog = 0;
@@ -2601,10 +2747,11 @@ int bx_net_recv_file(int sock, const char *path, char *name, size_t name_cap,
         } else {
             if (now_s() >= deadline) {
                 set_err(err, cap, "net.recv_file: timed out waiting for file data");
+                recv_file_abort(s);
                 return 0;
             }
             r = pump_once(s, 1, deadline, &to, &ce, &prog, err, cap);
-            if (r < 0) return 0;
+            if (r < 0) { recv_file_abort(s); return 0; }
         }
         /* Data that arrived while waiting (a message sent before the file)
            was buffered by the pump; refuse to overtake it and leave it for
@@ -2613,6 +2760,7 @@ int bx_net_recv_file(int sock, const char *path, char *name, size_t name_cap,
         if (recv_file_unread_data(s)) {
             if (r == 1) s->uf_pending = 1;
             set_err(err, cap, "net.recv_file: unread data pending; call net.recv() first");
+            recv_file_abort(s);
             return 0;
         }
         if (r == 1) {
@@ -2623,11 +2771,13 @@ int bx_net_recv_file(int sock, const char *path, char *name, size_t name_cap,
                 uint32_t flen = s->uf_len;
                 if (flen < 10) {
                     set_err(err, cap, "net.recv_file: malformed FILE_START packet");
+                    recv_file_abort(s);
                     return 0;
                 }
                 size_t nlen = get16(p);
                 if (nlen > BX_NET_MAX_NAME || flen != 10 + nlen) {
                     set_err(err, cap, "net.recv_file: malformed FILE_START name");
+                    recv_file_abort(s);
                     return 0;
                 }
                 unsigned long long fsize = get64(p + 2 + nlen);
@@ -2638,6 +2788,7 @@ int bx_net_recv_file(int sock, const char *path, char *name, size_t name_cap,
                             "net.recv_file: peer announced %llu bytes, above the %llu limit "
                             "(CAPACITY_MISMATCH)",
                             fsize, (unsigned long long)BX_NET_MAX_FILE_BYTES);
+                    recv_file_abort(s);
                     return 0;
                 }
                 if (name && name_cap) {
@@ -2651,12 +2802,17 @@ int bx_net_recv_file(int sock, const char *path, char *name, size_t name_cap,
                 /* FILE_START_OK payload: the expected size (8 bytes) */
                 unsigned char okp[8];
                 put64(okp, (uint64_t)fsize);
-                if (!send_now(s, BX_NET_FILE_START_OK, okp, 8, err, cap)) return 0;
+                if (!send_now(s, BX_NET_FILE_START_OK, okp, 8, err, cap)) {
+                    recv_file_abort(s);
+                    return 0;
+                }
+                if (s->file_fp) { fclose(s->file_fp); s->file_fp = NULL; }
                 s->file_fp = fopen(path, "wb");
                 if (s->file_fp) fcntl(fileno(s->file_fp), F_SETFD, FD_CLOEXEC);
                 if (!s->file_fp) {
                     set_err(err, cap, "net.recv_file: cannot open '%s' for writing: %s",
                             path, strerror(errno));
+                    recv_file_abort(s);
                     return 0;
                 }
                 s->file_active = 1;
@@ -2667,6 +2823,7 @@ int bx_net_recv_file(int sock, const char *path, char *name, size_t name_cap,
             if (s->uf_type == BX_NET_FILE_END) {
                 if (!s->file_active || !s->file_fp) {
                     set_err(err, cap, "net.recv_file: FILE_END without an open transfer");
+                    recv_file_abort(s);
                     return 0;
                 }
                 unsigned long long announced = s->uf_len >= 8 ? get64(s->uf) : 0;
@@ -2676,6 +2833,7 @@ int bx_net_recv_file(int sock, const char *path, char *name, size_t name_cap,
                        package is present and the byte counts match. */
                     if (s->uf_len != 8) {
                         set_err(err, cap, "net.recv_file: malformed FILE_END packet");
+                        recv_file_abort(s);
                         return 0;
                     }
                     s->file_end_announced = announced;
@@ -2687,10 +2845,13 @@ int bx_net_recv_file(int sock, const char *path, char *name, size_t name_cap,
                         /* An empty file with no packages is completed by its
                            (empty) PACKAGE_LIST part, which carries the tid. */
                     }
-                    if (!in_deliver_ready(s, err, cap)) return 0;
+                    if (!in_deliver_ready(s, err, cap)) {
+                        recv_file_abort(s);
+                        return 0;
+                    }
                     if (s->in.active && s->in.have_total && s->in.list_done) {
                         int cr = in_try_complete(s, err, cap);
-                        if (cr < 0) return 0;
+                        if (cr < 0) { recv_file_abort(s); return 0; }
                         if (cr == 1) continue;
                     }
                     continue;
@@ -2707,24 +2868,31 @@ int bx_net_recv_file(int sock, const char *path, char *name, size_t name_cap,
                             "net.recv_file: size mismatch (announced %llu, sent %llu, "
                             "received %llu) (SIZE_MISMATCH)",
                             s->file_expected, announced, s->file_total);
+                    recv_file_abort(s);
                     return 0;
                 }
                 unsigned char okp[8];
                 put64(okp, (uint64_t)s->file_total);
-                if (!send_now(s, BX_NET_FILE_END_OK, okp, 8, err, cap)) return 0;
+                if (!send_now(s, BX_NET_FILE_END_OK, okp, 8, err, cap)) {
+                    recv_file_abort(s);
+                    return 0;
+                }
                 if (bytes) *bytes = s->file_total;
                 return 1;
             }
             set_err(err, cap, "net.recv_file: unexpected %s packet",
                     bx_net_type_name(s->uf_type));
+            recv_file_abort(s);
             return 0;
         }
         if (to) {
             set_err(err, cap, "net.recv_file: timed out waiting for file data");
+            recv_file_abort(s);
             return 0;
         }
         if (ce || s->peer_eof) {
             set_err(err, cap, "net.recv_file: peer closed the connection during transfer");
+            recv_file_abort(s);
             return 0;
         }
     }
@@ -2754,6 +2922,7 @@ int bx_net_close(int sock, char *err, size_t cap) {
             double deadline = now_s() + sock_timeout(s);
             for (;;) {
                 if (s->peer_eof || s->state == ST_EOF) break;
+                if (net_stopped()) break;
                 double remain = deadline - now_s();
                 if (remain <= 0.0) break; /* no DISCONNECT_OK in time: force-close locally */
                 int to = 0, ce = 0, prog = 0;
@@ -2845,7 +3014,7 @@ void bx_net_table_free(void *table) {
     for (int i = 0; i < BX_NET_MAX_HANDLES; i++) {
         if (t[i].state != ST_FREE) sock_free(&t[i]);
     }
-    free(t);
+    bx_free(t);
 }
 
 #endif /* __linux__ */

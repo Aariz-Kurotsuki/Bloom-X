@@ -6,7 +6,7 @@ JIT+SJIT with BLOOMX_SJIT=1); stdout, stderr (stats line stripped) and exit
 status must be byte-identical across all three.  Scenarios assert stats
 (never vacuously VM-vs-VM) and pin values with must_stdout / must_stderr.
 
-What Stage 5a is allowed to do (see docs/history/sjit/SJIT_STAGE5_PROPOSAL.md):
+What Stage 5a is allowed to do (see docs/archive/sjit/SJIT_STAGE5_PROPOSAL.md):
   * a direct call `f(args)` in a SJIT-shaped function body to a plain name
     (no '.', not a VM special form / builtin, not a caller local/parameter)
     that resolves in the caller's lookup env to a function with a chunk,
@@ -2409,6 +2409,266 @@ SCENARIOS = [
         min_native=1, min_compiled=1, expect_rc=0,
         must_stdout=["AlphA\n", "2\n", "2\n", "1\n"],
         desc="Finding 7: str.replace and list.slice run native inside a block site",
+    ),
+    # ── Phase 4 (P4-3): `str.bytes`, `str.char` ───────────────────────────
+    dict(
+        name="p4_str_bytes_native",
+        src=(
+            'letx m: #{}\n'
+            'letx s: "héllo"\n'
+            'letx i: 0\n'
+            'letx acc: 0\n'
+            'cycle while i <| 3: [\n'
+            '    acc = acc + str.bytes(s)\n'
+            '    m["b"] = str.bytes("abc")\n'
+            '    m["k"] = str.bytes("héllo")\n'
+            '    i = i + 1\n'
+            ']\n'
+            'write(acc)\n'
+            'write(map.get(m, "b"))\n'
+            'write(map.get(m, "k"))\n'
+            'write(str.bytes(s))\n'
+            'write(str.bytes(""))\n'
+        ),
+        min_native=1, min_compiled=1, expect_rc=0,
+        must_stdout=["18\n", "3\n", "6\n", "6\n", "0\n"],
+        desc="P4: native str.bytes counts bytes (UTF-8, const fold, empty)",
+    ),
+    dict(
+        name="p4_str_char_utf8_native",
+        src=(
+            'letx m: #{}\n'
+            'letx s: "héllo"\n'
+            'letx n: 0\n'
+            'letx i: 0\n'
+            'cycle while i <| 5: [\n'
+            '    m["c"] = str.char(s, i)\n'
+            '    n = n + str.bytes(m["c"])\n'
+            '    i = i + 1\n'
+            ']\n'
+            'write(map.get(m, "c"))\n'
+            'write(n)\n'
+            'write(str.char(s, -1))\n'
+            'write(str.char(s, 1))\n'
+            'write(str.char("abc", -3))\n'
+        ),
+        min_native=1, min_compiled=1, expect_rc=0,
+        must_stdout=["o\n", "6\n", "o\n", "é\n", "a\n"],
+        desc="P4: native str.char walks UTF-8 code points, negative counts from end",
+    ),
+    dict(
+        name="p4_str_char_in_func_native",
+        src=(
+            'func pick(s: str, i: int) -> str: [\n'
+            '    <~ str.char(s, i)\n'
+            ']\n'
+            'func blen(s: str) -> int: [\n'
+            '    <~ str.bytes(s)\n'
+            ']\n'
+            'letx m: #{}\n'
+            'letx i: 0\n'
+            'cycle while i <| 2: [\n'
+            '    m["c"] = pick("héllo", 1)\n'
+            '    m["n"] = blen("héllo")\n'
+            '    i = i + 1\n'
+            ']\n'
+            'write(map.get(m, "c"))\n'
+            'write(map.get(m, "n"))\n'
+        ),
+        min_native=1, min_compiled=1, expect_rc=0,
+        must_stdout=["é\n", "6\n"],
+        desc="P4: str.char and str.bytes run native inside inlined leaf functions",
+    ),
+    dict(
+        name="p4_err_char_range",
+        src=(
+            'letx m: #{}\n'
+            'letx s: "héllo"\n'
+            'letx i: 0\n'
+            'cycle while i <| 1: [\n'
+            '    m["c"] = str.char(s, 5)\n'
+            '    i = i + 1\n'
+            ']\n'
+        ),
+        # the call errors inside native code on its first entry, so the
+        # stats count it under errors (not native) while compiled=1 proves
+        # the site was specialized rather than declined to the VM.
+        min_native=0, min_compiled=1, expect_rc=1,
+        must_stderr=["str.char() index out of range", "runtime:5:14"],
+        desc="P4: native str.char range error matches the VM message and position",
+    ),
+    dict(
+        name="p4_err_bytes_not_str",
+        src=(
+            'letx m: #{}\n'
+            'letx i: 0\n'
+            'cycle while i <| 1: [\n'
+            '    m["b"] = str.bytes(5)\n'
+            '    i = i + 1\n'
+            ']\n'
+        ),
+        min_native=0, min_compiled=0, expect_rc=1, expect_declined=1,
+        must_stderr=["str.bytes() requires a string", "runtime:4:14"],
+        desc="P4: non-string str.bytes declines so the VM raises its exact error",
+    ),
+    dict(
+        name="p4_err_char_bad_index",
+        src=(
+            'letx m: #{}\n'
+            'letx i: 0\n'
+            'cycle while i <| 1: [\n'
+            '    m["c"] = str.char("abc", "1")\n'
+            '    i = i + 1\n'
+            ']\n'
+        ),
+        min_native=0, min_compiled=0, expect_rc=1, expect_declined=1,
+        must_stderr=["str.char() index must be an integer", "runtime:4:14"],
+        desc="P4: non-integer str.char index declines to the VM's exact error",
+    ),
+    # ── Phase 4 (P4-4): `list.merge`, `map.merge` ─────────────────────────
+    dict(
+        name="p4_list_merge_native",
+        src=(
+            'letx m: #{}\n'
+            'letx a: /[1, 2]\n'
+            'letx b: /[3, 4]\n'
+            'letx i: 0\n'
+            'letx acc: 0\n'
+            'cycle while i <| 3: [\n'
+            '    letx c: list.merge(a, b)\n'
+            '    acc = acc + c[0]\n'
+            '    acc = acc + c[3]\n'
+            '    m["n"] = list.len(c)\n'
+            '    m["a"] = a[0]\n'
+            '    m["b"] = b[1]\n'
+            '    list.push(c, 9)\n'
+            '    m["n2"] = list.len(c)\n'
+            '    m["an"] = list.len(a)\n'
+            '    i = i + 1\n'
+            ']\n'
+            'write(acc)\n'
+            'write(map.get(m, "n"))\n'
+            'write(map.get(m, "a"))\n'
+            'write(map.get(m, "b"))\n'
+            'write(map.get(m, "n2"))\n'
+            'write(map.get(m, "an"))\n'
+            'write(list.merge(/[], /[]))\n'
+            'write(list.merge(/[1], /[2, 3]))\n'
+        ),
+        min_native=1, min_compiled=1, expect_rc=0,
+        must_stdout=["15\n", "4\n", "1\n", "4\n", "5\n", "2\n", "[]\n",
+                     "[1, 2, 3]\n"],
+        desc="P4: native list.merge keeps a-then-b order, clones items, source lists untouched",
+    ),
+    dict(
+        name="p4_map_merge_native",
+        src=(
+            'letx mi: #{"v": 0}\n'
+            'letx mm: #{"s": ""}\n'
+            'letx ma: #{"x": 1, "y": 2}\n'
+            'letx mb: #{"y": 20, "z": 3}\n'
+            'letx i: 0\n'
+            'cycle while i <| 3: [\n'
+            '    letx c2: map.merge(ma, mb)\n'
+            '    letx ks: map.keys(c2)\n'
+            '    mi["k"] = map.get(c2, "y")\n'
+            '    mi["vx"] = map.get(c2, "x")\n'
+            '    mi["vz"] = map.get(c2, "z")\n'
+            '    mi["n"] = list.len(ks)\n'
+            '    mm["k0"] = ks[0]\n'
+            '    mm["k1"] = ks[1]\n'
+            '    mm["k2"] = ks[2]\n'
+            '    map.del(c2, "z")\n'
+            '    mi["m"] = list.len(map.keys(c2))\n'
+            '    i = i + 1\n'
+            ']\n'
+            'write(map.get(mi, "k"))\n'
+            'write(map.get(mi, "vx"))\n'
+            'write(map.get(mi, "vz"))\n'
+            'write(map.get(mi, "n"))\n'
+            'write(map.get(mm, "k0"))\n'
+            'write(map.get(mm, "k1"))\n'
+            'write(map.get(mm, "k2"))\n'
+            'write(map.get(mi, "m"))\n'
+            'write(map.get(ma, "y"))\n'
+            'write(map.get(mb, "z"))\n'
+            'write(map.merge(#{"a": 1}, #{"b": 2}))\n'
+        ),
+        min_native=1, min_compiled=1, expect_rc=0,
+        must_stdout=["20\n", "1\n", "3\n", "3\n", "x\n", "y\n", "z\n", "2\n",
+                     "2\n", "3\n", "#{\"a\": 1, \"b\": 2}\n"],
+        desc="P4: native map.merge, b wins on conflicts and moves the key last; inputs untouched",
+    ),
+    dict(
+        name="p4_list_merge_temp_operand",
+        src=(
+            'letx m: #{}\n'
+            'letx a: /[1, 2, 3]\n'
+            'letx b: /[4]\n'
+            'letx i: 0\n'
+            'letx acc: 0\n'
+            'cycle while i <| 2: [\n'
+            '    letx c: list.merge(list.slice(a, 0, 2), b)\n'
+            '    acc = acc + c[2]\n'
+            '    m["n"] = list.len(c)\n'
+            '    i = i + 1\n'
+            ']\n'
+            'write(acc)\n'
+            'write(map.get(m, "n"))\n'
+        ),
+        min_native=1, min_compiled=1, expect_rc=0,
+        must_stdout=["8\n", "3\n"],
+        desc="P4: list.merge accepts a temporary list.slice result as its first operand",
+    ),
+    dict(
+        name="p4_err_list_merge_not_list",
+        src=(
+            'letx m: #{}\n'
+            'letx i: 0\n'
+            'cycle while i <| 1: [\n'
+            '    m["v"] = list.merge(1, /[1])\n'
+            '    i = i + 1\n'
+            ']\n'
+        ),
+        min_native=0, min_compiled=0, expect_rc=1, expect_declined=1,
+        must_stderr=["list.merge() requires two lists", "runtime:4:14"],
+        desc="P4: non-list list.merge argument declines so the VM raises its exact error",
+    ),
+    dict(
+        name="p4_err_map_merge_not_map",
+        src=(
+            'letx m: #{}\n'
+            'letx i: 0\n'
+            'cycle while i <| 1: [\n'
+            '    m["v"] = map.merge(1, #{"a": 1})\n'
+            '    i = i + 1\n'
+            ']\n'
+        ),
+        min_native=0, min_compiled=0, expect_rc=1, expect_declined=1,
+        must_stderr=["map.merge() requires (map, map)", "runtime:4:14"],
+        desc="P4: non-map map.merge argument declines so the VM raises its exact error",
+    ),
+    dict(
+        name="p4_merge_mixed_elements_decline",
+        src=(
+            'letx m: #{}\n'
+            'letx a: /[1]\n'
+            'letx b: #{"k": "s"}\n'
+            'letx i: 0\n'
+            'cycle while i <| 2: [\n'
+            '    letx c: list.merge(a, /["x"])\n'
+            '    m["n"] = list.len(c)\n'
+            '    letx d: map.merge(b, #{"k": 5})\n'
+            '    m["k"] = map.get(d, "k")\n'
+            '    i = i + 1\n'
+            ']\n'
+            'write(map.get(m, "n"))\n'
+            'write(map.get(m, "k"))\n'
+            'write(list.merge(a, /["x"]))\n'
+        ),
+        min_native=0, min_compiled=0, expect_rc=0, expect_declined=1,
+        must_stdout=["2\n", "5\n", "[1, \"x\"]\n"],
+        desc="P4: different element types decline to the VM (mixed lists/maps stay on VM)",
     ),
 ]
 

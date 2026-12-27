@@ -14,6 +14,10 @@
 #include <unistd.h>
 #include <time.h>
 #include <sys/stat.h>
+#if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 33))
+#include <malloc.h>
+#define D6_HAVE_MALLINFO2 1
+#endif
 
 #include "../src/embed.h"
 
@@ -199,6 +203,9 @@ static int t_modules(void) {
     BloomXInstance *b = bloomx_create(NULL);
     CHECK(a && b);
     if (!a || !b) { bloomx_destroy(a); bloomx_destroy(b); return 0; }
+    /* D1: instances start with no capabilities; these scripts resonate. */
+    CHECK(bloomx_set_capabilities(a, BX_CAP_IMPORT) == BX_OK);
+    CHECK(bloomx_set_capabilities(b, BX_CAP_IMPORT) == BX_OK);
 
     int sa = bloomx_load_file(a, mainp);
     int sb = bloomx_load_file(b, mainp);
@@ -223,6 +230,7 @@ static int t_modules(void) {
     BloomXInstance *c = bloomx_create(getenv("BLOOMX_STDLIB"));
     CHECK(c != NULL);
     if (c) {
+        CHECK(bloomx_set_capabilities(c, BX_CAP_IMPORT) == BX_OK);
         int st = bloomx_load_source(c,
             "resonate math\n"
             "func sqsum(x, y) -> any: [\n"
@@ -803,22 +811,43 @@ static int t_call_cache(void) {
     CHECK(bloomx_call(in, "withdef", 3, (BxValue[]){ bxv_int(1), bxv_int(2), bxv_int(3) }, &r) == BX_ERR_ARGUMENT);
     CHECK(bloomx_call(in, "withdef", 1, (BxValue[]){ bxv_str("x") }, &r) != BX_OK);
 
-    /* more distinct names than the cache holds: eviction, still all correct */
+    /* P3 S1+S2: 64 entries / 64 hash buckets.  A rotation of fewer distinct
+       names than the cache holds must reuse every entry; a rotation of more
+       names than the cache holds exercises LRU eviction, bucket chaining and
+       rebuilding, and must still return the right result for every name. */
     {
         char src[8192];
         size_t off = 0;
-        for (int i = 0; i < 24; i++)
+        for (int i = 0; i < 50; i++)
             off += (size_t)snprintf(src + off, sizeof src - off,
                                     "func many_%d(x) -> int: [ <~ x + %d ]\n", i, i);
         CHECK(bloomx_load_source(in, src, "cache_many") == BX_OK);
         for (int round = 0; round < 3; round++) {
-            for (int i = 0; i < 24; i++) {
+            for (int i = 0; i < 50; i++) {
                 char nm[32];
                 snprintf(nm, sizeof nm, "many_%d", i);
                 CHECK(bloomx_call(in, nm, 1, (BxValue[]){ bxv_int(round) }, &r) == BX_OK &&
                       r.v.i == round + i);
             }
         }
+        CHECK(off > 0);
+    }
+    {
+        char src[12288];
+        size_t off = 0;
+        for (int i = 0; i < 80; i++)
+            off += (size_t)snprintf(src + off, sizeof src - off,
+                                    "func lots_%d(x) -> int: [ <~ x * 2 + %d ]\n", i, i);
+        CHECK(bloomx_load_source(in, src, "cache_lots") == BX_OK);
+        for (int round = 0; round < 4; round++) {
+            for (int i = 0; i < 80; i++) {
+                char nm[32];
+                snprintf(nm, sizeof nm, "lots_%d", i);
+                CHECK(bloomx_call(in, nm, 1, (BxValue[]){ bxv_int(round) }, &r) == BX_OK &&
+                      r.v.i == round * 2 + i);
+            }
+        }
+        CHECK(off > 0);
     }
 
     /* nested calls through the same cached entry (script → host → same name) */
@@ -1482,10 +1511,15 @@ static int t_lm_lifetime(void) {
     CHECK(bloomx_call(in, "no_such_function", 0, NULL, &r) == BX_ERR_ARGUMENT);
     CHECK(bloomx_call(in, "ping", 1, (BxValue[]){ bxv_int(1) }, &r) == BX_ERR_ARGUMENT);
     CHECK(bloomx_list_len(in, g1, &n) == BX_OK && n == 3);
-    /* ... while bloomx_get invalidates before the lookup, so even a missing
-       global drops the scratch ... */
+    /* ... and a missing global is rejected before the call runs, so it keeps
+       the scratch too (D10: embed.h "rejected before it runs") ... */
     CHECK(bloomx_get(in, "no_such_global", &e) == BX_ERR_ARGUMENT);
+    CHECK(bloomx_list_len(in, g1, &n) == BX_OK && n == 3);
+    /* ... while a bloomx_get that succeeds invalidates (fresh view) */
+    BxValue g3 = bxv_none();
+    CHECK(bloomx_get(in, "gl", &g3) == BX_OK && g3.type == BX_LIST);
     CHECK(bloomx_list_len(in, g1, &n) == BX_ERR_ARGUMENT);
+    CHECK(bloomx_list_len(in, g3, &n) == BX_OK && n == 3);
     /* ... and a call that fails while converting arguments does invalidate */
     CHECK(bloomx_get(in, "gl", &g1) == BX_OK && g1.type == BX_LIST);
     BxValue stale = bxv_token(BX_LIST, 1);
@@ -1566,7 +1600,9 @@ static int t_lm_foreign(void) {
     CHECK(bloomx_list_new(B, &lb) == BX_OK);                    /* fresh B token */
     CHECK(bloomx_list_push(B, lb, ga) == BX_ERR_ARGUMENT);
     CHECK(bloomx_set(B, "gx", &ga) == BX_ERR_ARGUMENT);
-    CHECK(bloomx_list_len(B, lb, &n) == BX_OK && n == 0);       /* set failed before scratch */
+    /* D10: a bloomx_set that fails while converting its value invalidates the
+       scratch, as embed.h says ("fails while converting ... does invalidate") */
+    CHECK(bloomx_list_len(B, lb, &n) == BX_ERR_ARGUMENT);
     CHECK(bloomx_call(B, "id", 1, &ga, &r) == BX_ERR_ARGUMENT);
     CHECK(bloomx_list_len(B, lb, &n) == BX_ERR_ARGUMENT);       /* conversion failure cleared B */
     CHECK(bloomx_map_len(B, ga, &n) == BX_ERR_TYPE);            /* wrong kind first */
@@ -2247,6 +2283,9 @@ static int t_ffi_callback_slots(void) {
     BloomXInstance *B = bloomx_create(NULL);
     CHECK(A != NULL && B != NULL);
     if (!A || !B) { bloomx_destroy(A); bloomx_destroy(B); return 0; }
+    /* D1: the script imports a foreign module. */
+    CHECK(bloomx_set_capabilities(A, BX_CAP_IMPORT | BX_CAP_FFI) == BX_OK);
+    CHECK(bloomx_set_capabilities(B, BX_CAP_IMPORT | BX_CAP_FFI) == BX_OK);
     int st = bloomx_load_source(A, src, "cb_slots_A");
     CHECK(st == BX_OK);
     if (st != BX_OK) printf("    A load: %s\n", bloomx_last_error(A, NULL, NULL));
@@ -2330,6 +2369,9 @@ static int t_ffi_handles_per_instance(void) {
     BloomXInstance *B = bloomx_create(NULL);
     CHECK(A != NULL && B != NULL);
     if (!A || !B) { bloomx_destroy(A); bloomx_destroy(B); return 0; }
+    /* D1: the script imports a foreign module. */
+    CHECK(bloomx_set_capabilities(A, BX_CAP_IMPORT | BX_CAP_FFI) == BX_OK);
+    CHECK(bloomx_set_capabilities(B, BX_CAP_IMPORT | BX_CAP_FFI) == BX_OK);
     CHECK(bloomx_load_source(A, src, "handles_A") == BX_OK);
     CHECK(bloomx_load_source(B, src, "handles_B") == BX_OK);
 
@@ -2383,6 +2425,7 @@ static int t_ffi_callback_stale(void) {
     BloomXInstance *A = bloomx_create(NULL);
     CHECK(A != NULL);
     if (!A) return 0;
+    CHECK(bloomx_set_capabilities(A, BX_CAP_IMPORT | BX_CAP_FFI) == BX_OK);
     CHECK(bloomx_load_source(A, src, "cb_stale_A") == BX_OK);
     BxValue x = bxv_int(5), r;
     CHECK(bloomx_call(A, "arm", 0, NULL, &r) == BX_OK);
@@ -2395,6 +2438,7 @@ static int t_ffi_callback_stale(void) {
     BloomXInstance *B = bloomx_create(NULL);
     CHECK(B != NULL);
     if (!B) return 0;
+    CHECK(bloomx_set_capabilities(B, BX_CAP_IMPORT | BX_CAP_FFI) == BX_OK);
     CHECK(bloomx_load_source(B, src, "cb_stale_B") == BX_OK);
     /* B's own callback works ... */
     CHECK(bloomx_call(B, "livecb", 1, &x, &r) == BX_OK && r.v.i == 20);
@@ -2410,6 +2454,7 @@ static int t_ffi_callback_stale(void) {
     BloomXInstance *C = bloomx_create(NULL);
     CHECK(C != NULL);
     if (!C) return 0;
+    CHECK(bloomx_set_capabilities(C, BX_CAP_IMPORT | BX_CAP_FFI) == BX_OK);
     CHECK(bloomx_load_source(C, src, "cb_stale_C") == BX_OK);
     CHECK(bloomx_call(C, "callstored", 1, &x, &r) == BX_OK && r.type == BX_INT && r.v.i == 0);
     CHECK(bloomx_call(C, "clear", 0, NULL, &r) == BX_OK);
@@ -2482,6 +2527,9 @@ static int t_ffi_callback_reentrant(void) {
     BloomXInstance *B = bloomx_create(NULL);
     CHECK(A != NULL && B != NULL);
     if (!A || !B) { bloomx_destroy(A); bloomx_destroy(B); return 0; }
+    /* D1: the script imports a foreign module. */
+    CHECK(bloomx_set_capabilities(A, BX_CAP_IMPORT | BX_CAP_FFI) == BX_OK);
+    CHECK(bloomx_set_capabilities(B, BX_CAP_IMPORT | BX_CAP_FFI) == BX_OK);
     CHECK(bloomx_register(A, "reenter", h_cb_reenter, NULL) == BX_OK);
     CHECK(bloomx_register(A, "relay", h_cb_relay, NULL) == BX_OK);
     CHECK(bloomx_register(B, "reenter", h_cb_reenter, NULL) == BX_OK);
@@ -2525,6 +2573,773 @@ static int t_ffi_callback_reentrant(void) {
     return ok;
 }
 
+/* ── 20. P0 contract: token survival, error slate, NULL strings, load_source
+   name, deep host chains, embedded NUL in strings ───────────────────────── */
+
+static int p0_cb_get_missing(BloomXInstance *in, void *ud, int argc,
+                             const BxValue *argv, BxValue *ret) {
+    (void)ud; (void)argc; (void)argv;
+    BxValue v;
+    int st = bloomx_get(in, "definitely_missing", &v);
+    if (st != BX_ERR_ARGUMENT)
+        return bloomx_error(in, "expected a missing variable");
+    *ret = bxv_int(41);
+    return 0;
+}
+
+static int p0_cb_ret_nullstr(BloomXInstance *in, void *ud, int argc,
+                             const BxValue *argv, BxValue *ret) {
+    (void)in; (void)ud; (void)argc; (void)argv;
+    memset(ret, 0, sizeof *ret);
+    ret->type = BX_STR;
+    ret->v.s = NULL;
+    return 0;
+}
+
+static int t_p0_contract(void) {
+    int ok = 1;
+    BloomXInstance *in = bloomx_create(NULL);
+    CHECK(in != NULL);
+    if (!in) return 0;
+
+    static const char *src =
+        "letx gl: /[1, 2, 3]\n"
+        "func mk_list() -> any: [ <~ /[4, 5] ]\n"
+        "func id(x) -> any: [ <~ x ]\n"
+        "func one() -> int: [ <~ 1 ]\n"
+        "func slen(x) -> int: [ <~ str.len(x) ]\n"
+        "func ask() -> any: [ <~ cbget(0) ]\n"
+        "func badhost() -> any: [ <~ nullret(0) ]\n"
+        "func badhost_caught() -> any: [ try: [ <~ nullret(0) ] catch e: [ <~ e ] ]\n"
+        "func ret_after_throw() -> any: [\n"
+        "    letx c: 0\n"
+        "    try: [ <~ 1 / 0 ] catch e: [ c = 1 ]\n"
+        "    <~ 99\n"
+        "]\n";
+
+    CHECK(bloomx_register(in, "cbget", p0_cb_get_missing, NULL) == BX_OK);
+    CHECK(bloomx_register(in, "nullret", p0_cb_ret_nullstr, NULL) == BX_OK);
+
+    /* A. the script parses and loads */
+    int st = bloomx_load_source(in, src, "p0_contract");
+    CHECK(st == BX_OK);
+    if (st != BX_OK) {
+        printf("    p0 load error: %s\n", bloomx_last_error(in, NULL, NULL));
+        bloomx_destroy(in);
+        return 0;
+    }
+
+    BxValue L, r, g;
+    int64_t n = -1;
+    const char *msg;
+
+    /* B. D10: tokens survive entry calls rejected before running */
+    st = bloomx_call(in, "mk_list", 0, NULL, &L);
+    CHECK(st == BX_OK && L.type == BX_LIST);
+    CHECK(bloomx_list_len(in, L, &n) == BX_OK && n == 2);
+
+    st = bloomx_call(in, "no_such_function", 0, NULL, &r);
+    CHECK(st == BX_ERR_ARGUMENT);
+    CHECK(strstr(bloomx_last_error(in, NULL, NULL), "no_such_function") != NULL);
+    CHECK(bloomx_list_len(in, L, &n) == BX_OK && n == 2);
+
+    st = bloomx_call(in, "id", 0, NULL, &r);
+    CHECK(st == BX_ERR_ARGUMENT);
+    CHECK(bloomx_list_len(in, L, &n) == BX_OK && n == 2);
+
+    st = bloomx_call(in, NULL, 0, NULL, &r);
+    CHECK(st == BX_ERR_ARGUMENT);
+    CHECK(strstr(bloomx_last_error(in, NULL, NULL), "NULL") != NULL);
+    CHECK(bloomx_list_len(in, L, &n) == BX_OK && n == 2);
+
+    st = bloomx_get(in, "no_such_var", &g);
+    CHECK(st == BX_ERR_ARGUMENT);
+    CHECK(strstr(bloomx_last_error(in, NULL, NULL), "no_such_var") != NULL);
+    CHECK(bloomx_list_len(in, L, &n) == BX_OK && n == 2);
+
+    st = bloomx_load_file(in, "/nonexistent/p0_no_such_file.bx");
+    CHECK(st == BX_ERR_ARGUMENT);
+    CHECK(bloomx_list_len(in, L, &n) == BX_OK && n == 2);
+
+    /* B. D10: conversion failures DO invalidate the scratch */
+    BxValue bad;
+    memset(&bad, 0, sizeof bad);
+    bad.type = (BxType)99;
+
+    st = bloomx_call(in, "id", 1, &bad, &r);
+    CHECK(st == BX_ERR_TYPE);
+    CHECK(bloomx_list_len(in, L, &n) == BX_ERR_ARGUMENT);
+
+    CHECK(bloomx_call(in, "mk_list", 0, NULL, &L) == BX_OK && L.type == BX_LIST);
+    BxValue nullstr = bxv_str(NULL);
+    st = bloomx_call(in, "id", 1, &nullstr, &r);
+    CHECK(st == BX_ERR_ARGUMENT);
+    CHECK(strstr(bloomx_last_error(in, NULL, NULL), "NULL") != NULL);
+    CHECK(bloomx_list_len(in, L, &n) == BX_ERR_ARGUMENT);
+
+    CHECK(bloomx_call(in, "mk_list", 0, NULL, &L) == BX_OK && L.type == BX_LIST);
+    BxValue stale = bxv_token(BX_LIST, 987654321ULL);
+    st = bloomx_call(in, "id", 1, &stale, &r);
+    CHECK(st == BX_ERR_ARGUMENT);
+    CHECK(bloomx_list_len(in, L, &n) == BX_ERR_ARGUMENT);
+
+    /* B. D10: a failed bloomx_set invalidates and stores nothing */
+    CHECK(bloomx_call(in, "mk_list", 0, NULL, &L) == BX_OK && L.type == BX_LIST);
+    st = bloomx_set(in, "fresh_var", &bad);
+    CHECK(st == BX_ERR_TYPE);
+    CHECK(bloomx_list_len(in, L, &n) == BX_ERR_ARGUMENT);
+    CHECK(bloomx_get(in, "fresh_var", &g) == BX_ERR_ARGUMENT);
+
+    st = bloomx_set(in, "fresh_var", &nullstr);
+    CHECK(st == BX_ERR_ARGUMENT);
+    CHECK(strstr(bloomx_last_error(in, NULL, NULL),
+                 "value is a string whose pointer is NULL") != NULL);
+    CHECK(bloomx_get(in, "fresh_var", &g) == BX_ERR_ARGUMENT);
+
+    /* B. D10: a successful call clears the slate and invalidates old tokens */
+    CHECK(bloomx_call(in, "mk_list", 0, NULL, &L) == BX_OK && L.type == BX_LIST);
+    r = bxv_none();
+    st = bloomx_call(in, "one", 0, NULL, &r);
+    CHECK(st == BX_OK && r.type == BX_INT && r.v.i == 1);
+    CHECK(bloomx_last_error(in, NULL, NULL)[0] == '\0');
+    CHECK(bloomx_list_len(in, L, &n) == BX_ERR_ARGUMENT);
+
+    /* C. D11: the error slate is cleared by success and set by NULL rejections */
+    st = bloomx_call(in, "no_such_function", 0, NULL, &r);
+    CHECK(st == BX_ERR_ARGUMENT);
+    CHECK(strstr(bloomx_last_error(in, NULL, NULL), "no_such_function") != NULL);
+    CHECK(strcmp(bloomx_error_code(in), "E000") == 0);
+    if (strcmp(bloomx_error_code(in), "E000") != 0)
+        printf("    p0 error_code after unknown function: [%s]\n",
+               bloomx_error_code(in));
+
+    st = bloomx_call(in, "one", 0, NULL, &r);
+    CHECK(st == BX_OK && r.type == BX_INT && r.v.i == 1);
+    CHECK(bloomx_last_error(in, NULL, NULL)[0] == '\0');
+    CHECK(bloomx_error_code(in)[0] == '\0');
+
+    st = bloomx_get(in, "gl", &g);
+    CHECK(st == BX_OK && g.type == BX_LIST);
+    CHECK(bloomx_last_error(in, NULL, NULL)[0] == '\0');
+
+    st = bloomx_list_get(in, g, 0, NULL);
+    CHECK(st == BX_ERR_ARGUMENT);
+    CHECK(strstr(bloomx_last_error(in, NULL, NULL), "NULL") != NULL);
+
+    st = bloomx_set(in, "gx", NULL);
+    CHECK(st == BX_ERR_ARGUMENT);
+    CHECK(strstr(bloomx_last_error(in, NULL, NULL), "NULL") != NULL);
+
+    st = bloomx_call(in, "one", 1, (const BxValue *)NULL, &r);
+    CHECK(st == BX_ERR_ARGUMENT);
+    CHECK(strstr(bloomx_last_error(in, NULL, NULL), "NULL") != NULL);
+
+    st = bloomx_register(in, NULL, p0_cb_get_missing, NULL);
+    CHECK(st == BX_ERR_ARGUMENT);
+    CHECK(strstr(bloomx_last_error(in, NULL, NULL), "NULL") != NULL);
+
+    st = bloomx_call(in, "one", 0, NULL, &r);
+    CHECK(st == BX_OK && r.type == BX_INT && r.v.i == 1);
+    CHECK(bloomx_last_error(in, NULL, NULL)[0] == '\0');
+
+    /* C. D11: a failing nested bloomx_get inside a callback does not leak to
+       the outer call's slate, and a caught script error leaves the outer
+       call successful with an empty slate */
+    r = bxv_none();
+    st = bloomx_call(in, "ask", 0, NULL, &r);
+    CHECK(st == BX_OK && r.type == BX_INT && r.v.i == 41);
+    CHECK(bloomx_last_error(in, NULL, NULL)[0] == '\0');
+
+    r = bxv_none();
+    st = bloomx_call(in, "ret_after_throw", 0, NULL, &r);
+    CHECK(st == BX_OK && r.type == BX_INT && r.v.i == 99);
+    CHECK(bloomx_last_error(in, NULL, NULL)[0] == '\0');
+
+    /* D. D12: a BX_STR with a NULL v.s pointer is BX_ERR_ARGUMENT everywhere */
+    st = bloomx_set(in, "gx", &nullstr);
+    CHECK(st == BX_ERR_ARGUMENT);
+    CHECK(strstr(bloomx_last_error(in, NULL, NULL),
+                 "value is a string whose pointer is NULL") != NULL);
+
+    st = bloomx_call(in, "id", 1, &nullstr, &r);
+    CHECK(st == BX_ERR_ARGUMENT);
+    CHECK(strstr(bloomx_last_error(in, NULL, NULL),
+                 "argument 1 is a string whose pointer is NULL") != NULL);
+
+    st = bloomx_call(in, "badhost", 0, NULL, &r);
+    CHECK(st == BX_ERR_RUNTIME);
+    CHECK(strstr(bloomx_last_error(in, NULL, NULL),
+                 "returned a string whose pointer is NULL") != NULL);
+
+    r = bxv_none();
+    st = bloomx_call(in, "badhost_caught", 0, NULL, &r);
+    CHECK(st == BX_OK && r.type == BX_STR && r.v.s != NULL);
+    if (r.type == BX_STR && r.v.s) {
+        CHECK(strstr(r.v.s, "pointer is NULL") != NULL);
+        CHECK(strstr(r.v.s, "nullret") != NULL);
+    }
+
+    /* E. D16: bloomx_load_source ignores its name in compile/parse errors */
+    st = bloomx_load_source(in, "func broken( -> int: [ <~ 1 ]\n",
+                            "ZZ_NO_SUCH_SCRIPT_NAME_ZZ");
+    CHECK(st != BX_OK);
+    msg = bloomx_last_error(in, NULL, NULL);
+    CHECK(msg != NULL && msg[0] != '\0');
+    if (msg && strstr(msg, "ZZ_NO_SUCH_SCRIPT_NAME_ZZ") != NULL)
+        printf("    p0 load_source error names the script: [%s]\n", msg);
+    CHECK(msg != NULL && strstr(msg, "ZZ_NO_SUCH_SCRIPT_NAME_ZZ") == NULL);
+    st = bloomx_call(in, "one", 0, NULL, &r);
+    CHECK(st == BX_OK && r.type == BX_INT && r.v.i == 1);
+
+    /* F. D17: host-built chains up to 1001 containers are accepted; 1002 is
+       rejected as BX_ERR_ARGUMENT and leaves the instance usable */
+    static const int good_n[] = { 999, 1000, 1001 };
+    for (size_t gi = 0; gi < sizeof good_n / sizeof good_n[0]; gi++) {
+        BxValue c = bxv_none();
+        CHECK(bloomx_list_new(in, &c) == BX_OK);
+        CHECK(bloomx_list_push(in, c, bxv_int(1)) == BX_OK);
+        for (int k = 1; k < good_n[gi]; k++) {
+            BxValue parent = bxv_none();
+            CHECK(bloomx_list_new(in, &parent) == BX_OK);
+            CHECK(bloomx_list_push(in, parent, c) == BX_OK);
+            c = parent;
+        }
+        st = bloomx_call(in, "id", 1, &c, &r);
+        CHECK(st == BX_OK && r.type == BX_LIST);
+        if (st != BX_OK)
+            printf("    p0 chain %d rejected: [%s]\n", good_n[gi],
+                   bloomx_last_error(in, NULL, NULL));
+    }
+
+    {
+        BxValue c = bxv_none();
+        CHECK(bloomx_list_new(in, &c) == BX_OK);
+        CHECK(bloomx_list_push(in, c, bxv_int(1)) == BX_OK);
+        for (int k = 1; k < 1002; k++) {
+            BxValue parent = bxv_none();
+            CHECK(bloomx_list_new(in, &parent) == BX_OK);
+            CHECK(bloomx_list_push(in, parent, c) == BX_OK);
+            c = parent;
+        }
+        st = bloomx_call(in, "id", 1, &c, &r);
+        CHECK(st == BX_ERR_ARGUMENT);
+        msg = bloomx_last_error(in, NULL, NULL);
+        if (st != BX_ERR_ARGUMENT || !strstr(msg, "nested too deeply"))
+            printf("    p0 chain 1002: status %d msg [%s]\n", st, msg);
+        CHECK(strstr(msg, "nested too deeply") != NULL);
+        st = bloomx_call(in, "one", 0, NULL, &r);
+        CHECK(st == BX_OK && r.type == BX_INT && r.v.i == 1);
+    }
+
+    /* G. D18: a BX_STR with embedded NUL bytes truncates at the first NUL */
+    BxValue sv;
+    memset(&sv, 0, sizeof sv);
+    sv.type = BX_STR;
+    sv.v.s = "a\0b";
+    CHECK(bloomx_set(in, "svar", &sv) == BX_OK);
+    CHECK(bloomx_get(in, "svar", &g) == BX_OK && g.type == BX_STR &&
+          g.v.s != NULL && strcmp(g.v.s, "a") == 0);
+    r = bxv_none();
+    st = bloomx_call(in, "slen", 1, &sv, &r);
+    CHECK(st == BX_OK && r.type == BX_INT && r.v.i == 1);
+
+    bloomx_destroy(in);
+    return ok;
+}
+
+
+/* ── D1: capability mask (default deny, explicit grants) ─────────────────── */
+
+static int d1_denied(BloomXInstance *in, const char *fn, int argc, BxValue *argv,
+                     const char *what, const char *cap, int *ok) {
+    BxValue r = bxv_none();
+    int st = bloomx_call(in, fn, argc, argv, &r);
+    const char *msg = bloomx_last_error(in, NULL, NULL);
+    const char *code = bloomx_error_code(in);
+    char want[160];
+    snprintf(want, sizeof want, "capability denied: %s (%s)", what, cap);
+    if (st != BX_ERR_RUNTIME || !strstr(msg, want) || strcmp(code, "E300") != 0) {
+        printf("    FAIL d1_denied(%s): want [%s], got st=%d code=[%s] msg=[%s]\n",
+               fn, want, st, code, msg);
+        *ok = 0;
+    }
+    return st;
+}
+
+static int h_d1_setcaps(BloomXInstance *in, void *ud, int argc, const BxValue *argv, BxValue *out) {
+    (void)ud; (void)argc; (void)argv;
+    *out = bxv_int(bloomx_set_capabilities(in, BX_CAP_ALL));
+    return 0;
+}
+
+static int t_d1_caps(void) {
+    int ok = 1;
+    char p[512], m[512];
+    snprintf(p, sizeof p, "%s/d1_target.txt", g_tmpdir);
+    snprintf(m, sizeof m, "%s/d1_mod.bx", g_tmpdir);
+    write_file(m, "func twice(x) -> any: [ <~ x * 2 ]\n");
+
+    static const char *src =
+        "func rd(p) -> any: [ <~ io.read_file(p) ]\n"
+        "func wr(p, t) -> any: [ <~ io.write_file(p, t) ]\n"
+        "func ex(p) -> any: [ <~ io.exists(p) ]\n"
+        "func dl(p) -> any: [ <~ io.delete_file(p) ]\n"
+        "func ap(p, t) -> any: [ <~ io.append_file(p, t) ]\n"
+        "func pr2(p, c) -> any: [ <~ proc.run(p, /[\"-c\", c]) ]\n"
+        "func nt() -> any: [ <~ net.tcp() ]\n"
+        "func nc(h) -> any: [ <~ net.close(h) ]\n"
+        "func sf(h, p) -> any: [ <~ net.send_file(h, p) ]\n"
+        "func rf(h, p) -> any: [ <~ net.recv_file(h, p) ]\n"
+        "func ping() -> any: [ <~ 42 ]\n"
+        "func caught() -> any: [\n"
+        "    try: [\n"
+        "        letx x: io.read_file(\"/nonexistent-bx\")\n"
+        "        <~ \"no\"\n"
+        "    ] catch e: [ <~ \"caught\" ]\n"
+        "]\n";
+
+    /* default deny */
+    BloomXInstance *in = bloomx_create(NULL);
+    CHECK(in != NULL);
+    if (!in) return 0;
+    CHECK(bloomx_capabilities(in) == BX_CAP_NONE);
+    CHECK(bloomx_load_source(in, src, "d1_deny") == BX_OK);
+    BxValue vp = bxv_str(p);
+    d1_denied(in, "rd", 1, &vp, "io.read_file", "BX_CAP_IO", &ok);
+    BxValue wa[2] = { bxv_str(p), bxv_str("x") };
+    d1_denied(in, "wr", 2, wa, "io.write_file", "BX_CAP_IO", &ok);
+    CHECK(access(p, F_OK) != 0);
+    d1_denied(in, "ex", 1, &vp, "io.exists", "BX_CAP_IO", &ok);
+    d1_denied(in, "dl", 1, &vp, "io.delete_file", "BX_CAP_IO", &ok);
+    d1_denied(in, "ap", 2, wa, "io.append_file", "BX_CAP_IO", &ok);
+    CHECK(access(p, F_OK) != 0);
+    char marker[512];
+    snprintf(marker, sizeof marker, "%s/d1_proc_marker", g_tmpdir);
+    char cmd[600];
+    snprintf(cmd, sizeof cmd, "echo made > %s", marker);
+    BxValue pa[2];
+    BxValue r;
+    pa[0] = bxv_str("/bin/sh");
+    pa[1] = bxv_str(cmd);
+    d1_denied(in, "pr2", 2, pa, "proc.run", "BX_CAP_PROC", &ok);
+    CHECK(access(marker, F_OK) != 0);
+    d1_denied(in, "nt", 0, NULL, "net.tcp", "BX_CAP_NET", &ok);
+    /* N3: no caps at all -> the NET check is reported first */
+    {
+        BxValue fa[2] = { bxv_int(-1), bxv_str(p) };
+        d1_denied(in, "sf", 2, fa, "net.send_file", "BX_CAP_NET", &ok);
+        d1_denied(in, "rf", 2, fa, "net.recv_file", "BX_CAP_NET", &ok);
+    }
+    CHECK(bloomx_call(in, "caught", 0, NULL, &r) == BX_OK && r.type == BX_STR && strcmp(r.v.s, "caught") == 0);
+    CHECK(bloomx_call(in, "ping", 0, NULL, &r) == BX_OK && r.v.i == 42);
+    /* top-level resonate denied */
+    char rsrc[700];
+    snprintf(rsrc, sizeof rsrc, "resonate \"%s\" as sm\nfunc f() -> any: [ <~ sm.twice(3) ]\n", m);
+    int st = bloomx_load_source(in, rsrc, "d1_imp_deny");
+    CHECK(st == BX_ERR_RUNTIME);
+    CHECK(strstr(bloomx_last_error(in, NULL, NULL), "capability denied: resonate/import (BX_CAP_IMPORT)") != NULL);
+    CHECK(bloomx_error_code(in) && strcmp(bloomx_error_code(in), "E300") == 0);
+    CHECK(bloomx_call(in, "ping", 0, NULL, &r) == BX_OK && r.v.i == 42);
+    bloomx_destroy(in);
+
+    /* BX_CAP_IO only: io works, others stay denied */
+    BloomXInstance *io = bloomx_create(NULL);
+    CHECK(io != NULL);
+    if (io) {
+        CHECK(bloomx_set_capabilities(io, BX_CAP_IO) == BX_OK);
+        CHECK(bloomx_capabilities(io) == BX_CAP_IO);
+        CHECK(bloomx_load_source(io, src, "d1_io") == BX_OK);
+        CHECK(bloomx_call(io, "wr", 2, wa, &r) == BX_OK);
+        BxValue ta[2] = { bxv_str(p), bxv_str("def") };
+        CHECK(bloomx_call(io, "ap", 2, ta, &r) == BX_OK);
+        CHECK(bloomx_call(io, "rd", 1, &vp, &r) == BX_OK && r.type == BX_STR && strcmp(r.v.s, "xdef") == 0);
+        CHECK(bloomx_call(io, "ex", 1, &vp, &r) == BX_OK && r.v.i == 1);
+        CHECK(bloomx_call(io, "dl", 1, &vp, &r) == BX_OK);
+        CHECK(bloomx_call(io, "ex", 1, &vp, &r) == BX_OK && r.v.i == 0);
+        d1_denied(io, "pr2", 2, pa, "proc.run", "BX_CAP_PROC", &ok);
+        d1_denied(io, "nt", 0, NULL, "net.tcp", "BX_CAP_NET", &ok);
+        bloomx_destroy(io);
+    }
+
+    /* import + list helpers; import without shells */
+    char lsrc[700];
+    snprintf(lsrc, sizeof lsrc,
+        "resonate \"%s\" as sm\n"
+        "func f() -> any: [ <~ sm.twice(3) ]\n"
+        "func s() -> any: [ <~ sum(/[1, 2, 3]) ]\n", m);
+    BloomXInstance *im = bloomx_create(getenv("BLOOMX_STDLIB"));
+    CHECK(im != NULL);
+    if (im) {
+        int ld = bloomx_load_source(im, lsrc, "d1_imp_deny2");
+        CHECK(ld == BX_ERR_RUNTIME);
+        CHECK(strstr(bloomx_last_error(im, NULL, NULL), "capability denied: resonate/import (BX_CAP_IMPORT)") != NULL);
+        /* list helpers preload is not gated */
+        CHECK(bloomx_load_source(im, "func s() -> any: [ <~ sum(/[1, 2, 3]) ]\nfunc ping() -> any: [ <~ 5 ]\n", "d1_list") == BX_OK);
+        CHECK(bloomx_call(im, "s", 0, NULL, &r) == BX_OK && r.v.i == 6);
+        /* the failed load already started the instance: capabilities are
+           locked now (the grant case uses a fresh instance below) */
+        CHECK(bloomx_set_capabilities(im, BX_CAP_IMPORT) == BX_ERR_ARGUMENT);
+        bloomx_destroy(im);
+    }
+    im = bloomx_create(getenv("BLOOMX_STDLIB"));
+    CHECK(im != NULL);
+    if (im) {
+        CHECK(bloomx_set_capabilities(im, BX_CAP_IMPORT) == BX_OK);
+        CHECK(bloomx_load_source(im, lsrc, "d1_imp_ok") == BX_OK);
+        CHECK(bloomx_call(im, "f", 0, NULL, &r) == BX_OK && r.v.i == 6);
+        CHECK(bloomx_call(im, "s", 0, NULL, &r) == BX_OK && r.v.i == 6);
+        /* import only: a foreign module is refused at compile */
+        bloomx_destroy(im);
+    }
+
+    /* FFI gating */
+    if (ensure_embed_ffi_fixture()) {
+        char fsrc[1200];
+        snprintf(fsrc, sizeof fsrc,
+            "resonate \"%s\" as fx\n"
+            "func getv() -> any: [ <~ fx.fx_hval(fx.fx_mk_handle(5)) ]\n", g_embed_ffi_mod);
+        BloomXInstance *a = bloomx_create(NULL);
+        CHECK(a != NULL);
+        if (a) {
+            CHECK(bloomx_set_capabilities(a, BX_CAP_IMPORT) == BX_OK);
+            int ld = bloomx_load_source(a, fsrc, "d1_ffi_off");
+            CHECK(ld == BX_ERR_RUNTIME);
+            CHECK(strstr(bloomx_last_error(a, NULL, NULL), "not granted BX_CAP_FFI") != NULL);
+            CHECK(bloomx_load_source(a, "func ping() -> any: [ <~ 9 ]\n", "d1_ffi_ping") == BX_OK);
+            CHECK(bloomx_call(a, "ping", 0, NULL, &r) == BX_OK && r.v.i == 9);
+            bloomx_destroy(a);
+        }
+        a = bloomx_create(NULL);
+        CHECK(a != NULL);
+        if (a) {
+            CHECK(bloomx_set_capabilities(a, BX_CAP_IMPORT | BX_CAP_FFI) == BX_OK);
+            CHECK(bloomx_load_source(a, fsrc, "d1_ffi_on") == BX_OK);
+            CHECK(bloomx_call(a, "getv", 0, NULL, &r) == BX_OK && r.v.i == 5);
+            bloomx_destroy(a);
+        }
+        /* main-script foreign: denied without FFI, allowed with FFI */
+        char gsrc[700];
+        snprintf(gsrc, sizeof gsrc,
+            "foreign \"%s\": [\n  func fx_hval(p: handle) -> int64\n]\n"
+            "func one() -> any: [ <~ 1 ]\n", g_embed_ffi_lib);
+        a = bloomx_create(NULL);
+        CHECK(a != NULL);
+        if (a) {
+            int ld = bloomx_load_source(a, gsrc, "d1_ffi_main_off");
+            CHECK(ld == BX_ERR_RUNTIME);
+            CHECK(strstr(bloomx_last_error(a, NULL, NULL), "not granted BX_CAP_FFI") != NULL);
+            bloomx_destroy(a);
+        }
+        a = bloomx_create(NULL);
+        CHECK(a != NULL);
+        if (a) {
+            CHECK(bloomx_set_capabilities(a, BX_CAP_FFI) == BX_OK);
+            CHECK(bloomx_load_source(a, gsrc, "d1_ffi_main_on") == BX_OK);
+            CHECK(bloomx_call(a, "one", 0, NULL, &r) == BX_OK && r.v.i == 1);
+            bloomx_destroy(a);
+        }
+    } else {
+        printf("    SKIP d1 FFI part: fixture build failed (gcc?)\n");
+    }
+
+    /* net grant: net.tcp and net.close work, io stays denied */
+    BloomXInstance *nn = bloomx_create(NULL);
+    CHECK(nn != NULL);
+    if (nn) {
+        CHECK(bloomx_set_capabilities(nn, BX_CAP_NET) == BX_OK);
+        CHECK(bloomx_load_source(nn, src, "d1_net") == BX_OK);
+        int stn = bloomx_call(nn, "nt", 0, NULL, &r);
+        CHECK(stn == BX_OK && r.type == BX_INT);
+        if (stn == BX_OK) {
+            BxValue h = r;
+            /* N3: network alone must not open files.  send_file/recv_file
+               are denied on the missing BX_CAP_IO, and recv_file's
+               destination is never created. */
+            char sp[512], dp[512];
+            snprintf(sp, sizeof sp, "%s/d1_send_src.txt", g_tmpdir);
+            snprintf(dp, sizeof dp, "%s/d1_recv_dst.txt", g_tmpdir);
+            write_file(sp, "secret\n");
+            BxValue sfargs[2] = { h, bxv_str(sp) };
+            BxValue rfargs[2] = { h, bxv_str(dp) };
+            d1_denied(nn, "sf", 2, sfargs, "net.send_file", "BX_CAP_IO", &ok);
+            d1_denied(nn, "rf", 2, rfargs, "net.recv_file", "BX_CAP_IO", &ok);
+            CHECK(access(dp, F_OK) != 0);
+            CHECK(bloomx_call(nn, "nc", 1, &h, &r) == BX_OK);
+        }
+        d1_denied(nn, "rd", 1, &vp, "io.read_file", "BX_CAP_IO", &ok);
+        bloomx_destroy(nn);
+    }
+
+    /* N3: NET|IO passes both capability gates (the unconnected socket then
+       fails later in net.c, not with a capability error) */
+    BloomXInstance *ni = bloomx_create(NULL);
+    CHECK(ni != NULL);
+    if (ni) {
+        CHECK(bloomx_set_capabilities(ni, BX_CAP_NET | BX_CAP_IO) == BX_OK);
+        CHECK(bloomx_load_source(ni, src, "d1_net_io") == BX_OK);
+        int sti = bloomx_call(ni, "nt", 0, NULL, &r);
+        CHECK(sti == BX_OK && r.type == BX_INT);
+        if (sti == BX_OK) {
+            BxValue h = r;
+            char sp[512], dp[512];
+            snprintf(sp, sizeof sp, "%s/d1_send_src.txt", g_tmpdir);
+            snprintf(dp, sizeof dp, "%s/d1_recv_dst2.txt", g_tmpdir);
+            BxValue sfargs[2] = { h, bxv_str(sp) };
+            BxValue rfargs[2] = { h, bxv_str(dp) };
+            BxValue o = bxv_none();
+            int s1 = bloomx_call(ni, "sf", 2, sfargs, &o);
+            const char *m1 = bloomx_last_error(ni, NULL, NULL);
+            if (strstr(m1 ? m1 : "", "capability denied")) {
+                printf("    FAIL n3: NET|IO send_file still capability-denied: %s\n", m1);
+                ok = 0;
+            }
+            (void)s1;
+            int s2 = bloomx_call(ni, "rf", 2, rfargs, &o);
+            const char *m2 = bloomx_last_error(ni, NULL, NULL);
+            if (strstr(m2 ? m2 : "", "capability denied")) {
+                printf("    FAIL n3: NET|IO recv_file still capability-denied: %s\n", m2);
+                ok = 0;
+            }
+            (void)s2;
+            CHECK(bloomx_call(ni, "nc", 1, &h, &o) == BX_OK);
+        }
+        bloomx_destroy(ni);
+    }
+
+    /* set_capabilities rules */
+    CHECK(bloomx_set_capabilities(NULL, BX_CAP_ALL) == BX_ERR_ARGUMENT);
+    CHECK(bloomx_capabilities(NULL) == 0);
+    BloomXInstance *sc = bloomx_create(NULL);
+    CHECK(sc != NULL);
+    if (sc) {
+        CHECK(bloomx_set_capabilities(sc, 1u << 31) == BX_ERR_ARGUMENT);
+        CHECK(bloomx_capabilities(sc) == BX_CAP_NONE);
+        CHECK(bloomx_set_capabilities(sc, BX_CAP_IO) == BX_OK);
+        CHECK(bloomx_capabilities(sc) == BX_CAP_IO);
+        CHECK(bloomx_set_capabilities(sc, BX_CAP_ALL) == BX_OK);
+        CHECK(bloomx_capabilities(sc) == BX_CAP_ALL);
+        CHECK(bloomx_register(sc, "try_set", h_d1_setcaps, NULL) == BX_OK);
+        CHECK(bloomx_load_source(sc, "func ping() -> any: [ <~ 3 ]\nfunc go() -> any: [ <~ try_set() ]\n", "d1_sc") == BX_OK);
+        CHECK(bloomx_set_capabilities(sc, BX_CAP_IO) == BX_ERR_ARGUMENT);
+        CHECK(bloomx_capabilities(sc) == BX_CAP_ALL);
+        CHECK(bloomx_call(sc, "ping", 0, NULL, &r) == BX_OK && r.v.i == 3);
+        bloomx_destroy(sc);
+    }
+    BloomXInstance *cb = bloomx_create(NULL);
+    CHECK(cb != NULL);
+    if (cb) {
+        CHECK(bloomx_register(cb, "try_set", h_d1_setcaps, NULL) == BX_OK);
+        CHECK(bloomx_load_source(cb, "func go() -> any: [ <~ try_set() ]\n", "d1_cb") == BX_OK);
+        CHECK(bloomx_call(cb, "go", 0, NULL, &r) == BX_OK && r.v.i == BX_ERR_ARGUMENT);
+        CHECK(bloomx_capabilities(cb) == BX_CAP_NONE);
+        bloomx_destroy(cb);
+    }
+    return ok;
+}
+
+/* ── D6: interned string literals are freed when an instance is destroyed ── */
+
+static long proc_rss_kb(void) {
+    FILE *f = fopen("/proc/self/status", "r");
+    if (!f) return -1;
+    char line[256];
+    long kb = -1;
+    while (fgets(line, sizeof line, f)) {
+        if (strncmp(line, "VmRSS:", 6) == 0) {
+            if (sscanf(line + 6, "%ld", &kb) != 1) kb = -1;
+            break;
+        }
+    }
+    fclose(f);
+    return kb;
+}
+
+/* In-use malloc bytes (glibc >= 2.33).  Unlike RSS this is not masked by a
+   heap region that earlier tests already faulted in: a leaked literal stays
+   counted here even when the allocator reuses resident pages for it. */
+static long heap_inuse_kb(void) {
+#ifdef D6_HAVE_MALLINFO2
+    struct mallinfo2 mi = mallinfo2();
+    return (long)(mi.uordblks / 1024);
+#else
+    return -1;
+#endif
+}
+
+static int t_d6_literal_reclaim(void) {
+    int ok = 1;
+    enum { D6_LIT = 256 * 1024, D6_N = 40 };
+    char *src = (char *)malloc((size_t)D6_LIT + 64);
+    CHECK(src != NULL);
+    if (!src) return 0;
+    char *p = src;
+    memcpy(p, "func big() -> any: [ <~ \"", 25); p += 25;
+    char *lit = p;
+    p += D6_LIT;
+    memcpy(p, "\" ]\n", 5);
+    p += 4;
+    *p = '\0';
+
+    /* Two warm-up rounds: lets the allocator settle so the RSS delta means
+       "retained after destroy", not first-use arenas. */
+    for (int i = 0; i < 2; i++) {
+        memset(lit, 'a' + i, D6_LIT);
+        BloomXInstance *in = bloomx_create(NULL);
+        CHECK(in != NULL);
+        if (!in) { free(src); return 0; }
+        CHECK(bloomx_load_source(in, src, "d6_warm") == BX_OK);
+        BxValue r = bxv_int(0);
+        CHECK(bloomx_call(in, "big", 0, NULL, &r) == BX_OK &&
+              r.type == BX_STR && (int)strlen(r.v.s) == D6_LIT);
+        bloomx_destroy(in);
+    }
+
+    long rss0 = proc_rss_kb();
+    long heap0 = heap_inuse_kb();
+    for (int i = 0; i < D6_N; i++) {
+        /* unique literal per instance: differs in the first two bytes */
+        memset(lit, 'a' + (i % 26), D6_LIT);
+        lit[1] = (char)('0' + (i / 26));
+        BloomXInstance *in = bloomx_create(NULL);
+        CHECK(in != NULL);
+        if (!in) { free(src); return 0; }
+        CHECK(bloomx_load_source(in, src, "d6") == BX_OK);
+        BxValue r = bxv_int(0);
+        CHECK(bloomx_call(in, "big", 0, NULL, &r) == BX_OK &&
+              r.type == BX_STR && (int)strlen(r.v.s) == D6_LIT &&
+              r.v.s[0] == lit[0] && r.v.s[1] == lit[1]);
+        bloomx_destroy(in);
+    }
+    long rss1 = proc_rss_kb();
+    long heap1 = heap_inuse_kb();
+    free(src);
+
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+    /* ASan/TSan intercept malloc: mallinfo2 and RSS measure the wrong thing.
+       The leak checker / sanitizer gate covers this path instead. */
+    (void)rss0; (void)rss1; (void)heap0; (void)heap1;
+#else
+    /* Without the fix 40 x 256 KiB = 10 MiB of literals stay allocated. */
+    printf("    d6 heap in use: %ld KiB -> %ld KiB (delta %ld KiB; leaked would be ~%d KiB); rss delta %ld KiB\n",
+           heap0, heap1, heap1 - heap0, D6_N * D6_LIT / 1024, rss1 - rss0);
+    if (heap0 > 0 && heap1 > 0)
+        CHECK(heap1 - heap0 < 4 * 1024);
+    else if (rss0 > 0 && rss1 > 0)
+        CHECK(rss1 - rss0 < 5 * 1024);
+#endif
+    return ok;
+}
+
+/* ── D7: net buffers are charged to the budget; FFI handle table is capped ── */
+
+static int t_d7_bounds(void) {
+    int ok = 1;
+    BxValue r = bxv_none();
+
+    /* (a) net.* per-instance state (socket table + buffers) is counted: a
+       budget too small for the socket table (about 40 KiB) leaves room to
+       load the script, then makes net.tcp() raise the uncatchable
+       memory-limit error instead of allocating uncounted host memory. */
+    BloomXInstance *in = bloomx_create(NULL);
+    CHECK(in != NULL);
+    if (in) {
+        CHECK(bloomx_set_capabilities(in, BX_CAP_NET) == BX_OK);
+        BxLimits lim = { 0, 65536 };
+        CHECK(bloomx_set_limits(in, &lim) == BX_OK);
+        CHECK(bloomx_load_source(in, "func tcp() -> any: [ <~ net.tcp() ]\n", "d7_net") == BX_OK);
+        CHECK(bloomx_call(in, "tcp", 0, NULL, &r) == BX_ERR_LIMIT);
+        CHECK(strstr(bloomx_last_error(in, NULL, NULL), "memory limit exceeded") != NULL);
+        bloomx_destroy(in);
+    }
+    /* default budget: net.tcp works and the handle closes cleanly */
+    BloomXInstance *ok_in = bloomx_create(NULL);
+    CHECK(ok_in != NULL);
+    if (ok_in) {
+        CHECK(bloomx_set_capabilities(ok_in, BX_CAP_NET) == BX_OK);
+        CHECK(bloomx_load_source(ok_in,
+            "func tcp() -> any: [ <~ net.tcp() ]\n"
+            "func cls(h) -> any: [ <~ net.close(h) ]\n", "d7_net_ok") == BX_OK);
+        r = bxv_none();
+        CHECK(bloomx_call(ok_in, "tcp", 0, NULL, &r) == BX_OK && r.type == BX_INT);
+        CHECK(bloomx_call(ok_in, "cls", 1, &r, &r) == BX_OK);
+        bloomx_destroy(ok_in);
+    }
+
+    /* (b) FFI handle table: capped at BX_FFI_MAX_HANDLES (16384 slots; slot 0
+       is unused, so 16383 live handles) per instance.  Filling it works, one
+       more handle is an ordinary runtime error, and the instance keeps
+       working afterwards. */
+    if (!ensure_embed_ffi_fixture()) {
+        printf("    SKIP t_d7_bounds (ffi part): fixture build failed\n");
+        return ok;
+    }
+    char src[1200];
+    snprintf(src, sizeof src,
+        "resonate \"%s\" as fx\n"
+        "letx keep: none\n"
+        "func fill(n) -> any: [\n"
+        "    letx i: 0\n"
+        "    cycle while i <| n: [\n"
+        "        letx h: fx.fx_mk_handle(i + 1)\n"
+        "        if i == 0: [ keep = h ]\n"
+        "        i = i + 1\n"
+        "    ]\n"
+        "    <~ i\n"
+        "]\n"
+        "func vkeep() -> any: [ <~ fx.fx_hval(keep) ]\n", g_embed_ffi_mod);
+    BloomXInstance *fx = bloomx_create(NULL);
+    CHECK(fx != NULL);
+    if (fx) {
+        CHECK(bloomx_set_capabilities(fx, BX_CAP_IMPORT | BX_CAP_FFI) == BX_OK);
+        CHECK(bloomx_load_source(fx, src, "d7_ffi") == BX_OK);
+        BxValue n = bxv_int(16383);
+        r = bxv_none();
+        CHECK(bloomx_call(fx, "fill", 1, &n, &r) == BX_OK && r.v.i == 16383);
+        n = bxv_int(1);
+        CHECK(bloomx_call(fx, "fill", 1, &n, &r) == BX_ERR_RUNTIME);
+        CHECK(strstr(bloomx_last_error(fx, NULL, NULL), "16384-handle limit") != NULL);
+        r = bxv_none();
+        CHECK(bloomx_call(fx, "vkeep", 0, NULL, &r) == BX_OK && r.v.i == 1);
+        bloomx_destroy(fx);
+    }
+    return ok;
+}
+
+/* ── D19: host function names must be script identifiers ─────────────────── */
+static int h_d19(BloomXInstance *in, void *ud, int argc, const BxValue *argv, BxValue *ret) {
+    (void)in; (void)argv;
+    *ret = bxv_int((int64_t)(intptr_t)ud + argc);
+    return 0;
+}
+
+static int t_d19_names(void) {
+    int ok = 1;
+    BloomXInstance *in = bloomx_create(NULL);
+    CHECK(in != NULL);
+    if (!in) return 0;
+    static const char *bad[] = { "a b", "\x01tmp", "1abc", "has.dot", "", "x-y", "tab\there" };
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        CHECK(bloomx_register(in, bad[i], h_d19, (void *)1) == BX_ERR_ARGUMENT);
+        if (bad[i][0])
+            CHECK(strstr(bloomx_last_error(in, NULL, NULL), "not a valid identifier") != NULL);
+    }
+    CHECK(bloomx_register(in, NULL, h_d19, (void *)1) == BX_ERR_ARGUMENT);
+    CHECK(bloomx_register(in, "ok_name", h_d19, (void *)10) == BX_OK);
+    CHECK(bloomx_load_source(in,
+        "func call_ok() -> any: [ <~ ok_name(1, 2) ]\n", "d19") == BX_OK);
+    BxValue r = bxv_none();
+    CHECK(bloomx_call(in, "call_ok", 0, NULL, &r) == BX_OK && r.v.i == 12);
+    /* a rejected registration leaves no binding behind and does not replace
+       an existing valid one */
+    CHECK(bloomx_register(in, "ok name", h_d19, (void *)99) == BX_ERR_ARGUMENT);
+    CHECK(bloomx_call(in, "call_ok", 0, NULL, &r) == BX_OK && r.v.i == 12);
+    /* replacing a valid name still works */
+    CHECK(bloomx_register(in, "ok_name", h_d19, (void *)20) == BX_OK);
+    CHECK(bloomx_call(in, "call_ok", 0, NULL, &r) == BX_OK && r.v.i == 22);
+    bloomx_destroy(in);
+    return ok;
+}
+
 int main(void) {
     snprintf(g_tmpdir, sizeof g_tmpdir, "/tmp/bx_embed_test_%ld", (long)getpid());
     if (mkdir(g_tmpdir, 0700) != 0) {
@@ -2554,6 +3369,11 @@ int main(void) {
     RUN(t_ffi_handles_per_instance);
     RUN(t_ffi_callback_stale);
     RUN(t_ffi_callback_reentrant);
+    RUN(t_d1_caps);
+    RUN(t_d6_literal_reclaim);
+    RUN(t_d7_bounds);
+    RUN(t_p0_contract);
+    RUN(t_d19_names);
 
     char cmd[512];
     snprintf(cmd, sizeof cmd, "rm -rf %s", g_tmpdir);

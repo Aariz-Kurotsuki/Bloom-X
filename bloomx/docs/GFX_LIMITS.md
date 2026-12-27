@@ -96,7 +96,7 @@ reduce the number of painted cells.
 
 ## Status of the v1.5.1.1 graphics plan
 
-The plan is in `docs/BACKLOG_1.5.1.1.md`:
+The plan is in `docs/archive/planning/BACKLOG_1.5.1.1.md`:
 
 - **M3 — quality switch (done).** `gfx_aurora.bx` accepts
   `--quality high|balanced|fast`, prints the effective render grid at startup,

@@ -1,0 +1,16 @@
+import env;
+import string;
+
+int function main() {
+    let view = env.argument_table();
+    let result.Result<int64, int> pr = string.parse_int(view[0]);
+    let int64 n = match pr { Result.Ok(v) => v, Result.Err(e) => 0 as int64 };
+    var int64 sum = 0;
+    var int64 i = 0;
+    while (i < n) {
+        sum = sum + i;
+        i = i + 1;
+    }
+    print(sum);
+    return 0;
+}

@@ -1,0 +1,8 @@
+letx n: num.int(sys.args()[0])
+letx s: 0
+letx i: 0
+cycle while i <| n: [
+    s = s + i
+    i = i + 1
+]
+write(str.from(s) + "\n")

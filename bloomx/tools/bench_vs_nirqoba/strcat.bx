@@ -1,0 +1,8 @@
+letx n: 40000
+letx s: ""
+letx i: 0
+cycle while i <| n: [
+    s = s + "ab"
+    i = i + 1
+]
+write(str.from(str.len(s)) + "\n")

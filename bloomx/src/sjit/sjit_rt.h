@@ -42,6 +42,14 @@ char *sjit_rt_join(const BloomValue *list, const char *sep);
 char *sjit_rt_replace(const char *s, const char *old, const char *nw);
 int  sjit_rt_list_slice(const BloomValue *lst, long long start, long long end,
                         BloomValue *out, SjitExec *ex);
+/* P4-4: VM-exact list.merge (a's items then b's, cloned) and map.merge (a's
+   entries then b's; b wins on a conflict and the key moves to the end, like
+   OP_LIST_MERGE / OP_MAP_MERGE).  Error text matches the VM; the result is
+   an owned fresh container written into *out. */
+int  sjit_rt_list_merge(const BloomValue *a, const BloomValue *b,
+                        BloomValue *out, SjitExec *ex);
+int  sjit_rt_map_merge(const BloomValue *a, const BloomValue *b,
+                       BloomValue *out, SjitExec *ex);
 
 /* List helpers (Stage 3): mirror the VM list opcodes / COW primitives.
    Error-returning helpers return 0 on success, 1 on error (message in
@@ -56,6 +64,12 @@ int  sjit_rt_list_get(const BloomValue *lst, long long idx, BloomValue *out,
    VAL_STR into *out on success. */
 int  sjit_rt_str_get(const char *s, long long idx, BloomValue *out,
                      SjitExec *ex);
+/* P4: str.bytes() byte length and str.char() UTF-8 character (same rules as
+   vm.c OP_STR_BYTES / OP_STR_CHAR; range error "str.char() index out of
+   range").  sjit_rt_str_char writes an owned VAL_STR into *out on success. */
+long long sjit_rt_str_bytes(const char *s);
+int  sjit_rt_str_char(const char *s, long long idx, BloomValue *out,
+                      SjitExec *ex);
 int  sjit_rt_list_write(BloomValue *lst, long long idx, long long type,
                         unsigned long long payload, SjitExec *ex);
 int  sjit_rt_list_push(BloomValue *lst, long long type, unsigned long long payload,
@@ -91,5 +105,15 @@ void sjit_rt_drop_val(BloomValue *v);
 void sjit_rt_cap_export_scalar(BloomValue *dst, unsigned long long payload,
                                long long type);
 void sjit_rt_cap_export_box(BloomValue *dst, const BloomValue *src);
+/* U1b: settle owned cells copied out of a native frame discarded by a
+   helper longjmp.  Written capture cells replace their env slot
+   (env_slots[cap], dropped first); other capture cells and owned local/temp
+   cells release their heap reference.  snaps[] is indexed like ds[]. */
+struct SjitSlot;
+union SjitSnap;
+struct SjitCap;
+void sjit_rt_abort_settle(const struct SjitSlot *ds, union SjitSnap *snaps,
+                          int count, BloomValue *const *env_slots,
+                          const struct SjitCap *caps, int nc);
 
 #endif /* BLOOMX_SJIT_RT_H */

@@ -1,5 +1,5 @@
 /*
- * bloomx/jit/jit.h — Phase 1 of the native-code JIT (docs/JIT_PLAN.md).
+ * bloomx/jit/jit.h — Phase 1 of the native-code JIT (docs/archive/jit/JIT_PLAN.md).
  *
  * Two independent pieces, both free of VM dependencies so they can be
  * unit-tested on their own:

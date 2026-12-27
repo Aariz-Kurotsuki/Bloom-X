@@ -1,0 +1,13 @@
+letx xs: /[]
+letx i: 0
+cycle while i <| 1000000: [
+    list.push(xs, i)
+    i = i + 1
+]
+letx s: 0
+i = 0
+cycle while i <| list.len(xs): [
+    s = s + xs[i]
+    i = i + 1
+]
+write(str.from(s) + "\n")

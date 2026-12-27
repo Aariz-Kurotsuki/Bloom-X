@@ -47,9 +47,22 @@ typedef struct Env {
 /* Global env pointer for error-path cleanup */
 extern BX_TLS Env *g_bx_current_env;
 
-/* Intern an identifier name for the process lifetime.  Env keys and chunk
-   names are interned, so pointers compare equal iff the strings do. */
+/* Intern an identifier name for the lifetime of the active name table.  Env
+   keys and chunk names are interned, so pointers compare equal iff the
+   strings do.  The table is TLS; an embedded instance owns its own table and
+   frees it at destroy (D6), the CLI's table lives for the process. */
 const char *bx_intern(const char *s);
+
+typedef struct BxInternTable {
+    char **slots;
+    int    cap;
+    int    count;
+    int    owned;            /* 1: strings are freed by bx_name_table_free */
+} BxInternTable;
+
+void bx_name_table_get (BxInternTable *dst);   /* *dst = active table; TLS zeroed */
+void bx_name_table_set (BxInternTable *src);   /* active table = *src; *src zeroed */
+void bx_name_table_free(BxInternTable *t);     /* free slots and, if owned, strings */
 
 Env       *env_new      (Env *parent);
 Env       *env_retain   (Env *env);

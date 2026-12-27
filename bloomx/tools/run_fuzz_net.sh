@@ -4,17 +4,17 @@
 # Usage:
 #   tools/run_fuzz_net.sh [seconds] [corpus_dir]
 # Env:
-#   FUZZ_BIN    output binary path (default: /tmp/bloomx/bloomx_fuzz_net)
-#   FUZZ_CORPUS corpus directory (default: /tmp/bloomx/bloomx_fuzz_net_corpus)
+#   FUZZ_BIN    output binary path (default: /tmp/opencode/bloomx_fuzz_net)
+#   FUZZ_CORPUS corpus directory (default: /tmp/opencode/bloomx_fuzz_net_corpus)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
 SECONDS_TO_RUN="${1:-${FUZZ_SECONDS:-60}}"
-OUT="${FUZZ_BIN:-/tmp/bloomx/bloomx_fuzz_net}"
-CORPUS="${2:-${FUZZ_CORPUS:-/tmp/bloomx/bloomx_fuzz_net_corpus}}"
-ARTIFACT_DIR="${FUZZ_ARTIFACTS:-/tmp/bloomx/bloomx_fuzz_net_artifacts}"
+OUT="${FUZZ_BIN:-/tmp/opencode/bloomx_fuzz_net}"
+CORPUS="${2:-${FUZZ_CORPUS:-/tmp/opencode/bloomx_fuzz_net_corpus}}"
+ARTIFACT_DIR="${FUZZ_ARTIFACTS:-/tmp/opencode/bloomx_fuzz_net_artifacts}"
 CC_FUZZ="${CLANG:-clang}"
 if ! command -v "$CC_FUZZ" >/dev/null 2>&1; then
     echo "run_fuzz_net: '$CC_FUZZ' not found; libFuzzer needs clang (set CLANG=...)" >&2

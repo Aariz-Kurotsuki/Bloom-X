@@ -37,6 +37,10 @@ typedef struct SjitExec {
                                  spec order); written captures are exported
                                  back into it by the native epilogue, NULL
                                  when the spec has no captures */
+    void *frame_base;         /* U1b: rbp of the active native frame, stored
+                                 by the prologue (NULL before entry); the
+                                 run_spec abort handler reads owned cells
+                                 relative to it after a helper longjmp */
     BloomValue ret;           /* native return value */
     char err[256];            /* native error message */
     int err_line;

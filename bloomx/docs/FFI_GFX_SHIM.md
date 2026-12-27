@@ -92,7 +92,8 @@ foreign "shim/libbxgfx.so": [
 ]
 ```
 
-The first seven are the core shim surface. `get_pixel` and `inject_event` are documented
+The first seven are the proposed shim surface (§8 of
+`docs/archive/ffi/FFI_GATE3A_PROPOSAL.md`). `get_pixel` and `inject_event` are documented
 helpers for read-back and headless scripting; they use the same flat shapes.
 
 ### Windows and pixels

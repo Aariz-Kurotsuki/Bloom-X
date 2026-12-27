@@ -12,6 +12,7 @@
 
 #include "vm.h"
 #include "error.h"
+#include "limit.h"
 #include "tls_cleanup.h"
 #include "lexer.h"
 #include "help.h"
@@ -759,6 +760,78 @@ BX_TLS BxVmCtx *g_bx_cur_ctx = NULL;
    JIT compilers emit checkpoints only when this is non-NULL at compile time;
    the interpreter tests it at OP_LOOP / OP_CALL. */
 BX_TLS volatile unsigned char *g_bx_limit_flag = NULL;
+/* D2: default proc.run timeout of the entered instance in ms (0 = none; the
+   CLI and unlimited hosts that do not configure one).  Swapped by enter/leave
+   exactly like g_bx_limit_flag. */
+BX_TLS uint64_t g_bx_proc_timeout_ms = 0;
+/* D1: capability mask of the entered embedded instance (NULL = no gate: the
+   CLI, host-side setup, bridge/LSP compiles).  Swapped by enter/leave like
+   g_bx_limit_flag; the pointee is an instance field that cannot change while
+   the instance is running (bloomx_set_capabilities is refused then). */
+BX_TLS const unsigned *g_bx_caps = NULL;
+
+/* D2: the entered instance's time budget is used up: the watchdog set the
+   stop byte, or the deadline itself has passed (covers the instant before
+   the watchdog thread gets to run; the deadline is read-only while armed). */
+static int limit_expired(void) {
+    if (!g_bx_limit_flag) return 0;
+    if (__atomic_load_n(g_bx_limit_flag, __ATOMIC_ACQUIRE)) return 1;
+    const BxLimitBlock *b = (const BxLimitBlock *)(uintptr_t)g_bx_limit_flag;
+    return b->deadline_ns != 0 && bx_limit_mono_ns() >= b->deadline_ns;
+}
+
+/* D2: raise the uncatchable time-limit error (E901) if the budget has run
+   out.  Called after every operation that can block (sys.sleep, proc.run,
+   OP_READ, io.* file ops, net.* calls, host functions, FFI calls): without
+   it a call whose script finishes right after the blocking operation came
+   back BX_OK even though the budget was already gone.  When no time limit is
+   active this is one pointer test (the CLI pays nothing). */
+static void limit_check(VM *vm, int line, int col) {
+    if (limit_expired()) bx_limit_exceeded(vm, line, col);
+}
+
+/* D1: capability gate.  g_bx_caps is NULL whenever no embedded instance is
+   entered (CLI, bridge/LSP compiles, host-side setup) -> every capability is
+   allowed, exactly as before.  When an instance is entered, its mask decides:
+   a missing bit turns the operation into an ordinary catchable runtime error
+   (E300) and the instance stays usable.  This is a policy gate inside the VM,
+   not an OS sandbox. */
+static int cap_denied(unsigned cap) {
+    return g_bx_caps != NULL && (*g_bx_caps & cap) == 0;
+}
+
+static const char *cap_name(unsigned cap) {
+    switch (cap) {
+        case BX_CAP_IO:     return "BX_CAP_IO";
+        case BX_CAP_PROC:   return "BX_CAP_PROC";
+        case BX_CAP_NET:    return "BX_CAP_NET";
+        case BX_CAP_FFI:    return "BX_CAP_FFI";
+        case BX_CAP_IMPORT: return "BX_CAP_IMPORT";
+        default:            return "BX_CAP_UNKNOWN";
+    }
+}
+
+/* what: the builtin name shown in the message, e.g. "io.read_file". */
+static void cap_require(VM *vm, unsigned cap, int line, int col, const char *what) {
+    if (cap_denied(cap))
+        error_runtime(vm, line, col, "capability denied: %s (%s)", what, cap_name(cap));
+}
+
+/* D1: foreign-block policy for each compile entry point:
+   1 = allowed, 2 = denied by the entered instance's mask, 0 = rejected as
+   before for eval() / the REPL in the CLI. */
+static int caps_foreign_module(void) {
+    if (!g_bx_caps) return 1;                       /* CLI: scripts keep foreign */
+    return (*g_bx_caps & BX_CAP_FFI) ? 1 : 2;
+}
+static int caps_foreign_seeded(void) {
+    if (!g_bx_caps) return 0;                       /* CLI eval()/REPL: rejected */
+    return (*g_bx_caps & BX_CAP_FFI) ? 1 : 2;
+}
+static int caps_foreign_script(void) {
+    if (!g_bx_caps) return 1;
+    return (*g_bx_caps & BX_CAP_FFI) ? 1 : 2;
+}
 
 void bx_vm_ctx_enter(BxVmCtx *inst, BxVmCtx *outer) {
     outer->stdlib_path          = g_bloomx_stdlib_path;          g_bloomx_stdlib_path          = inst->stdlib_path;          inst->stdlib_path = NULL;
@@ -771,8 +844,13 @@ void bx_vm_ctx_enter(BxVmCtx *inst, BxVmCtx *outer) {
     outer->preload_in_progress  = g_preload_in_progress;         g_preload_in_progress         = inst->preload_in_progress;  inst->preload_in_progress = 0;
     outer->list_helpers_missing = g_list_helpers_missing;        g_list_helpers_missing        = inst->list_helpers_missing; inst->list_helpers_missing = 0;
     outer->limit_flag           = g_bx_limit_flag;               g_bx_limit_flag               = inst->limit_flag;           inst->limit_flag = NULL;
+    outer->proc_timeout_ms      = g_bx_proc_timeout_ms;          g_bx_proc_timeout_ms          = inst->proc_timeout_ms;      inst->proc_timeout_ms = 0;
+    outer->caps                 = g_bx_caps;                     g_bx_caps                     = inst->caps;                 inst->caps = NULL;
     outer->ffi_handles          = (void *)bx_ffi_handles;       bx_ffi_handles                = (BxFfiHandleSlot *)inst->ffi_handles; inst->ffi_handles = NULL;
     outer->ffi_handle_cap       = bx_ffi_handle_cap;            bx_ffi_handle_cap             = inst->ffi_handle_cap;       inst->ffi_handle_cap = 0;
+    bx_ffi_handle_hint_reset();
+    bx_lit_table_get(&outer->lits);   bx_lit_table_set(&inst->lits);
+    bx_name_table_get(&outer->names); bx_name_table_set(&inst->names);
     outer->prev_ctx             = (void *)g_bx_cur_ctx;
     g_bx_cur_ctx = inst;
 }
@@ -788,8 +866,13 @@ void bx_vm_ctx_leave(BxVmCtx *inst, BxVmCtx *outer) {
     inst->preload_in_progress  = g_preload_in_progress;         g_preload_in_progress         = outer->preload_in_progress;  outer->preload_in_progress = 0;
     inst->list_helpers_missing = g_list_helpers_missing;        g_list_helpers_missing        = outer->list_helpers_missing; outer->list_helpers_missing = 0;
     inst->limit_flag           = g_bx_limit_flag;               g_bx_limit_flag               = outer->limit_flag;           outer->limit_flag = NULL;
+    inst->proc_timeout_ms      = g_bx_proc_timeout_ms;          g_bx_proc_timeout_ms          = outer->proc_timeout_ms;      outer->proc_timeout_ms = 0;
+    inst->caps                 = g_bx_caps;                     g_bx_caps                     = outer->caps;                 outer->caps = NULL;
     inst->ffi_handles          = (void *)bx_ffi_handles;       bx_ffi_handles                = (BxFfiHandleSlot *)outer->ffi_handles; outer->ffi_handles = NULL;
     inst->ffi_handle_cap       = bx_ffi_handle_cap;            bx_ffi_handle_cap             = outer->ffi_handle_cap;      outer->ffi_handle_cap = 0;
+    bx_ffi_handle_hint_reset();
+    bx_lit_table_get(&inst->lits);    bx_lit_table_set(&outer->lits);
+    bx_name_table_get(&inst->names);  bx_name_table_set(&outer->names);
     g_bx_cur_ctx = (BxVmCtx *)outer->prev_ctx;
     outer->prev_ctx = NULL;
 }
@@ -830,9 +913,20 @@ void bx_vm_ctx_free(BxVmCtx *c) {
         c->ffi_handles = NULL;
         c->ffi_handle_cap = 0;
     }
+    /* D6: the instance's interned names and string literals.  Everything that
+       references them (root env, module envs, chunks, FFI blocks) has been
+       released above, so the strings can be freed here.  An unowned table
+       (should one ever be installed in a context) keeps its strings. */
+    bx_lit_table_free(&c->lits);
+    bx_name_table_free(&c->names);
     memset(c, 0, sizeof(*c));
 }
 
+
+/* D1: defined below; an imported file is compiled through it so its
+   allow_foreign mode follows the entered instance's BX_CAP_FFI bit. */
+static int compile_ast_impl(ASTNode *ast, Chunk *out, Env *seed_env,
+                            int allow_foreign);
 
 /* Merge all bindings from src into dst (deep-clone each value).  A plain
    `resonate` must not silently replace a name the importer already binds to a
@@ -1002,7 +1096,9 @@ static Env *module_get_or_load(const char *path, int line, VM *vm) {
                          (ASTNode *)mast);
         }
     }
-    compile_ast((ASTNode *)mast, &mchunk);
+    /* D1: an imported file may declare `foreign` only when the entered
+       instance was granted BX_CAP_FFI (CLI: always, as before). */
+    compile_ast_impl((ASTNode *)mast, &mchunk, NULL, caps_foreign_module());
     ast_free((ASTNode *)mast); mast = NULL;
     parser_free((Parser *)mp); mp = NULL;
     lexer_free((Lexer *)ml);   ml = NULL;
@@ -1065,7 +1161,8 @@ static Env *env_root_of(Env *e) {
 /* Shared body of OP_GET_INDEX_VAR / OP_GET_INDEX_SLOT: index a list, string
    or map held in *obj (never dropped here), drop idx and push the result.
    Mirrors the original inline handler, including its error messages. */
-static void vm_index_get(VM *vm, BloomValue *obj, BloomValue idx, int ln, int col) {
+static void vm_index_get(VM *vm, BloomValue *obj, BloomValue idx, int ln, int col,
+                         const char *site) {
     if (obj->type == VAL_LIST) {
         if (idx.type != VAL_INT) {
             value_drop(&idx);
@@ -1087,14 +1184,29 @@ static void vm_index_get(VM *vm, BloomValue *obj, BloomValue idx, int ln, int co
             value_drop(&idx);
             error_runtime(vm, ln, col, "string index must be an integer");
         }
-        char *ch = bx_utf8_char_at(obj->s, idx.i, NULL);
+        /* Round 4, item E: bx_utf8_char_at / val_str can raise a memory-limit
+           abort while idx and the character buffer are still held here. */
+        char *volatile ch = NULL;
+        ErrorGuard sg;
+        error_guard_push(&sg);
+        if (setjmp(sg.jmp) != 0) {
+            error_guard_pop(&sg);
+            if (ch) bx_free((void *)ch);
+            value_drop(&idx);
+            g_bx_abort_site = site;
+            error_rethrow();
+        }
+        ch = bx_utf8_char_at(obj->s, idx.i, NULL);
         if (!ch) {
+            error_guard_pop(&sg);
             value_drop(&idx);
             error_runtime(vm, ln, col, "string index out of range");
         }
-        BloomValue cv = val_str(ch);
-        bx_free(ch);
+        BloomValue cv = val_str((char *)ch);
+        bx_free((void *)ch);
+        ch = NULL;
         value_drop(&idx);
+        error_guard_pop(&sg);
         if (vm->stack_top >= vm->stack + STACK_MAX)
             error_runtime(vm, ln, col, "stack overflow: call or expression nesting too deep");
         *vm->stack_top++ = cv;
@@ -1113,7 +1225,17 @@ static void vm_index_get(VM *vm, BloomValue *obj, BloomValue idx, int ln, int co
                 error_runtime(vm, ln, col, "map index out of range (map keys are strings; an integer reads the key at that position)");
             }
             int slot = obj->map.order[i];
-            BloomValue key = val_str(obj->map.keys[slot]);
+            BloomValue key;
+            ErrorGuard kg;
+            error_guard_push(&kg);
+            if (setjmp(kg.jmp) != 0) {
+                error_guard_pop(&kg);
+                value_drop(&idx);
+                g_bx_abort_site = site;
+                error_rethrow();
+            }
+            key = val_str(obj->map.keys[slot]);
+            error_guard_pop(&kg);
             value_drop(&idx);
             if (vm->stack_top >= vm->stack + STACK_MAX)
                 error_runtime(vm, ln, col, "stack overflow: call or expression nesting too deep");
@@ -1253,7 +1375,8 @@ typedef struct {
     SymScope *sym_fn_base;     /* bottom scope of the current function body */
     SymState *sym_state;       /* owns every SymScope and collected errors  */
     int       sym_slots;       /* 1 = slot opcodes may be emitted           */
-    int       allow_foreign;   /* 1 = script / bridge compile, 0 = eval/REPL */
+    int       allow_foreign;   /* 1 = allowed, 0 = eval/REPL in the CLI,
+                                  2 = denied by the instance's capability mask */
 } Compiler;
 
 /* ── Symbol table helpers ────────────────────────────────────────────────── */
@@ -2752,10 +2875,14 @@ static void compile_node_inner(Compiler *c, ASTNode *node) {
         case NODE_FOREIGN: {
             if (c->in_function || c->scope_depth != 0)
                 error_compile(line, 0, "foreign declarations must be at top level");
-            if (!c->allow_foreign)
+            if (c->allow_foreign == 0)
                 error_compile(line, 0,
                     "foreign declarations are not allowed in eval() or the REPL "
                     "(use a script or bridge module)");
+            if (c->allow_foreign == 2)
+                error_compile(line, 0,
+                    "foreign declarations are not allowed: the embedded instance "
+                    "was not granted BX_CAP_FFI");
             const char *lib = node->str_val ? node->str_val : "";
 
             /* Gate 3b/3c: collect struct/callback declarations first; they
@@ -4198,14 +4325,18 @@ static int compile_ast_impl(ASTNode *ast, Chunk *out, Env *seed_env,
     return 0;
 }
 
-/* Top-level `foreign` is accepted in scripts, bridge modules and LSP checks.
-   eval() and the REPL use compile_ast_seeded and reject it. */
+/* Top-level `foreign` is accepted in scripts, bridge modules and LSP checks
+   (and inside an embedded instance only when BX_CAP_FFI was granted).
+   eval() and the REPL use compile_ast_seeded: in the CLI they reject it; in
+   an embedded instance they follow the instance's BX_CAP_FFI bit (D1), so the
+   host that granted FFI may use it in eval() too and a script cannot gain it
+   by eval(). */
 int compile_ast(ASTNode *ast, Chunk *out) {
-    return compile_ast_impl(ast, out, NULL, 1);
+    return compile_ast_impl(ast, out, NULL, caps_foreign_script());
 }
 
 int compile_ast_seeded(ASTNode *ast, Chunk *out, Env *seed_env) {
-    return compile_ast_impl(ast, out, seed_env, 0);
+    return compile_ast_impl(ast, out, seed_env, caps_foreign_seeded());
 }
 
 /* Current source column of the executing instruction (for error messages
@@ -4225,6 +4356,9 @@ static BX_TLS int g_vm_col = 0;
     } while (0)
 #define POP()       (*--vm->stack_top)
 #define PEEK(n)     (vm->stack_top[-1-(n)])
+/* Round 4, item F: record in the TLS abort-site tag which opcode cleanup
+   guard caught a memory-limit abort (read by embed.c / the abort tests). */
+#define ABORT_SITE(name) do { g_bx_abort_site = (name); } while (0)
 
 static double to_float_vm(BloomValue v) {
     return v.type == VAL_INT ? (double)v.i : v.f;
@@ -4326,36 +4460,53 @@ static void index_assign_fail(VM *vm, int ln, BloomValue *val, BloomValue *idxs,
    writes the copy back into its parent slot.  Takes ownership of *val and
    drops the indices on both success and failure. */
 static void assign_index_path(VM *vm, BloomValue *root, BloomValue *idxs,
-                              int depth, BloomValue *val, int ln) {
-    BloomValue *cur = root;
+                              int depth, BloomValue *val, int ln,
+                              BloomValue *owned_base, const char *site) {
+    /* Round 4, item E: bx_list_cow(), map_set() and map_get_slot_cow() can
+       raise a memory-limit abort after the operands (val, idxs, and for the
+       stack form base) were popped from the operand stack.  value_drop()
+       NULLs the payload fields, so dropping a value that an error path
+       (index_assign_fail) already dropped is safe. */
+    BloomValue *volatile cur = root;
+    ErrorGuard ig;
+    error_guard_push(&ig);
+    if (setjmp(ig.jmp) != 0) {
+        error_guard_pop(&ig);
+        value_drop(val);
+        for (int k = 0; k < depth; k++) value_drop(&idxs[k]);
+        if (owned_base) value_drop(owned_base);
+        g_bx_abort_site = site;
+        error_rethrow();
+    }
     for (int k = 0; k < depth; k++) {
+        BloomValue *c = cur;
         int last = (k == depth - 1);
         BloomValue *idx = &idxs[k];
-        if (!cur)
+        if (!c)
             index_assign_fail(vm, ln, val, idxs, depth, "index assignment target is not a container");
-        if (cur->type == VAL_LIST) {
+        if (c->type == VAL_LIST) {
             if (idx->type != VAL_INT)
                 index_assign_fail(vm, ln, val, idxs, depth, "list index must be an integer");
             long long i = idx->i;
-            if (i < 0) i += cur->list.len;
-            if (i < 0 || i >= cur->list.len)
+            if (i < 0) i += c->list.len;
+            if (i < 0 || i >= c->list.len)
                 index_assign_fail(vm, ln, val, idxs, depth, "list index out of range");
-            bx_list_cow(cur);
+            bx_list_cow(c);
             if (last) {
-                value_drop(&cur->list.items[i]);
-                cur->list.items[i] = *val;   /* take ownership */
+                value_drop(&c->list.items[i]);
+                c->list.items[i] = *val;   /* take ownership */
                 break;
             }
-            cur = &cur->list.items[i];
-        } else if (cur->type == VAL_MAP) {
+            cur = &c->list.items[i];
+        } else if (c->type == VAL_MAP) {
             if (idx->type != VAL_STR)
                 index_assign_fail(vm, ln, val, idxs, depth, "map key must be a string");
             if (last) {
-                map_set(cur, idx->s, *val);  /* map_set clones val */
+                map_set(c, idx->s, *val);  /* map_set clones val */
                 value_drop(val);
                 break;
             }
-            BloomValue *slot = map_get_slot_cow(cur, idx->s);
+            BloomValue *slot = map_get_slot_cow(c, idx->s);
             if (!slot)
                 index_assign_fail(vm, ln, val, idxs, depth, "key not found in map");
             cur = slot;
@@ -4363,6 +4514,7 @@ static void assign_index_path(VM *vm, BloomValue *root, BloomValue *idxs,
             index_assign_fail(vm, ln, val, idxs, depth, "index assign: not a list");
         }
     }
+    error_guard_pop(&ig);
     for (int k = 0; k < depth; k++) value_drop(&idxs[k]);
 }
 
@@ -4386,7 +4538,7 @@ BX_NOINLINE static void index_assign_path_op(VM *vm, BloomValue *root, const cha
         error_runtime(vm, ln, g_vm_col, "undefined variable in index assign");
     }
     (void)varname;
-    assign_index_path(vm, root, idxs, depth, &val, ln);
+    assign_index_path(vm, root, idxs, depth, &val, ln, NULL, "OP_INDEX_ASSIGN_PATH");
 }
 
 /* Pop [indices inner→outer, value, base] for OP_INDEX_ASSIGN_PATH_STACK. */
@@ -4395,7 +4547,7 @@ BX_NOINLINE static void index_assign_path_stack_op(VM *vm, int depth, int ln) {
     BloomValue idxs[16];
     for (int k = depth - 1; k >= 0; k--) idxs[k] = *--vm->stack_top;
     BloomValue base = *--vm->stack_top;
-    assign_index_path(vm, &base, idxs, depth, &val, ln);
+    assign_index_path(vm, &base, idxs, depth, &val, ln, &base, "OP_INDEX_ASSIGN_PATH_STACK");
     value_drop(&base);
 }
 
@@ -4907,7 +5059,19 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
                     v.func.closure_weak = 1;
                     env_release(vm->env);
                 }
+                /* Round 4, item E: env_set_local_move() resolves ownership of
+                   v before any memory-limit abort can escape (*v is VAL_NONE
+                   on abort: stored in the env chain or released inside), so
+                   the cleanup only tags the site. */
+                ErrorGuard dg;
+                error_guard_push(&dg);
+                if (setjmp(dg.jmp) != 0) {
+                    error_guard_pop(&dg);
+                    ABORT_SITE("OP_DEFINE");
+                    error_rethrow();
+                }
                 env_set_local_move(vm->env, frame->chunk->names[idx], &v);
+                error_guard_pop(&dg);
                 DISPATCH();
             }
             op_OP_SET: {
@@ -5028,7 +5192,7 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
                     PUSH(val_float(L.f + R.f));
                     DISPATCH();
                 }
-                BloomValue *dst = NULL;
+                BloomValue *volatile dst = NULL;
                 if (op == OP_APPEND_SLOT)
                     dst = env_slot_ptr_fast(vm->env, depth, ord, aname);
                 if (!dst)
@@ -5041,15 +5205,51 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
                            single reference the in-place append requires. */
                         bx_str_release(L.s);
                         L.type = VAL_NONE; L.s = NULL;
-                        if (bx_str_append_inplace(&dst->s, R.s, strlen(R.s))) {
-                            value_drop(&R);
-                            PUSH(value_clone(*dst));
-                            DISPATCH();
+                        {
+                            /* The in-place append grows by bx_realloc, which
+                               can raise an uncatchable memory-limit longjmp;
+                               R has been popped and is released before
+                               unwinding.  dst->s still owns the old buffer on
+                               that path. */
+                            ErrorGuard ag;
+                            volatile int grown;
+                            error_guard_push(&ag);
+                            if (setjmp(ag.jmp) != 0) {
+                                error_guard_pop(&ag);
+                                value_drop(&R);
+                                ABORT_SITE(op == OP_APPEND_SLOT ? "OP_APPEND_SLOT" : "OP_APPEND");
+                                error_rethrow();
+                            }
+                            grown = bx_str_append_inplace(&dst->s, R.s, strlen(R.s));
+                            error_guard_pop(&ag);
+                            if (grown) {
+                                value_drop(&R);
+                                PUSH(value_clone(*dst));
+                                DISPATCH();
+                            }
                         }
                         L = value_clone(*dst);   /* growth refused: rebuild */
                     }
                 }
-                aresult = vm_add_generic(vm, L, R, aln);
+                {
+                    /* vm_add_generic()'s bx_str_concat() can raise an
+                       uncatchable memory-limit longjmp after L/R were popped,
+                       so release both operands before unwinding.  Its own
+                       normal / catchable-error returns have already dropped
+                       them and value_drop() is idempotent, so this cleanup
+                       is safe on every path. */
+                    ErrorGuard vg;
+                    error_guard_push(&vg);
+                    if (setjmp(vg.jmp) != 0) {
+                        error_guard_pop(&vg);
+                        value_drop(&L);
+                        value_drop(&R);
+                        ABORT_SITE(op == OP_APPEND_SLOT ? "OP_APPEND_SLOT" : "OP_APPEND");
+                        error_rethrow();
+                    }
+                    aresult = vm_add_generic(vm, L, R, aln);
+                    error_guard_pop(&vg);
+                }
                 PUSH(aresult);
                 DISPATCH();
             }
@@ -5072,8 +5272,22 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
 
                 /* String concat for + */
                 if (op == OP_ADD && L.type == VAL_STR && R.type == VAL_STR) {
-                    result.type = VAL_STR;
-                    result.s = bx_str_concat(L.s, R.s);
+                    /* bx_str_concat() can raise an uncatchable memory-limit
+                       longjmp; L and R have been popped, so release them
+                       before unwinding. */
+                    BloomValue volatile vres;
+                    ErrorGuard cg;
+                    error_guard_push(&cg);
+                    if (setjmp(cg.jmp) != 0) {
+                        error_guard_pop(&cg);
+                        value_drop(&L); value_drop(&R);
+                        ABORT_SITE("OP_ADD");
+                        error_rethrow();
+                    }
+                    vres.type = VAL_STR;
+                    vres.s = bx_str_concat(L.s, R.s);
+                    error_guard_pop(&cg);
+                    result = vres;
                     value_drop(&L); value_drop(&R);
                     PUSH(result);
                     DISPATCH();
@@ -5254,8 +5468,19 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
                 const char *name = frame->chunk->names[name_idx];
                 BloomValue v = POP();
 
+                /* Round 4, item E: value_print() builds a display string with
+                   bx_malloc / bx_realloc; drop the popped operand on abort. */
+                ErrorGuard pg;
+                error_guard_push(&pg);
+                if (setjmp(pg.jmp) != 0) {
+                    error_guard_pop(&pg);
+                    value_drop(&v);
+                    ABORT_SITE("OP_PROBE");
+                    error_rethrow();
+                }
                 printf("[%s : %s] = ", name, value_type_name(v.type));
                 value_print(v);
+                error_guard_pop(&pg);
                 printf("\n");
 
                 value_drop(&v);
@@ -5427,17 +5652,35 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
                 int truth = value_truthy(cond);
                 value_drop(&cond);
                 if (!truth) {
+                    /* Round 4, item E: value_to_str() can raise a memory-limit
+                       abort; free the partial strings and drop the popped
+                       operands before unwinding. */
                     char err_msg[512];
-                    char *left_str = value_to_str(left);
-                    char *right_str = value_to_str(right);
+                    char *volatile left_str = NULL;
+                    char *volatile right_str = NULL;
+                    ErrorGuard ag;
+                    error_guard_push(&ag);
+                    if (setjmp(ag.jmp) != 0) {
+                        error_guard_pop(&ag);
+                        if (right_str) bx_free((void *)right_str);
+                        if (left_str) bx_free((void *)left_str);
+                        value_drop(&left);
+                        value_drop(&right);
+                        value_drop(&msg);
+                        ABORT_SITE("OP_ASSERT_CMP");
+                        error_rethrow();
+                    }
+                    left_str = value_to_str(left);
+                    right_str = value_to_str(right);
                     
                     if (msg.type == VAL_STR && msg.s) {
-                        snprintf(err_msg, sizeof(err_msg), "%s\n  left:  %s\n  right: %s", msg.s, left_str, right_str);
+                        snprintf(err_msg, sizeof(err_msg), "%s\n  left:  %s\n  right: %s", msg.s, (const char *)left_str, (const char *)right_str);
                     } else {
-                        snprintf(err_msg, sizeof(err_msg), "assertion failed\n  left:  %s\n  right: %s", left_str, right_str);
+                        snprintf(err_msg, sizeof(err_msg), "assertion failed\n  left:  %s\n  right: %s", (const char *)left_str, (const char *)right_str);
                     }
-                    bx_free(left_str);
-                    bx_free(right_str);
+                    bx_free((void *)left_str);
+                    bx_free((void *)right_str);
+                    error_guard_pop(&ag);
                     value_drop(&left);
                     value_drop(&right);
                     value_drop(&msg);
@@ -5514,15 +5757,38 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
                 if (arg_count == 1) {
                     BloomValue val = POP();
                     if (target->type == VAL_LIST) {
+                        /* Round 4, item E: bx_list_grow() can raise a
+                           memory-limit abort while `val` is still owned
+                           here; release it before unwinding. */
+                        ErrorGuard pig;
+                        error_guard_push(&pig);
+                        if (setjmp(pig.jmp) != 0) {
+                            error_guard_pop(&pig);
+                            value_drop(&val);
+                            ABORT_SITE("OP_PUSH_INTO");
+                            error_rethrow();
+                        }
                         int new_len = target->list.len + 1;
                         bx_list_grow(target, new_len);   /* COW when shared */
+                        error_guard_pop(&pig);
                         target->list.items[new_len - 1] = val;
                     } else if (target->type == VAL_MAP) {
                         if (val.type != VAL_STR) {
                             value_drop(&val);
                             error_runtime(vm, ln, CURR_COL(), "map key must be a string for ':>'");
                         }
+                        /* Round 4, item E: map_set() can raise a
+                           memory-limit abort; release the popped key. */
+                        ErrorGuard pig;
+                        error_guard_push(&pig);
+                        if (setjmp(pig.jmp) != 0) {
+                            error_guard_pop(&pig);
+                            value_drop(&val);
+                            ABORT_SITE("OP_PUSH_INTO");
+                            error_rethrow();
+                        }
                         map_set(target, val.s, val_none());
+                        error_guard_pop(&pig);
                         value_drop(&val);
                     } else {
                         value_drop(target);
@@ -5534,15 +5800,27 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
                     if (target->type == VAL_LIST && first.type == VAL_INT) {
                         /* Two-argument list form is (index, value), matching
                            maps' (key, value) order. */
-                        long long idx = first.i;
+                        long long volatile idx = first.i;
                         if (idx < 0) idx += target->list.len;
                         if (idx < 0 || idx > target->list.len) {
                             value_drop(&first);
                             value_drop(&second);
                             error_runtime(vm, ln, CURR_COL(), "list insert index out of range");
                         }
+                        /* Round 4, item E: bx_list_grow() can raise a
+                           memory-limit abort while first/second are owned. */
+                        ErrorGuard pig;
+                        error_guard_push(&pig);
+                        if (setjmp(pig.jmp) != 0) {
+                            error_guard_pop(&pig);
+                            value_drop(&first);
+                            value_drop(&second);
+                            ABORT_SITE("OP_PUSH_INTO");
+                            error_rethrow();
+                        }
                         int new_len = target->list.len + 1;
                         bx_list_grow(target, new_len);   /* COW when shared */
+                        error_guard_pop(&pig);
                         for (int i = new_len - 1; i > idx; i--)
                             target->list.items[i] = target->list.items[i - 1];
                         target->list.items[idx] = second;
@@ -5553,7 +5831,18 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
                             value_drop(&second);
                             error_runtime(vm, ln, CURR_COL(), "map key must be a string for ':>'");
                         }
+                        /* Round 4, item E: see the one-argument map case. */
+                        ErrorGuard pig;
+                        error_guard_push(&pig);
+                        if (setjmp(pig.jmp) != 0) {
+                            error_guard_pop(&pig);
+                            value_drop(&first);
+                            value_drop(&second);
+                            ABORT_SITE("OP_PUSH_INTO");
+                            error_rethrow();
+                        }
                         map_set(target, first.s, second);
+                        error_guard_pop(&pig);
                         value_drop(&first);
                         value_drop(&second);
                     } else {
@@ -5592,7 +5881,18 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
             /* ── I/O ── */
             op_OP_PRINT: {
                 BloomValue v = POP();
+                /* Round 4, item E: value_print() can raise a memory-limit
+                   abort inside value_to_str(); drop the popped operand. */
+                ErrorGuard pg;
+                error_guard_push(&pg);
+                if (setjmp(pg.jmp) != 0) {
+                    error_guard_pop(&pg);
+                    value_drop(&v);
+                    ABORT_SITE("OP_PRINT");
+                    error_rethrow();
+                }
                 value_print(v);
+                error_guard_pop(&pg);
                 printf("\n");
                 value_drop(&v);
                 DISPATCH();
@@ -5600,12 +5900,23 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
 
             op_OP_PRINT_INLINE: {
                 BloomValue v = POP();
+                /* Round 4, item E: see OP_PRINT. */
+                ErrorGuard pg;
+                error_guard_push(&pg);
+                if (setjmp(pg.jmp) != 0) {
+                    error_guard_pop(&pg);
+                    value_drop(&v);
+                    ABORT_SITE("OP_PRINT_INLINE");
+                    error_rethrow();
+                }
                 value_print(v);
+                error_guard_pop(&pg);
                 value_drop(&v);
                 DISPATCH();
             }
 
             op_OP_READ: {
+                int ln_read = CURR_LINE();
                 BloomValue prompt = POP();
                 if (prompt.type == VAL_STR && prompt.s[0] != '\0')
                     printf("%s", prompt.s);
@@ -5618,6 +5929,7 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
                 buf[strcspn(buf, "\n")] = '\0';
                 value_drop(&prompt);
                 PUSH(val_str(buf));
+                limit_check(vm, ln_read, CURR_COL());
                 DISPATCH();
             }
 
@@ -5686,35 +5998,71 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
             }
             op_OP_MAKE_MAP: {
                 int count = READ_BYTE();
-                BloomValue map = val_map_empty();
-                BloomValue *keys = (BloomValue *)bx_malloc((size_t)count * sizeof(BloomValue));
-                BloomValue *vals = (BloomValue *)bx_malloc((size_t)count * sizeof(BloomValue));
+                /* Round 4, item E: every popped pair lives either in the
+                   keys/vals arrays or (while it is being inserted) in
+                   cur_key/cur_val, so a memory-limit abort inside bx_malloc or
+                   map_set frees the partial map and all values still owned
+                   here.  Entries already inserted into `map` are owned by it. */
+                volatile BloomValue map;
+                map = val_map_empty();
+                BloomValue *volatile keys = NULL;
+                BloomValue *volatile vals = NULL;
+                volatile int popped_all = 0;
+                volatile int next_i = -1;
+                volatile BloomValue cur_key, cur_val;
+                cur_key = val_none();
+                cur_val = val_none();
+                ErrorGuard mg;
+                error_guard_push(&mg);
+                if (setjmp(mg.jmp) != 0) {
+                    error_guard_pop(&mg);
+                    value_drop((BloomValue *)&cur_key);
+                    value_drop((BloomValue *)&cur_val);
+                    if (popped_all) {
+                        for (int j = 0; j <= next_i; j++) {
+                            value_drop(&vals[j]);
+                            value_drop(&keys[j]);
+                        }
+                    }
+                    if (keys) bx_free((void *)keys);
+                    if (vals) bx_free((void *)vals);
+                    value_drop((BloomValue *)&map);
+                    ABORT_SITE("OP_MAKE_MAP");
+                    error_rethrow();
+                }
+                keys = (BloomValue *)bx_malloc((size_t)count * sizeof(BloomValue));
+                vals = (BloomValue *)bx_malloc((size_t)count * sizeof(BloomValue));
                 for (int i = 0; i < count; i++) {
                     vals[i] = POP();
                     keys[i] = POP();
                 }
+                popped_all = 1;
+                next_i = count - 1;
                 for (int i = count - 1; i >= 0; i--) {
-                    BloomValue val = vals[i];
-                    BloomValue key = keys[i];
-                    if (key.type != VAL_STR) {
-                        value_drop(&val);
-                        value_drop(&key);
-                        for (int j = 0; j < i; j++) {
+                    cur_val = vals[i]; vals[i] = val_none();
+                    cur_key = keys[i]; keys[i] = val_none();
+                    if (((BloomValue)cur_key).type != VAL_STR) {
+                        error_guard_pop(&mg);
+                        for (int j = 0; j <= i; j++) {
                             value_drop(&vals[j]);
                             value_drop(&keys[j]);
                         }
-                        bx_free(keys);
-                        bx_free(vals);
-                        value_drop(&map);
+                        value_drop((BloomValue *)&cur_val);
+                        value_drop((BloomValue *)&cur_key);
+                        bx_free((void *)keys);
+                        bx_free((void *)vals);
+                        value_drop((BloomValue *)&map);
                         error_runtime(vm, CURR_LINE(), CURR_COL(), "map literal keys must be strings");
                     }
-                    map_set(&map, key.s, val);
-                    value_drop(&key);
-                    value_drop(&val);
+                    map_set((BloomValue *)&map, ((BloomValue)cur_key).s, (BloomValue)cur_val);
+                    value_drop((BloomValue *)&cur_key); cur_key = val_none();
+                    value_drop((BloomValue *)&cur_val); cur_val = val_none();
+                    next_i = i - 1;
                 }
-                bx_free(keys);
-                bx_free(vals);
-                PUSH(map);
+                error_guard_pop(&mg);
+                bx_free((void *)keys);
+                bx_free((void *)vals);
+                PUSH((BloomValue)map);
                 DISPATCH();
             }
 
@@ -5742,13 +6090,29 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
                         value_drop(&obj); value_drop(&idx);
                         error_runtime(vm, ln, CURR_COL(), "string index must be an integer");
                     }
-                    char *ch = bx_utf8_char_at(obj.s, idx.i, NULL);
+                    /* Round 4, item E: bx_utf8_char_at() allocates and
+                       val_str_take() owns the character buffer (freeing it if
+                       its own allocation aborts); drop obj/idx on abort. */
+                    char *volatile ch = NULL;
+                    ErrorGuard sg;
+                    error_guard_push(&sg);
+                    if (setjmp(sg.jmp) != 0) {
+                        error_guard_pop(&sg);
+                        if (ch) bx_free((void *)ch);
+                        value_drop(&obj); value_drop(&idx);
+                        ABORT_SITE("OP_GET_INDEX");
+                        error_rethrow();
+                    }
+                    ch = bx_utf8_char_at(obj.s, idx.i, NULL);
                     if (!ch) {
+                        error_guard_pop(&sg);
                         value_drop(&obj); value_drop(&idx);
                         error_runtime(vm, ln, CURR_COL(), "string index out of range");
                     }
-                    BloomValue cv = val_str(ch);
-                    bx_free(ch);
+                    char *t = (char *)ch;
+                    ch = NULL;                  /* val_str_take owns the buffer */
+                    BloomValue cv = val_str_take(t);
+                    error_guard_pop(&sg);
                     value_drop(&obj); value_drop(&idx);
                     PUSH(cv);
                 } else if (obj.type == VAL_MAP) {
@@ -5764,7 +6128,19 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
                             error_runtime(vm, ln, CURR_COL(), "map index out of range (map keys are strings; an integer reads the key at that position)");
                         }
                         int slot = obj.map.order[i];
-                        BloomValue key = val_str(obj.map.keys[slot]);
+                        /* Round 4, item E: val_str() allocates while obj and
+                           idx are popped and owned here. */
+                        BloomValue key;
+                        ErrorGuard kg;
+                        error_guard_push(&kg);
+                        if (setjmp(kg.jmp) != 0) {
+                            error_guard_pop(&kg);
+                            value_drop(&obj); value_drop(&idx);
+                            ABORT_SITE("OP_GET_INDEX");
+                            error_rethrow();
+                        }
+                        key = val_str(obj.map.keys[slot]);
+                        error_guard_pop(&kg);
                         value_drop(&obj); value_drop(&idx);
                         PUSH(key);
                     } else {
@@ -5790,7 +6166,7 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
                     value_drop(&idx);
                     error_runtime(vm, ln, col, "undefined variable '%s'", varname);
                 }
-                vm_index_get(vm, obj, idx, ln, col);
+                vm_index_get(vm, obj, idx, ln, col, "OP_GET_INDEX_VAR");
                 DISPATCH();
             }
 
@@ -5813,7 +6189,7 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
                     value_drop(&idx);
                     error_runtime(vm, ln, col, "undefined variable '%s'", varname);
                 }
-                vm_index_get(vm, obj, idx, ln, col);
+                vm_index_get(vm, obj, idx, ln, col, "OP_GET_INDEX_SLOT");
                 DISPATCH();
             }
 
@@ -5836,7 +6212,18 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
                         value_drop(&idx_v); value_drop(&val);
                         error_runtime(vm, ln, CURR_COL(), "map key must be a string");
                     }
+                    /* Round 4, item E: map_set() can raise a memory-limit
+                       abort while idx_v (key) and val are still owned here. */
+                    ErrorGuard mg;
+                    error_guard_push(&mg);
+                    if (setjmp(mg.jmp) != 0) {
+                        error_guard_pop(&mg);
+                        value_drop(&idx_v); value_drop(&val);
+                        ABORT_SITE("OP_INDEX_ASSIGN");
+                        error_rethrow();
+                    }
                     map_set(lv, idx_v.s, val);
+                    error_guard_pop(&mg);
                     value_drop(&val);
                 } else {
                     if (lv->type != VAL_LIST) {
@@ -5848,14 +6235,25 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
                         error_runtime(vm, ln, CURR_COL(), "list index must be integer");
                     }
 
-                    long long i = idx_v.i;
+                    long long volatile i = idx_v.i;
                     if (i < 0) i += lv->list.len;
                     if (i < 0 || i >= lv->list.len) {
                         value_drop(&idx_v); value_drop(&val);
                         error_runtime(vm, ln, CURR_COL(), "list index out of range");
                     }
 
+                    /* Round 4, item E: bx_list_cow() can raise a memory-limit
+                       abort while idx_v and val are still owned here. */
+                    ErrorGuard lg;
+                    error_guard_push(&lg);
+                    if (setjmp(lg.jmp) != 0) {
+                        error_guard_pop(&lg);
+                        value_drop(&idx_v); value_drop(&val);
+                        ABORT_SITE("OP_INDEX_ASSIGN");
+                        error_rethrow();
+                    }
                     bx_list_cow(lv);                        /* COW when shared */
+                    error_guard_pop(&lg);
                     value_drop(&lv->list.items[i]);
                     lv->list.items[i] = val; /* take ownership */
                 }
@@ -5896,8 +6294,19 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
                     error_runtime(vm, ln, CURR_COL(), "push_list: not a list");
                 }
 
+                /* Round 4, item E: bx_list_grow() can raise a memory-limit
+                   abort while new_item is still owned here. */
+                ErrorGuard pg;
+                error_guard_push(&pg);
+                if (setjmp(pg.jmp) != 0) {
+                    error_guard_pop(&pg);
+                    value_drop(&new_item);
+                    ABORT_SITE("OP_PUSH_LIST");
+                    error_rethrow();
+                }
                 int new_len = lv->list.len + 1;
                 bx_list_grow(lv, new_len);                /* COW when shared */
+                error_guard_pop(&pg);
                 lv->list.items[new_len - 1] = new_item;   /* take ownership */
                 DISPATCH();
             }
@@ -5951,11 +6360,27 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
             }
 
             op_OP_STR_CONV: {
+                /* Round 4, item E: value_to_str() can raise a memory-limit
+                   abort while v is still owned here; the display buffer is
+                   handed to val_str_take(), which frees it on abort. */
                 BloomValue v = POP();
-                char *s = value_to_str(v);
+                char *volatile s = NULL;
+                ErrorGuard cg;
+                error_guard_push(&cg);
+                if (setjmp(cg.jmp) != 0) {
+                    error_guard_pop(&cg);
+                    if (s) bx_free((void *)s);
+                    value_drop(&v);
+                    ABORT_SITE("OP_STR_CONV");
+                    error_rethrow();
+                }
+                s = value_to_str(v);
+                char *t = (char *)s;
+                s = NULL;                       /* val_str_take owns the buffer */
+                BloomValue out = val_str_take(t);
+                error_guard_pop(&cg);
                 value_drop(&v);
-                PUSH(val_str(s));
-                bx_free(s);
+                PUSH(out);
                 DISPATCH();
             }
 
@@ -5966,17 +6391,32 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
                     value_drop(&v);
                     error_runtime(vm, ln, CURR_COL(), "str.upper() requires a string");
                 }
+                /* A memory-limit longjmp can fire in bx_malloc() or in
+                   val_str() (the string copy): free the buffer and drop the
+                   popped operand before rethrowing. */
+                char *volatile buf = NULL;
+                ErrorGuard ug;
+                error_guard_push(&ug);
+                if (setjmp(ug.jmp) != 0) {
+                    error_guard_pop(&ug);
+                    if (buf) bx_free(buf);
+                    value_drop(&v);
+                    ABORT_SITE("OP_STR_UPPER");
+                    error_rethrow();
+                }
                 size_t n = strlen(v.s);
-                char *buf = (char *)bx_malloc(n + 1);
+                buf = (char *)bx_malloc(n + 1);
                 if (!buf) {
+                    error_guard_pop(&ug);
                     value_drop(&v);
                     error_runtime(vm, ln, CURR_COL(), "memory allocation failed in str.upper()");
                 }
                 for (size_t i = 0; i < n; i++) buf[i] = (char)toupper((unsigned char)v.s[i]);
                 buf[n] = '\0';
+                BloomValue out = val_str((char *)buf);
+                bx_free(buf); buf = NULL;
                 value_drop(&v);
-                BloomValue out = val_str(buf);
-                bx_free(buf);
+                error_guard_pop(&ug);
                 PUSH(out);
                 DISPATCH();
             }
@@ -5988,17 +6428,32 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
                     value_drop(&v);
                     error_runtime(vm, ln, CURR_COL(), "str.lower() requires a string");
                 }
+                /* A memory-limit longjmp can fire in bx_malloc() or in
+                   val_str() (the string copy): free the buffer and drop the
+                   popped operand before rethrowing. */
+                char *volatile buf = NULL;
+                ErrorGuard ug;
+                error_guard_push(&ug);
+                if (setjmp(ug.jmp) != 0) {
+                    error_guard_pop(&ug);
+                    if (buf) bx_free(buf);
+                    value_drop(&v);
+                    ABORT_SITE("OP_STR_LOWER");
+                    error_rethrow();
+                }
                 size_t n = strlen(v.s);
-                char *buf = (char *)bx_malloc(n + 1);
+                buf = (char *)bx_malloc(n + 1);
                 if (!buf) {
+                    error_guard_pop(&ug);
                     value_drop(&v);
                     error_runtime(vm, ln, CURR_COL(), "memory allocation failed in str.lower()");
                 }
                 for (size_t i = 0; i < n; i++) buf[i] = (char)tolower((unsigned char)v.s[i]);
                 buf[n] = '\0';
+                BloomValue out = val_str((char *)buf);
+                bx_free(buf); buf = NULL;
                 value_drop(&v);
-                BloomValue out = val_str(buf);
-                bx_free(buf);
+                error_guard_pop(&ug);
                 PUSH(out);
                 DISPATCH();
             }
@@ -6014,13 +6469,29 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
                     value_drop(&sv); value_drop(&idx);
                     error_runtime(vm, ln, CURR_COL(), "str.char() index must be an integer");
                 }
-                char *ch = bx_utf8_char_at(sv.s, idx.i, NULL);
+                /* Round 4, item E: bx_utf8_char_at() allocates; val_str_take()
+                   owns the character buffer (and frees it on its own abort). */
+                char *volatile ch = NULL;
+                ErrorGuard cg;
+                error_guard_push(&cg);
+                if (setjmp(cg.jmp) != 0) {
+                    error_guard_pop(&cg);
+                    if (ch) bx_free((void *)ch);
+                    value_drop(&sv);
+                    value_drop(&idx);
+                    ABORT_SITE("OP_STR_CHAR");
+                    error_rethrow();
+                }
+                ch = bx_utf8_char_at(sv.s, idx.i, NULL);
                 if (!ch) {
+                    error_guard_pop(&cg);
                     value_drop(&sv); value_drop(&idx);
                     error_runtime(vm, ln, CURR_COL(), "str.char() index out of range");
                 }
-                BloomValue cv = val_str(ch);
-                bx_free(ch);
+                char *t = (char *)ch;
+                ch = NULL;                      /* val_str_take owns the buffer */
+                BloomValue cv = val_str_take(t);
+                error_guard_pop(&cg);
                 value_drop(&sv);
                 value_drop(&idx);
                 PUSH(cv);
@@ -6039,10 +6510,29 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
                     error_runtime(vm, ln, CURR_COL(), "str.split() delimiter must be a string");
                 }
 
-                BloomValue result;
-                result.type      = VAL_LIST;
-                result.list.len  = 0;
-                result.list.items = NULL;
+                /* The list build and the per-segment strings can raise an
+                   uncatchable memory-limit longjmp.  The partial list (kept
+                   in volatile holders), the segment buffer and the popped
+                   operands are released before rethrowing. */
+                BloomValue *volatile items = NULL;
+                volatile int vlen = 0;
+                char *volatile seg = NULL;
+                ErrorGuard sg;
+                error_guard_push(&sg);
+                if (setjmp(sg.jmp) != 0) {
+                    error_guard_pop(&sg);
+                    if (items) {
+                        BloomValue partial;
+                        partial.type = VAL_LIST;
+                        partial.list.items = (BloomValue *)items;
+                        partial.list.len = vlen;
+                        value_drop(&partial);
+                    }
+                    if (seg) bx_free(seg);
+                    value_drop(&sv); value_drop(&delim);
+                    ABORT_SITE("OP_STR_SPLIT");
+                    error_rethrow();
+                }
 
                 const char *src  = sv.s;
                 size_t dlen = strlen(delim.s);
@@ -6050,25 +6540,31 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
                 if (dlen == 0) {
                     /* Empty delimiter — split into individual characters */
                     size_t slen = strlen(src);
-                    result.list.items = bx_list_alloc((int)slen);
+                    items = bx_list_alloc((int)slen);
+                    vlen  = (int)slen;
                     for (size_t i = 0; i < slen; i++) {
                         char ch[2] = { src[i], '\0' };
-                        result.list.items[i] = val_str(ch);
+                        ((BloomValue *)items)[i] = val_str(ch);
                     }
-                    result.list.len = (int)slen;
                 } else {
                     const char *p = src;
                     while (1) {
                         const char *found = strstr(p, delim.s);
                         size_t seg_len = found ? (size_t)(found - p) : strlen(p);
-                        char *seg = (char *)bx_malloc(seg_len + 1);
+                        seg = (char *)bx_malloc(seg_len + 1);
                         memcpy(seg, p, seg_len);
                         seg[seg_len] = '\0';
 
-                        int new_len = result.list.len + 1;
-                        bx_list_grow(&result, new_len);
-                        result.list.items[new_len - 1] = val_str(seg);
-                        bx_free(seg);
+                        int new_len = vlen + 1;
+                        BloomValue grow;
+                        grow.type = VAL_LIST;
+                        grow.list.items = (BloomValue *)items;
+                        grow.list.len = vlen;
+                        bx_list_grow(&grow, new_len);
+                        items = grow.list.items;
+                        vlen  = grow.list.len;
+                        ((BloomValue *)items)[new_len - 1] = val_str((char *)seg);
+                        bx_free(seg); seg = NULL;
 
                         if (!found) break;
                         p = found + dlen;
@@ -6077,6 +6573,11 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
 
                 value_drop(&sv);
                 value_drop(&delim);
+                error_guard_pop(&sg);
+                BloomValue result;
+                result.type = VAL_LIST;
+                result.list.items = (BloomValue *)items;
+                result.list.len = vlen;
                 PUSH(result);
                 DISPATCH();
             }
@@ -6103,15 +6604,26 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
                 }
                 const char *s = v.s;
                 while (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r') s++;
-                size_t len = strlen(s);
+                volatile size_t len = strlen(s);
                 while (len > 0 && (s[len-1] == ' ' || s[len-1] == '\t' ||
                                    s[len-1] == '\n' || s[len-1] == '\r')) len--;
-                char *result = (char *)bx_malloc(len + 1);
+                char *volatile result = NULL;
+                ErrorGuard tg;
+                error_guard_push(&tg);
+                if (setjmp(tg.jmp) != 0) {
+                    error_guard_pop(&tg);
+                    if (result) bx_free(result);
+                    value_drop(&v);
+                    ABORT_SITE("OP_STR_TRIM");
+                    error_rethrow();
+                }
+                result = (char *)bx_malloc(len + 1);
                 memcpy(result, s, len);
                 result[len] = '\0';
+                BloomValue rv = val_str((char *)result);
+                bx_free(result); result = NULL;
                 value_drop(&v);
-                BloomValue rv = val_str(result);
-                bx_free(result);
+                error_guard_pop(&tg);
                 PUSH(rv);
                 DISPATCH();
             }
@@ -6140,7 +6652,17 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
                 /* exact allocation: remove count*oldlen, add count*newlen */
                 size_t rlen = slen - (size_t)count * oldlen +
                               (size_t)count * newlen + 1;
-                char *result = (char *)bx_malloc(rlen);
+                char *volatile result = NULL;
+                ErrorGuard rg;
+                error_guard_push(&rg);
+                if (setjmp(rg.jmp) != 0) {
+                    error_guard_pop(&rg);
+                    if (result) bx_free(result);
+                    value_drop(&sv); value_drop(&oldv); value_drop(&newv);
+                    ABORT_SITE("OP_STR_REPLACE");
+                    error_rethrow();
+                }
+                result = (char *)bx_malloc(rlen);
                 char *w = result;
                 p = sv.s;
                 const char *found;
@@ -6151,9 +6673,10 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
                     p = found + oldlen;
                 }
                 strcpy(w, p);
+                BloomValue rv = val_str((char *)result);
+                bx_free(result); result = NULL;
                 value_drop(&sv); value_drop(&oldv); value_drop(&newv);
-                BloomValue rv = val_str(result);
-                bx_free(result);
+                error_guard_pop(&rg);
                 PUSH(rv);
                 DISPATCH();
             }
@@ -6222,8 +6745,24 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
                     value_drop(&lst); value_drop(&sep);
                     error_runtime(vm, ln, CURR_COL(), "str.join() requires a list and a string separator");
                 }
-                size_t cap = 256, len = 0;
-                char *buf = (char *)bx_malloc(cap);
+                /* buf grows by bx_realloc and value_to_str() allocates a
+                   temporary for non-string items; either can raise an
+                   uncatchable memory-limit longjmp.  Both are tracked in
+                   volatile holders and released before rethrowing. */
+                volatile size_t cap = 256, len = 0;
+                char *volatile buf = NULL;
+                char *volatile tmp = NULL;
+                ErrorGuard jg;
+                error_guard_push(&jg);
+                if (setjmp(jg.jmp) != 0) {
+                    error_guard_pop(&jg);
+                    if (tmp) bx_free(tmp);
+                    if (buf) bx_free(buf);
+                    value_drop(&lst); value_drop(&sep);
+                    ABORT_SITE("OP_STR_JOIN");
+                    error_rethrow();
+                }
+                buf = (char *)bx_malloc(cap);
                 buf[0] = '\0';
                 size_t seplen = strlen(sep.s);
                 for (int i = 0; i < lst.list.len; i++) {
@@ -6237,20 +6776,22 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
                     } else {
                         s = value_to_str(lst.list.items[i]);
                         need_free = 1;
+                        tmp = s;
                     }
                     size_t ilen  = strlen(s);
                     size_t extra = ilen + (i < lst.list.len - 1 ? seplen : 0);
                     while (len + extra + 2 >= cap) { cap *= 2; buf = (char *)bx_realloc(buf, cap); }
                     memcpy(buf + len, s, ilen); len += ilen;
-                    if (need_free) bx_free(s);
+                    if (need_free) { bx_free(s); tmp = NULL; }
                     if (i < lst.list.len - 1) {
                         memcpy(buf + len, sep.s, seplen); len += seplen;
                     }
                 }
                 buf[len] = '\0';
+                BloomValue rv = val_str((char *)buf);
+                bx_free(buf); buf = NULL;
                 value_drop(&lst); value_drop(&sep);
-                BloomValue rv = val_str(buf);
-                bx_free(buf);
+                error_guard_pop(&jg);
                 PUSH(rv);
                 DISPATCH();
             }
@@ -6275,7 +6816,7 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
                     error_runtime(vm, ln, CURR_COL(), "str.repeat() size overflow");
                 }
 
-                size_t out_len = slen * rep;
+                volatile size_t out_len = slen * rep;
                 /* str.repeat() has its own fixed 64 MB result ceiling; the
                    general allocation limit (512 MB by default, or a lower
                    BLOOMX_MAX_ALLOC_MB) still applies to the actual malloc. */
@@ -6286,7 +6827,18 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
                         "str.repeat() result too large: %zu bytes (limit is %zu MB)",
                         out_len, (size_t)BX_STR_REPEAT_MAX_BYTES / (1024u * 1024u));
                 }
-                char *buf = (char *)bx_malloc(out_len + 1);
+                char *volatile buf = NULL;
+                ErrorGuard rg;
+                error_guard_push(&rg);
+                if (setjmp(rg.jmp) != 0) {
+                    error_guard_pop(&rg);
+                    if (buf) bx_free(buf);
+                    value_drop(&s_v);
+                    value_drop(&n_v);
+                    ABORT_SITE("OP_STR_REPEAT");
+                    error_rethrow();
+                }
+                buf = (char *)bx_malloc(out_len + 1);
 
                 char *p = buf;
                 for (size_t i = 0; i < rep; i++) {
@@ -6295,11 +6847,11 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
                 }
                 buf[out_len] = '\0';
 
+                BloomValue rv = val_str((char *)buf);
+                bx_free(buf); buf = NULL;
                 value_drop(&s_v);
                 value_drop(&n_v);
-
-                BloomValue rv = val_str(buf);
-                bx_free(buf);
+                error_guard_pop(&rg);
                 PUSH(rv);
                 DISPATCH();
             }
@@ -6323,8 +6875,24 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
                 }
                 const char *t = tpl_v.s;
                 size_t tlen = strlen(t);
-                size_t cap = tlen + 16, len = 0;
-                char *out = (char *)bx_malloc(cap);
+                volatile size_t cap = tlen + 16, len = 0;
+                /* out grows by bx_realloc and each {} argument allocates a
+                   temporary via value_to_str(); both (and the final string
+                   copy) can raise an uncatchable memory-limit longjmp. */
+                char *volatile out = NULL;
+                char *volatile helper = NULL;
+                ErrorGuard fg;
+                error_guard_push(&fg);
+                if (setjmp(fg.jmp) != 0) {
+                    error_guard_pop(&fg);
+                    if (helper) bx_free(helper);
+                    if (out) bx_free(out);
+                    value_drop(&tpl_v);
+                    value_drop(&args_v);
+                    ABORT_SITE("OP_STR_FMT");
+                    error_rethrow();
+                }
+                out = (char *)bx_malloc(cap);
                 out[0] = '\0';
                 long long next = 0;
                 size_t i = 0;
@@ -6353,13 +6921,15 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
                             long long pick = digits > 0 ? idx : next++;
                             if (pick < 0 || pick >= args_v.list.len) {
                                 int got = args_v.list.len;
+                                error_guard_pop(&fg);      /* catchable error: leave the guard */
                                 value_drop(&tpl_v); value_drop(&args_v);
-                                bx_free(out);
+                                bx_free(out); out = NULL;
                                 error_runtime(vm, ln, CURR_COL(),
                                     "str.fmt(): missing argument at index %lld (got %d argument(s))",
                                     pick, got);
                             }
                             char *sv = value_to_str(args_v.list.items[pick]);
+                            helper = sv;
                             size_t sn = strlen(sv);
                             if (len + sn + 1 > cap) {
                                 size_t nc = cap * 2;
@@ -6370,7 +6940,7 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
                             memcpy(out + len, sv, sn);
                             len += sn;
                             out[len] = '\0';
-                            bx_free(sv);
+                            bx_free(sv); helper = NULL;
                             i = j + 1;
                         } else {
                             if (len + 2 > cap) { cap *= 2; out = (char *)bx_realloc(out, cap); }
@@ -6387,9 +6957,12 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
                         i++;
                     }
                 }
+                char *ft = (char *)out;
+                out = NULL;                /* val_str_take owns it, also on abort */
+                BloomValue rv = val_str_take(ft);
                 value_drop(&tpl_v);
                 value_drop(&args_v);
-                BloomValue rv = val_str_take(out);
+                error_guard_pop(&fg);
                 PUSH(rv);
                 DISPATCH();
             }
@@ -6632,10 +7205,11 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
 
             op_OP_READ_FILE: {
                 int ln = CURR_LINE();
+                cap_require(vm, BX_CAP_IO, ln, CURR_COL(), "io.read_file");
                 BloomValue path_v = POP();
                 if (path_v.type != VAL_STR) { value_drop(&path_v); error_runtime(vm, ln, CURR_COL(), "read_file() requires a string path"); }
                 io_append_sync(path_v.s);
-                FILE *f = fopen(path_v.s, "r");
+                FILE *volatile f = fopen(path_v.s, "r");
                 if (!f) {
                     char msg[256];
                     snprintf(msg, sizeof(msg), "read_file(): cannot open '%s'", path_v.s);
@@ -6645,17 +7219,37 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
                 fseek(f, 0, SEEK_END);
                 long sz = ftell(f);
                 rewind(f);
-                char *buf = (char *)bx_malloc(sz + 1);
-                size_t n = fread(buf, 1, sz, f);
-                buf[n] = '\0';
-                fclose(f);
+                /* The buffer allocation and the final string copy can raise
+                   an uncatchable memory-limit longjmp: close the file, free
+                   the buffer and drop the path before rethrowing. */
+                char *volatile buf = NULL;
+                ErrorGuard rg;
+                error_guard_push(&rg);
+                if (setjmp(rg.jmp) != 0) {
+                    error_guard_pop(&rg);
+                    if (buf) bx_free(buf);
+                    if (f) fclose(f);
+                    value_drop(&path_v);
+                    ABORT_SITE("OP_READ_FILE");
+                    error_rethrow();
+                }
+                buf = (char *)bx_malloc(sz + 1);
+                size_t n = fread((char *)buf, 1, sz, f);
+                ((char *)buf)[n] = '\0';
+                fclose(f); f = NULL;
+                char *rt = (char *)buf;
+                buf = NULL;                /* val_str_take owns it, also on abort */
+                BloomValue rv = val_str_take(rt);
                 value_drop(&path_v);
-                PUSH(val_str_take(buf));
+                error_guard_pop(&rg);
+                PUSH(rv);
+                limit_check(vm, ln, CURR_COL());
                 DISPATCH();
             }
 
             op_OP_WRITE_FILE: {
                 int ln = CURR_LINE();
+                cap_require(vm, BX_CAP_IO, ln, CURR_COL(), "io.write_file");
                 BloomValue data_v = POP();
                 BloomValue path_v = POP();
                 if (path_v.type != VAL_STR) {
@@ -6677,11 +7271,13 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
                 value_drop(&path_v);
                 value_drop(&data_v);
                 PUSH(val_none());
+                limit_check(vm, ln, CURR_COL());
                 DISPATCH();
             }
 
             op_OP_IO_EXISTS: {
                 int ln = CURR_LINE();
+                cap_require(vm, BX_CAP_IO, ln, CURR_COL(), "io.exists");
                 BloomValue path = POP();
                 if (path.type != VAL_STR) { value_drop(&path); error_runtime(vm, ln, CURR_COL(), "io.exists() requires a string path"); }
                 FILE *ef = fopen(path.s, "r");
@@ -6689,21 +7285,25 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
                 if (ef) fclose(ef);
                 value_drop(&path);
                 PUSH(val_bool(exists));
+                limit_check(vm, ln, CURR_COL());
                 DISPATCH();
             }
             op_OP_IO_DELETE: {
                 int ln = CURR_LINE();
+                cap_require(vm, BX_CAP_IO, ln, CURR_COL(), "io.delete_file");
                 BloomValue path = POP();
                 if (path.type != VAL_STR) { value_drop(&path); error_runtime(vm, ln, CURR_COL(), "io.delete_file() requires a string path"); }
                 io_append_sync(path.s);
                 int ok = (remove(path.s) == 0);
                 value_drop(&path);
                 PUSH(val_bool(ok));
+                limit_check(vm, ln, CURR_COL());
                 DISPATCH();
             }
 
             op_OP_APPEND_FILE: {
                 int ln = CURR_LINE();
+                cap_require(vm, BX_CAP_IO, ln, CURR_COL(), "io.append_file");
                 BloomValue data = POP();
                 BloomValue path = POP();
                 if (path.type != VAL_STR) {
@@ -6732,6 +7332,7 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
                 value_drop(&path);
                 value_drop(&data);
                 PUSH(val_none());
+                limit_check(vm, ln, CURR_COL());
                 DISPATCH();
             }
 
@@ -6796,6 +7397,7 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
                     if (suppress_print) g_bx_error_print_suppress--;
                     value_drop(&src);
                     error_guard_pop(&eval_guard);
+                    ABORT_SITE("OP_EVAL");
                     error_rethrow();
                 }
 
@@ -6825,32 +7427,72 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
                 }
                 char err[256];
                 err[0] = '\0';
-                BloomValue result = val_none();
+                /* Round 4, item E + R1: the parser allocates through
+                   bx_malloc / bx_realloc and can raise a memory-limit abort.
+                   The popped operands (and any result the parser already
+                   stored in *out) are released here; in-progress containers,
+                   pending values and buffers are released by bx_json_parse's
+                   own ErrorGuard registry (see src/json.c). */
+                volatile BloomValue result;
+                result = val_none();
+                ErrorGuard jg;
+                error_guard_push(&jg);
+                if (setjmp(jg.jmp) != 0) {
+                    error_guard_pop(&jg);
+                    value_drop((BloomValue *)&result);
+                    value_drop(&src);
+                    value_drop(&strict_v);
+                    ABORT_SITE("OP_JSON_PARSE");
+                    error_rethrow();
+                }
                 const BxJsonBackend *jb = bx_json_backend_default();
-                int ok = jb->parse(src.s, strlen(src.s), strict_v.b, &result,
+                int ok = jb->parse(src.s, strlen(src.s), strict_v.b,
+                                   (BloomValue *)&result,
                                    err, sizeof(err), json_warn_cb);
+                error_guard_pop(&jg);
                 value_drop(&src);
                 value_drop(&strict_v);
                 if (!ok)
                     error_runtime(vm, ln, CURR_COL(), "%s",
                                   err[0] ? err : "invalid JSON");
-                PUSH(result);
+                PUSH((BloomValue)result);
                 DISPATCH();
             }
 
             op_OP_JSON_STRINGIFY: {
                 int ln = CURR_LINE();
                 BloomValue v = POP();
-                char *out = NULL;
+                char *volatile out = NULL;
                 char err[256];
                 err[0] = '\0';
+                /* Round 4, item E: the stringifier builds its output with
+                   bx_realloc; a memory-limit abort frees the partial buffer
+                   and drops the popped operand.  val_str_take() owns `out`
+                   (and frees it if its own allocation aborts), so the local
+                   is cleared before that call. */
+                ErrorGuard jg;
+                error_guard_push(&jg);
+                if (setjmp(jg.jmp) != 0) {
+                    error_guard_pop(&jg);
+                    if (out) bx_free((void *)out);
+                    value_drop(&v);
+                    ABORT_SITE("OP_JSON_STRINGIFY");
+                    error_rethrow();
+                }
                 const BxJsonBackend *jb = bx_json_backend_default();
-                int ok = jb->stringify(v, &out, err, sizeof(err));
-                value_drop(&v);
-                if (!ok)
+                int ok = jb->stringify(v, (char **)&out, err, sizeof(err));
+                error_guard_pop(&jg);
+                if (!ok) {
+                    bx_free((void *)out);
+                    value_drop(&v);
                     error_runtime(vm, ln, CURR_COL(), "%s",
                                   err[0] ? err : "cannot serialize value to JSON");
-                PUSH(val_str_take(out)); /* copies into a refcounted string */
+                }
+                char *t = (char *)out;
+                out = NULL;                     /* val_str_take owns the buffer */
+                BloomValue sv = val_str_take(t); /* copies into a refcounted string */
+                value_drop(&v);
+                PUSH(sv);
                 DISPATCH();
             }
 
@@ -6861,15 +7503,30 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
                 BloomValue *vp = env_get_ptr(vm->env, varname);
                 if (!vp)
                     error_runtime(vm, ln, CURR_COL(), "undefined variable '%s'", varname);
-                char *out = NULL;
+                char *volatile out = NULL;
                 char err[256];
                 err[0] = '\0';
+                /* Round 4, item E: see OP_JSON_STRINGIFY (the value itself
+                   stays owned by the environment). */
+                ErrorGuard jg;
+                error_guard_push(&jg);
+                if (setjmp(jg.jmp) != 0) {
+                    error_guard_pop(&jg);
+                    if (out) bx_free((void *)out);
+                    ABORT_SITE("OP_JSON_STRINGIFY");
+                    error_rethrow();
+                }
                 const BxJsonBackend *jb = bx_json_backend_default();
-                int ok = jb->stringify(*vp, &out, err, sizeof(err));
-                if (!ok)
+                int ok = jb->stringify(*vp, (char **)&out, err, sizeof(err));
+                error_guard_pop(&jg);
+                if (!ok) {
+                    bx_free((void *)out);
                     error_runtime(vm, ln, CURR_COL(), "%s",
                                   err[0] ? err : "cannot serialize value to JSON");
-                PUSH(val_str_take(out)); /* copies into a refcounted string */
+                }
+                char *t = (char *)out;
+                out = NULL;                     /* val_str_take owns the buffer */
+                PUSH(val_str_take(t)); /* copies into a refcounted string */
                 DISPATCH();
             }
 
@@ -6882,6 +7539,7 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
 
             op_OP_NET_TCP: {
                 int ln = CURR_LINE();
+                cap_require(vm, BX_CAP_NET, ln, CURR_COL(), "net.tcp");
                 char err[256]; err[0] = '\0';
                 int h = 0;
                 if (!bx_net_open_tcp(&h, err, sizeof(err)))
@@ -6892,6 +7550,7 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
 
             op_OP_NET_BIND: {
                 int ln = CURR_LINE();
+                cap_require(vm, BX_CAP_NET, ln, CURR_COL(), "net.bind");
                 int argc = READ_BYTE();
                 char err[256]; err[0] = '\0';
                 if (argc == 3) {
@@ -6939,6 +7598,7 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
 
             op_OP_NET_LISTEN: {
                 int ln = CURR_LINE();
+                cap_require(vm, BX_CAP_NET, ln, CURR_COL(), "net.listen");
                 BloomValue backlog_v = POP();
                 BloomValue sock_v = POP();
                 if (sock_v.type != VAL_INT || backlog_v.type != VAL_INT) {
@@ -6956,6 +7616,7 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
 
             op_OP_NET_ACCEPT: {
                 int ln = CURR_LINE();
+                cap_require(vm, BX_CAP_NET, ln, CURR_COL(), "net.accept");
                 BloomValue sock_v = POP();
                 if (sock_v.type != VAL_INT) {
                     value_drop(&sock_v);
@@ -6965,6 +7626,7 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
                 int out = 0;
                 int ok = bx_net_accept((int)sock_v.i, &out, err, sizeof(err));
                 value_drop(&sock_v);
+                limit_check(vm, ln, CURR_COL());
                 if (!ok)
                     error_runtime(vm, ln, CURR_COL(), "%s", err[0] ? err : "net.accept() failed");
                 PUSH(val_int(out));
@@ -6973,6 +7635,7 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
 
             op_OP_NET_CONNECT: {
                 int ln = CURR_LINE();
+                cap_require(vm, BX_CAP_NET, ln, CURR_COL(), "net.connect");
                 BloomValue force_v = POP();
                 BloomValue port_v = POP();
                 BloomValue host_v = POP();
@@ -6987,6 +7650,7 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
                 int ok = bx_net_connect(host_v.s, (int)port_v.i, (int)force_v.i,
                                         &out, err, sizeof(err));
                 value_drop(&host_v); value_drop(&port_v); value_drop(&force_v);
+                limit_check(vm, ln, CURR_COL());
                 if (!ok) {
                     /* On failure net.connect has already freed its handle. */
                     error_runtime(vm, ln, CURR_COL(), "%s", err[0] ? err : "net.connect() failed");
@@ -6997,6 +7661,7 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
 
             op_OP_NET_SEND: {
                 int ln = CURR_LINE();
+                cap_require(vm, BX_CAP_NET, ln, CURR_COL(), "net.send");
                 BloomValue data_v = POP();
                 BloomValue sock_v = POP();
                 if (sock_v.type != VAL_INT || data_v.type != VAL_STR) {
@@ -7008,6 +7673,7 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
                 int ok = bx_net_send((int)sock_v.i, data_v.s, strlen(data_v.s),
                                      &queued, err, sizeof(err));
                 value_drop(&sock_v); value_drop(&data_v);
+                limit_check(vm, ln, CURR_COL());
                 if (!ok)
                     error_runtime(vm, ln, CURR_COL(), "%s", err[0] ? err : "net.send() failed");
                 PUSH(val_int((long long)queued));
@@ -7016,6 +7682,7 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
 
             op_OP_NET_RECV: {
                 int ln = CURR_LINE();
+                cap_require(vm, BX_CAP_NET, ln, CURR_COL(), "net.recv");
                 BloomValue max_v = POP();
                 BloomValue sock_v = POP();
                 if (sock_v.type != VAL_INT || max_v.type != VAL_INT) {
@@ -7023,28 +7690,47 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
                     error_runtime(vm, ln, CURR_COL(), "net.recv() expects (sock, max_bytes)");
                 }
                 char err[256]; err[0] = '\0';
-                char *out = NULL;
+                char *volatile out = NULL;
                 size_t outlen = 0;
                 int eof = 0, timedout = 0;
-                int ok = bx_net_recv((int)sock_v.i, (size_t)max_v.i, &out, &outlen,
-                                     &eof, &timedout, err, sizeof(err));
+                int ok;
+                /* Round 4, item E: bx_net_recv() allocates its receive buffer
+                   with bx_malloc and can raise a memory-limit abort; free the
+                   partial buffer and drop the (integer) operands on abort. */
+                ErrorGuard ng;
+                error_guard_push(&ng);
+                if (setjmp(ng.jmp) != 0) {
+                    error_guard_pop(&ng);
+                    if (out) bx_free((void *)out);
+                    value_drop(&sock_v); value_drop(&max_v);
+                    ABORT_SITE("OP_NET_RECV");
+                    error_rethrow();
+                }
+                ok = bx_net_recv((int)sock_v.i, (size_t)max_v.i, (char **)&out, &outlen,
+                                 &eof, &timedout, err, sizeof(err));
+                error_guard_pop(&ng);
                 value_drop(&sock_v); value_drop(&max_v);
-                if (!ok)
+                if (!ok) {
+                    bx_free((void *)out);
+                    limit_check(vm, ln, CURR_COL());
                     error_runtime(vm, ln, CURR_COL(), "%s", err[0] ? err : "net.recv() failed");
+                }
                 if (eof) {
-                    bx_free(out);            /* bx_net_recv() returns a bx_ block */
+                    bx_free((void *)out);    /* bx_net_recv() returns a bx_ block */
                     PUSH(val_none());
                 } else if (timedout || !out) {
-                    bx_free(out);
+                    bx_free((void *)out);
                     PUSH(val_str(""));
                 } else {
-                    PUSH(val_str_take(out));
+                    PUSH(val_str_take((char *)out));
                 }
+                limit_check(vm, ln, CURR_COL());
                 DISPATCH();
             }
 
             op_OP_NET_CLOSE: {
                 int ln = CURR_LINE();
+                cap_require(vm, BX_CAP_NET, ln, CURR_COL(), "net.close");
                 BloomValue sock_v = POP();
                 if (sock_v.type != VAL_INT) {
                     value_drop(&sock_v);
@@ -7053,6 +7739,7 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
                 char err[256]; err[0] = '\0';
                 int ok = bx_net_close((int)sock_v.i, err, sizeof(err));
                 value_drop(&sock_v);
+                limit_check(vm, ln, CURR_COL());
                 if (!ok)
                     error_runtime(vm, ln, CURR_COL(), "%s", err[0] ? err : "net.close() failed");
                 PUSH(val_none());
@@ -7061,6 +7748,7 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
 
             op_OP_NET_SETTIMEOUT: {
                 int ln = CURR_LINE();
+                cap_require(vm, BX_CAP_NET, ln, CURR_COL(), "net.settimeout");
                 BloomValue sec_v = POP();
                 BloomValue sock_v = POP();
                 if (sock_v.type != VAL_INT ||
@@ -7080,6 +7768,7 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
 
             op_OP_NET_SETHEARTBEAT: {
                 int ln = CURR_LINE();
+                cap_require(vm, BX_CAP_NET, ln, CURR_COL(), "net.setheartbeat");
                 BloomValue sec_v = POP();
                 BloomValue sock_v = POP();
                 if (sock_v.type != VAL_INT ||
@@ -7099,6 +7788,7 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
 
             op_OP_NET_FLUSH: {
                 int ln = CURR_LINE();
+                cap_require(vm, BX_CAP_NET, ln, CURR_COL(), "net.flush");
                 BloomValue sock_v = POP();
                 if (sock_v.type != VAL_INT) {
                     value_drop(&sock_v);
@@ -7107,6 +7797,7 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
                 char err[256]; err[0] = '\0';
                 int ok = bx_net_flush((int)sock_v.i, err, sizeof(err));
                 value_drop(&sock_v);
+                limit_check(vm, ln, CURR_COL());
                 if (!ok)
                     error_runtime(vm, ln, CURR_COL(), "%s", err[0] ? err : "net.flush() failed");
                 PUSH(val_none());
@@ -7115,6 +7806,8 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
 
             op_OP_NET_SEND_FILE: {
                 int ln = CURR_LINE();
+                cap_require(vm, BX_CAP_NET, ln, CURR_COL(), "net.send_file");
+                cap_require(vm, BX_CAP_IO, ln, CURR_COL(), "net.send_file");
                 BloomValue path_v = POP();
                 BloomValue sock_v = POP();
                 if (sock_v.type != VAL_INT || path_v.type != VAL_STR) {
@@ -7126,6 +7819,7 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
                 int ok = bx_net_send_file((int)sock_v.i, path_v.s, &bytes,
                                           err, sizeof(err));
                 value_drop(&sock_v); value_drop(&path_v);
+                limit_check(vm, ln, CURR_COL());
                 if (!ok)
                     error_runtime(vm, ln, CURR_COL(), "%s", err[0] ? err : "net.send_file() failed");
                 PUSH(val_int((long long)bytes));
@@ -7134,6 +7828,8 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
 
             op_OP_NET_RECV_FILE: {
                 int ln = CURR_LINE();
+                cap_require(vm, BX_CAP_NET, ln, CURR_COL(), "net.recv_file");
+                cap_require(vm, BX_CAP_IO, ln, CURR_COL(), "net.recv_file");
                 BloomValue path_v = POP();
                 BloomValue sock_v = POP();
                 if (sock_v.type != VAL_INT || path_v.type != VAL_STR) {
@@ -7146,19 +7842,38 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
                 int ok = bx_net_recv_file((int)sock_v.i, path_v.s, name, sizeof(name),
                                           &bytes, err, sizeof(err));
                 value_drop(&sock_v); value_drop(&path_v);
+                limit_check(vm, ln, CURR_COL());
                 if (!ok)
                     error_runtime(vm, ln, CURR_COL(), "%s", err[0] ? err : "net.recv_file() failed");
-                BloomValue res = val_map_empty();
-                BloomValue nm = val_str(name);          /* map_set clones its argument */
-                map_set(&res, "name", nm);
-                value_drop(&nm);
-                map_set(&res, "bytes", val_int((long long)bytes));
-                PUSH(res);
+                /* Round 4, item E: building the result map allocates; a
+                   memory-limit abort releases the partial map and name. */
+                volatile BloomValue res;
+                res = val_map_empty();
+                BloomValue volatile nm;
+                nm = val_none();
+                ErrorGuard fg;
+                error_guard_push(&fg);
+                if (setjmp(fg.jmp) != 0) {
+                    error_guard_pop(&fg);
+                    value_drop((BloomValue *)&nm);
+                    value_drop((BloomValue *)&res);
+                    ABORT_SITE("OP_NET_RECV_FILE");
+                    error_rethrow();
+                }
+                nm = val_str(name);
+                map_set((BloomValue *)&res, "name", (BloomValue)nm); /* map_set clones */
+                value_drop((BloomValue *)&nm);
+                nm = val_none();
+                map_set((BloomValue *)&res, "bytes", val_int((long long)bytes));
+                error_guard_pop(&fg);
+                PUSH((BloomValue)res);
+                limit_check(vm, ln, CURR_COL());
                 DISPATCH();
             }
 
             op_OP_NET_LOCAL_PORT: {
                 int ln = CURR_LINE();
+                cap_require(vm, BX_CAP_NET, ln, CURR_COL(), "net.local_port");
                 BloomValue sock_v = POP();
                 if (sock_v.type != VAL_INT) {
                     value_drop(&sock_v);
@@ -7174,6 +7889,7 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
 
             op_OP_NET_CHUNK: {
                 int ln = CURR_LINE();
+                cap_require(vm, BX_CAP_NET, ln, CURR_COL(), "net.chunk");
                 BloomValue sock_v = POP();
                 if (sock_v.type != VAL_INT) {
                     value_drop(&sock_v);
@@ -7181,12 +7897,14 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
                 }
                 uint32_t cs = bx_net_chunk((int)sock_v.i);
                 value_drop(&sock_v);
+                limit_check(vm, ln, CURR_COL());
                 PUSH(val_int((long long)cs));
                 DISPATCH();
             }
 
             op_OP_NET_NEGOTIATE: {
                 int ln = CURR_LINE();
+                cap_require(vm, BX_CAP_NET, ln, CURR_COL(), "net.negotiate");
                 BloomValue b_v = POP();
                 BloomValue a_v = POP();
                 if (a_v.type != VAL_LIST || b_v.type != VAL_LIST) {
@@ -7213,12 +7931,14 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
                 uint32_t chosen = 0;
                 bx_net_negotiate(la, na, lb, nb, &chosen);
                 value_drop(&a_v); value_drop(&b_v);
+                limit_check(vm, ln, CURR_COL());
                 PUSH(val_int((long long)chosen));
                 DISPATCH();
             }
 
             op_OP_NET_TEST_DROP: {
                 int ln = CURR_LINE();
+                cap_require(vm, BX_CAP_NET, ln, CURR_COL(), "net.test_drop");
                 BloomValue n_v = POP();
                 BloomValue sock_v = POP();
                 if (sock_v.type != VAL_INT || n_v.type != VAL_INT) {
@@ -7233,6 +7953,7 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
 
             op_OP_NET_TEST_DUP: {
                 int ln = CURR_LINE();
+                cap_require(vm, BX_CAP_NET, ln, CURR_COL(), "net.test_dup");
                 BloomValue n_v = POP();
                 BloomValue sock_v = POP();
                 if (sock_v.type != VAL_INT || n_v.type != VAL_INT) {
@@ -7247,6 +7968,7 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
 
             op_OP_NET_TEST_LEGACY: {
                 int ln = CURR_LINE();
+                cap_require(vm, BX_CAP_NET, ln, CURR_COL(), "net.test_legacy");
                 BloomValue on_v = POP();
                 BloomValue sock_v = POP();
                 if (sock_v.type != VAL_INT || on_v.type != VAL_INT) {
@@ -7261,6 +7983,7 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
 
             op_OP_NET_TEST_FD: {
                 int ln = CURR_LINE();
+                cap_require(vm, BX_CAP_NET, ln, CURR_COL(), "net.test_fd");
                 BloomValue sock_v = POP();
                 if (sock_v.type != VAL_INT) {
                     value_drop(&sock_v);
@@ -7274,6 +7997,7 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
 
             op_OP_NET_TEST_RAW: {
                 int ln = CURR_LINE();
+                cap_require(vm, BX_CAP_NET, ln, CURR_COL(), "net.test_raw");
                 BloomValue pl_v = POP();
                 BloomValue len_v = POP();
                 BloomValue nt_v = POP();
@@ -7301,6 +8025,7 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
 
             op_OP_PROC_RUN: {
                 int ln = CURR_LINE();
+                cap_require(vm, BX_CAP_PROC, ln, CURR_COL(), "proc.run");
                 BloomValue args_v = POP();
                 BloomValue prog_v = POP();
                 if (prog_v.type != VAL_STR || args_v.type != VAL_LIST) {
@@ -7320,7 +8045,7 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
                                   "proc.run(): too many arguments (%d, limit %d)",
                                   argc, BX_PROC_MAX_ARGS);
                 }
-                const char **argv = NULL;
+                const char **volatile argv = NULL;
                 int bad = -1, nul = -1;
                 if (argc > 0) {
                     argv = (const char **)malloc((size_t)argc * sizeof(char *));
@@ -7357,22 +8082,77 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
                    the captured bytes become BloomX strings without a second
                    copy (val_str_adopt below). */
                 size_t pre = val_str_prefix_bytes();
-                int ok = bx_proc_run(prog_v.s, argv, argc, pre,
-                                     &out_s, &out_len, &err_s, &err_len,
-                                     &exit_code, err, sizeof(err));
+                /* Round 4, item E: bx_proc_run() grows its capture buffers
+                   with bx_malloc / bx_realloc and can raise a memory-limit
+                   abort; free argv, the partial capture buffers and the
+                   popped operands before unwinding.  (Buffers still inside
+                   bx_proc_run() and an unreaped child on abort are documented
+                   residuals in docs/archive/hardening/ROUND4_ABORT_AUDIT.md.) */
+                int ok;
+                ErrorGuard cg;
+                error_guard_push(&cg);
+                if (setjmp(cg.jmp) != 0) {
+                    error_guard_pop(&cg);
+                    free(argv);
+                    if (out_s) bx_free(out_s);
+                    if (err_s) bx_free(err_s);
+                    value_drop(&prog_v);
+                    value_drop(&args_v);
+                    ABORT_SITE("OP_PROC_RUN");
+                    error_rethrow();
+                }
+                /* D2: bound proc.run by the remaining script time budget
+                   and by the host-configured default timeout.  If the budget
+                   has already run out, do not start the child at all. */
+                limit_check(vm, ln, CURR_COL());
+                uint64_t tmo = 0;
+                {
+                    uint64_t rem = bx_limit_remaining_ns();
+                    uint64_t budget_ms = 0;
+                    if (rem != BX_LIMIT_NO_DEADLINE)
+                        budget_ms = rem == 0 ? 0 : (rem + 999999ULL) / 1000000ULL;
+                    uint64_t def_ms = g_bx_proc_timeout_ms;
+                    if (budget_ms && def_ms) tmo = budget_ms < def_ms ? budget_ms : def_ms;
+                    else                     tmo = budget_ms ? budget_ms : def_ms;
+                }
+                ok = bx_proc_run(prog_v.s, argv, argc, pre,
+                                 &out_s, &out_len, &err_s, &err_len,
+                                 &exit_code, err, sizeof(err),
+                                 tmo, g_bx_limit_flag);
+                error_guard_pop(&cg);
                 free(argv);
                 value_drop(&prog_v);
                 value_drop(&args_v);
-                if (!ok) {
+                if (ok != 1) {
                     /* on failure bx_proc_run leaves the out pointers NULL */
+                    if (out_s) bx_free(out_s);
+                    if (err_s) bx_free(err_s);
+                    /* -2: the stop byte fired while waiting: the script
+                       budget ran out, raise the uncatchable E901. */
+                    if (ok == -2) bx_limit_exceeded(vm, ln, CURR_COL());
+                    /* -1 (timeout) or a failure: if the budget ran out in the
+                       meantime, the limit error wins; otherwise it is an
+                       ordinary catchable runtime error. */
+                    limit_check(vm, ln, CURR_COL());
                     error_runtime(vm, ln, CURR_COL(), "%s",
                                   err[0] ? err : "proc.run() failed");
                 }
                 BloomValue so = val_str_adopt(out_s, out_len);
                 BloomValue se = val_str_adopt(err_s, err_len);
-                BloomValue res = val_map_of3("stdout", so,
-                                             "stderr", se,
-                                             "exit_code", val_int((long long)exit_code));
+                /* val_map_of3() frees the partial map and any value not yet
+                   stored when it aborts, so this guard only tags the site. */
+                BloomValue res;
+                ErrorGuard mg;
+                error_guard_push(&mg);
+                if (setjmp(mg.jmp) != 0) {
+                    error_guard_pop(&mg);
+                    ABORT_SITE("OP_PROC_RUN");
+                    error_rethrow();
+                }
+                res = val_map_of3("stdout", so,
+                                  "stderr", se,
+                                  "exit_code", val_int((long long)exit_code));
+                error_guard_pop(&mg);
                 PUSH(res);
                 DISPATCH();
             }
@@ -7454,11 +8234,23 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
                 BloomValue v = POP();
                 if (v.type != VAL_LIST) { value_drop(&v); error_runtime(vm, ln, CURR_COL(), "list.sort() requires a list"); }
                 if (v.list.len > 1) {
+                    /* Round 4, item E: bx_list_cow() / bx_list_sort_items()
+                       can raise a memory-limit abort while v is owned. */
+                    ErrorGuard sg;
+                    error_guard_push(&sg);
+                    if (setjmp(sg.jmp) != 0) {
+                        error_guard_pop(&sg);
+                        value_drop(&v);
+                        ABORT_SITE("OP_LIST_SORT_STACK");
+                        error_rethrow();
+                    }
                     bx_list_cow(&v);                      /* COW when shared */
                     if (bx_list_sort_items(v.list.items, v.list.len)) {
+                        error_guard_pop(&sg);
                         value_drop(&v);
                         error_runtime(vm, ln, CURR_COL(), "list.sort(): only int/float/str supported");
                     }
+                    error_guard_pop(&sg);
                 }
                 value_drop(&v);
                 DISPATCH();
@@ -7490,26 +8282,42 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
                 if (start > len) start = len;
                 if (end < start) end = start;
 
-                BloomValue out;
-                out.type = VAL_LIST;
-                out.list.len = (int)(end - start);
-                if (out.list.len > 0) {
-                    out.list.items = bx_list_alloc(out.list.len);
-                    if (!out.list.items) {
-                        value_drop(&list_v);
-                        value_drop(&start_v);
-                        value_drop(&end_v);
-                        error_runtime(vm, ln, CURR_COL(), "memory allocation failed in list.slice()");
+                /* bx_list_alloc() can raise an uncatchable memory-limit
+                   longjmp (and value_clone() a later one for heap items):
+                   release the partial list and the popped operands. */
+                int n = (int)(end - start);
+                BloomValue *volatile items = NULL;
+                ErrorGuard sg;
+                error_guard_push(&sg);
+                if (setjmp(sg.jmp) != 0) {
+                    error_guard_pop(&sg);
+                    if (items) {
+                        BloomValue partial;
+                        partial.type = VAL_LIST;
+                        partial.list.items = (BloomValue *)items;
+                        partial.list.len = n;
+                        value_drop(&partial);
                     }
-                    for (int i = 0; i < out.list.len; i++) {
-                        out.list.items[i] = value_clone(list_v.list.items[(int)start + i]);
+                    value_drop(&list_v);
+                    value_drop(&start_v);
+                    value_drop(&end_v);
+                    ABORT_SITE("OP_LIST_SLICE");
+                    error_rethrow();
+                }
+                if (n > 0) {
+                    items = bx_list_alloc(n);
+                    for (int i = 0; i < n; i++) {
+                        ((BloomValue *)items)[i] = value_clone(list_v.list.items[(int)start + i]);
                     }
-                } else {
-                    out.list.items = NULL;
                 }
                 value_drop(&list_v);
                 value_drop(&start_v);
                 value_drop(&end_v);
+                error_guard_pop(&sg);
+                BloomValue out;
+                out.type = VAL_LIST;
+                out.list.items = (BloomValue *)items;
+                out.list.len = n;
                 PUSH(out);
                 DISPATCH();
             }
@@ -7541,6 +8349,7 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
                     }
                     value_drop(&a);
                     value_drop(&b);
+                    ABORT_SITE("OP_LIST_MERGE");
                     error_rethrow();
                 }
                 items = bx_list_alloc(total);
@@ -7592,7 +8401,17 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
                     value_drop(&v);
                     error_runtime(vm, ln, CURR_COL(), "list.type() requires a list");
                 }
+                /* Round 4, item E: val_str() can raise a memory-limit abort
+                   while v is still owned here. */
                 BloomValue out;
+                ErrorGuard tg;
+                error_guard_push(&tg);
+                if (setjmp(tg.jmp) != 0) {
+                    error_guard_pop(&tg);
+                    value_drop(&v);
+                    ABORT_SITE("OP_LIST_TYPE");
+                    error_rethrow();
+                }
                 if (v.list.len == 0) {
                     out = val_str("empty");
                 } else {
@@ -7602,6 +8421,7 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
                         if (v.list.items[i].type != t0) { same = 0; break; }
                     out = val_str(same ? value_type_name(t0) : "mixed");
                 }
+                error_guard_pop(&tg);
                 value_drop(&v);
                 PUSH(out);
                 DISPATCH();
@@ -7751,7 +8571,19 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
                     value_drop(&key); value_drop(&map);
                     error_runtime(vm, ln, CURR_COL(), "map.del() requires (map, string)");
                 }
+                /* Round 4, item E: map_del() can raise a memory-limit abort
+                   (storage rebuild) while key and map are owned here. */
+                ErrorGuard dg;
+                error_guard_push(&dg);
+                if (setjmp(dg.jmp) != 0) {
+                    error_guard_pop(&dg);
+                    value_drop(&key);
+                    value_drop(&map);
+                    ABORT_SITE("OP_MAP_DEL");
+                    error_rethrow();
+                }
                 map_del(&map, key.s);
+                error_guard_pop(&dg);
                 value_drop(&key);
                 value_drop(&map);
                 DISPATCH();
@@ -7770,7 +8602,18 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
                     value_drop(&key);
                     error_runtime(vm, ln, CURR_COL(), "map.del() requires (map, string)");
                 }
+                /* Round 4, item E: map_del() can raise a memory-limit abort
+                   while the popped key is owned here. */
+                ErrorGuard dg;
+                error_guard_push(&dg);
+                if (setjmp(dg.jmp) != 0) {
+                    error_guard_pop(&dg);
+                    value_drop(&key);
+                    ABORT_SITE("OP_MAP_DEL_VAR");
+                    error_rethrow();
+                }
                 map_del(map, key.s);
+                error_guard_pop(&dg);
                 value_drop(&key);
                 DISPATCH();
             }
@@ -7784,23 +8627,38 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
                     error_runtime(vm, ln, CURR_COL(), "map.merge() requires (map, map)");
                 }
 
-                BloomValue res = val_map_empty();
+                /* Round 4, item E: building the result map can raise a
+                   memory-limit abort; `res` and both popped operands are
+                   released before unwinding. */
+                BloomValue volatile res;
+                res = val_map_empty();
+                ErrorGuard mg;
+                error_guard_push(&mg);
+                if (setjmp(mg.jmp) != 0) {
+                    error_guard_pop(&mg);
+                    value_drop((BloomValue *)&res);
+                    value_drop(&map_a);
+                    value_drop(&map_b);
+                    ABORT_SITE("OP_MAP_MERGE");
+                    error_rethrow();
+                }
 
                 /* a keys first. */
                 for (int oi = 0; oi < map_a.map.order_len; oi++) {
                     int slot = map_a.map.order[oi];
-                    map_set(&res, map_a.map.keys[slot], map_a.map.vals[slot]);
+                    map_set((BloomValue *)&res, map_a.map.keys[slot], map_a.map.vals[slot]);
                 }
 
                 /* b keys next; conflicts are deleted+reinserted to move order. */
                 for (int oi = 0; oi < map_b.map.order_len; oi++) {
                     int slot = map_b.map.order[oi];
                     const char *key = map_b.map.keys[slot];
-                    if (map_has(&res, key)) {
-                        map_del(&res, key);
+                    if (map_has((BloomValue *)&res, key)) {
+                        map_del((BloomValue *)&res, key);
                     }
-                    map_set(&res, key, map_b.map.vals[slot]);
+                    map_set((BloomValue *)&res, key, map_b.map.vals[slot]);
                 }
+                error_guard_pop(&mg);
 
                 value_drop(&map_a);
                 value_drop(&map_b);
@@ -7812,15 +8670,36 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
                 int ln = CURR_LINE();
                 BloomValue map = POP();
                 if (map.type != VAL_MAP) { value_drop(&map); error_runtime(vm, ln, CURR_COL(), "map.keys() requires a map"); }
-                BloomValue list;
-                list.type = VAL_LIST;
-                list.list.items = bx_list_alloc(map.map.len);
-                list.list.len = map.map.len;
+                /* bx_list_alloc() and val_str() can raise an uncatchable
+                   memory-limit longjmp: release the partial list and map. */
+                int n = map.map.len;
+                BloomValue *volatile items = NULL;
+                ErrorGuard kg;
+                error_guard_push(&kg);
+                if (setjmp(kg.jmp) != 0) {
+                    error_guard_pop(&kg);
+                    if (items) {
+                        BloomValue partial;
+                        partial.type = VAL_LIST;
+                        partial.list.items = (BloomValue *)items;
+                        partial.list.len = n;
+                        value_drop(&partial);
+                    }
+                    value_drop(&map);
+                    ABORT_SITE("OP_MAP_KEYS");
+                    error_rethrow();
+                }
+                items = bx_list_alloc(n);
                 for (int oi = 0; oi < map.map.order_len; oi++) {
                     int slot = map.map.order[oi];
-                    list.list.items[oi] = val_str(map.map.keys[slot]);
+                    ((BloomValue *)items)[oi] = val_str(map.map.keys[slot]);
                 }
                 value_drop(&map);
+                error_guard_pop(&kg);
+                BloomValue list;
+                list.type = VAL_LIST;
+                list.list.items = (BloomValue *)items;
+                list.list.len = n;
                 PUSH(list);
                 DISPATCH();
             }
@@ -7828,15 +8707,37 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
                 int ln = CURR_LINE();
                 BloomValue map = POP();
                 if (map.type != VAL_MAP) { value_drop(&map); error_runtime(vm, ln, CURR_COL(), "map.vals() requires a map"); }
-                BloomValue list;
-                list.type = VAL_LIST;
-                list.list.items = bx_list_alloc(map.map.len);
-                list.list.len = map.map.len;
+                /* bx_list_alloc() (and a later value_clone() for heap
+                   values) can raise an uncatchable memory-limit longjmp:
+                   release the partial list and map. */
+                int n = map.map.len;
+                BloomValue *volatile items = NULL;
+                ErrorGuard vg;
+                error_guard_push(&vg);
+                if (setjmp(vg.jmp) != 0) {
+                    error_guard_pop(&vg);
+                    if (items) {
+                        BloomValue partial;
+                        partial.type = VAL_LIST;
+                        partial.list.items = (BloomValue *)items;
+                        partial.list.len = n;
+                        value_drop(&partial);
+                    }
+                    value_drop(&map);
+                    ABORT_SITE("OP_MAP_VALS");
+                    error_rethrow();
+                }
+                items = bx_list_alloc(n);
                 for (int oi = 0; oi < map.map.order_len; oi++) {
                     int slot = map.map.order[oi];
-                    list.list.items[oi] = value_clone(map.map.vals[slot]);
+                    ((BloomValue *)items)[oi] = value_clone(map.map.vals[slot]);
                 }
                 value_drop(&map);
+                error_guard_pop(&vg);
+                BloomValue list;
+                list.type = VAL_LIST;
+                list.list.items = (BloomValue *)items;
+                list.list.len = n;
                 PUSH(list);
                 DISPATCH();
             }
@@ -7873,12 +8774,18 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
                     BloomValue hresult;
                     const char *herr = bx_hostfn_call(fn.func.meta.foreign, argc,
                                                       fn_slot + 1, &hresult);
-                    if (herr) error_runtime(vm, ln, CURR_COL(), "%s", herr);
+                    /* D2: a host function can block for a long time; if the
+                       budget ran out while it ran, report the limit now. */
+                    if (herr) {
+                        limit_check(vm, ln, CURR_COL());
+                        error_runtime(vm, ln, CURR_COL(), "%s", herr);
+                    }
                     for (int ai = 0; ai < argc; ai++)
                         value_drop(fn_slot + 1 + ai);
                     value_drop(fn_slot);
                     vm->stack_top = fn_slot;
                     PUSH(hresult);
+                    limit_check(vm, ln, CURR_COL());
                     DISPATCH();
                 }
 
@@ -7899,6 +8806,9 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
                     value_drop(fn_slot);
                     vm->stack_top = fn_slot;
                     PUSH(fresult);
+                    /* D2: an FFI call can block; report a budget overrun
+                       that happened during it as soon as it returns. */
+                    limit_check(vm, ln, CURR_COL());
                     DISPATCH();
                 }
 
@@ -8175,12 +9085,32 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
                     error_runtime(vm, ln, CURR_COL(), "sys.sleep() requires an integer (milliseconds)");
                 }
                 #ifdef __linux__
-                struct timespec ts;
-                ts.tv_sec = ms_val.i / 1000;
-                ts.tv_nsec = (ms_val.i % 1000) * 1000000;
-                nanosleep(&ts, NULL);
+                if (ms_val.i > 0) {
+                    /* D2: clamp the sleep to what is left of the instance's
+                       time budget (a 5 s sleep under a 150 ms budget ends at
+                       ~150 ms and the check below raises E901), and loop on
+                       EINTR so a signal cannot cut the sleep short. */
+                    uint64_t want_ms = (uint64_t)ms_val.i;
+                    uint64_t rem = bx_limit_remaining_ns();
+                    if (rem != BX_LIMIT_NO_DEADLINE) {
+                        uint64_t rem_ms = rem == 0 ? 0 : (rem + 999999ULL) / 1000000ULL;
+                        if (rem_ms < want_ms) want_ms = rem_ms;
+                    }
+                    if (want_ms > 1000000000000ULL) want_ms = 1000000000000ULL;
+                    uint64_t end = bx_limit_mono_ns() + want_ms * 1000000ULL;
+                    for (;;) {
+                        uint64_t now = bx_limit_mono_ns();
+                        if (now >= end) break;
+                        uint64_t left = end - now;
+                        struct timespec ts;
+                        ts.tv_sec = (time_t)(left / 1000000000ULL);
+                        ts.tv_nsec = (long)(left % 1000000000ULL);
+                        if (nanosleep(&ts, NULL) == 0) break;
+                    }
+                }
                 #endif
                 value_drop(&ms_val);
+                limit_check(vm, ln, CURR_COL());
                 PUSH(val_none());
                 DISPATCH();
             }
@@ -8202,20 +9132,35 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
                 DISPATCH();
             }
             op_OP_SYS_ARGS: {
-                BloomValue args;
+                /* Round 4, item E: val_str() can raise a memory-limit abort
+                   while the partially built list is owned here. */
+                volatile BloomValue args;
                 args.type = VAL_LIST;
                 args.list.items = bx_list_alloc(vm->script_argc);
                 args.list.len = vm->script_argc;
+                for (int i = 0; i < args.list.len; i++) args.list.items[i] = val_none();
+                ErrorGuard ag;
+                error_guard_push(&ag);
+                if (setjmp(ag.jmp) != 0) {
+                    error_guard_pop(&ag);
+                    BloomValue a = args;
+                    value_drop(&a);
+                    ABORT_SITE("OP_SYS_ARGS");
+                    error_rethrow();
+                }
                 for (int i = 0; i < args.list.len; i++) {
                     args.list.items[i] = val_str(vm->script_args[i]);
                 }
-                PUSH(args);
+                error_guard_pop(&ag);
+                BloomValue a = args;
+                PUSH(a);
                 DISPATCH();
             }
 
             /* ── Module import (Stage 6) ── */
             op_OP_SELECTIVE_IMPORT: {
                 int ln = CURR_LINE();
+                cap_require(vm, BX_CAP_IMPORT, ln, CURR_COL(), "resonate/import");
                 int path_idx = READ_BYTE();
                 int name_count = READ_BYTE();
                 BloomValue pv = value_clone(frame->chunk->consts[path_idx]);
@@ -8231,6 +9176,7 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
                 if (setjmp(import_guard.jmp) != 0) {
                     bx_free((void *)path_copy);
                     error_guard_pop(&import_guard);
+                    ABORT_SITE("OP_SELECTIVE_IMPORT");
                     error_rethrow();
                 }
 
@@ -8263,6 +9209,7 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
             }
             op_OP_IMPORT: {
                 int ln   = CURR_LINE();
+                cap_require(vm, BX_CAP_IMPORT, ln, CURR_COL(), "resonate/import");
                 int cidx = READ_BYTE();
                 BloomValue pv = value_clone(frame->chunk->consts[cidx]);
                 if (pv.type != VAL_STR) {
@@ -8284,6 +9231,7 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
                     bx_free((void *)path_copy);
                     bx_free((void *)ns_copy);
                     error_guard_pop(&import_guard);
+                    ABORT_SITE("OP_IMPORT");
                     error_rethrow();
                 }
 
@@ -8449,9 +9397,19 @@ BloomValue vm_run(Chunk *chunk, Env *env, char **source_lines, int source_line_c
                     v.func.closure_weak = 1;
                     env_release(vm->env);
                 }
+                /* Round 4, item E: both calls resolve ownership of v before
+                   a memory-limit abort can escape (see OP_DEFINE). */
+                ErrorGuard dg;
+                error_guard_push(&dg);
+                if (setjmp(dg.jmp) != 0) {
+                    error_guard_pop(&dg);
+                    ABORT_SITE("OP_DEFINE_SLOT");
+                    error_rethrow();
+                }
                 if (!env_define_slot_move(vm->env, ord, dname,
                                           frame->chunk->name_hashes[idx], &v))
                     env_set_local_move(vm->env, dname, &v);
+                error_guard_pop(&dg);
                 DISPATCH();
             }
             op_OP_HALT:

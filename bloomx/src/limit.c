@@ -6,7 +6,7 @@
  * script.  The watchdog thread is started lazily on the first bx_limit_arm()
  * of the process (unlimited instances never start it).
  *
- * Fork safety (docs/SANDBOX_LIMITS_PROPOSAL.md §11):
+ * Fork safety (docs/archive/embedding/SANDBOX_LIMITS_PROPOSAL.md §11):
  *   - a constructor registers pthread_atfork(wd_prepare, wd_parent, wd_child);
  *   - prepare locks the registry mutex, parent unlocks;
  *   - child re-initialises mutex/condvar by plain assignment, clears the
@@ -46,10 +46,21 @@ static pid_t g_owner_pid;       /* pid that owns the state above         */
 static int   g_atfork_registered;
 static unsigned long g_fired;   /* flags set by the watchdog (diagnostics) */
 
-static uint64_t bx_mono_ns(void) {
+uint64_t bx_limit_mono_ns(void) {
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+#define bx_mono_ns bx_limit_mono_ns
+
+uint64_t bx_limit_remaining_ns(void) {
+    if (!g_bx_limit_flag) return BX_LIMIT_NO_DEADLINE;
+    const BxLimitBlock *b = (const BxLimitBlock *)(uintptr_t)g_bx_limit_flag;
+    if (__atomic_load_n(&b->stop, __ATOMIC_ACQUIRE)) return 0;
+    uint64_t dl = b->deadline_ns;
+    if (dl == 0) return BX_LIMIT_NO_DEADLINE;
+    uint64_t now = bx_limit_mono_ns();
+    return dl > now ? dl - now : 0;
 }
 
 /* Rebuild the registry state in a freshly forked child (single-threaded).
@@ -137,7 +148,12 @@ static void *bx_watchdog_main(void *arg) {
 void bx_limit_arm(BxLimitBlock *b) {
     if (!b || !b->has_limit || b->time_ms == 0) return;
     if (g_owner_pid != getpid()) bx_child_reset();   /* raw fork: rebuild */
-    uint64_t dl = bx_mono_ns() + b->time_ms * 1000000ULL;
+    /* D20: saturate instead of wrapping.  The time between bloomx_set_limits
+       and this arm can make a budget that fit at set time overflow now; a
+       wrapped deadline would fire immediately. */
+    uint64_t now0 = bx_mono_ns();
+    uint64_t add  = b->time_ms * 1000000ULL;   /* set_limits keeps this <= UINT64_MAX */
+    uint64_t dl   = (add > UINT64_MAX - now0) ? UINT64_MAX : now0 + add;
     __atomic_store_n(&b->stop, 0, __ATOMIC_RELEASE);
     b->deadline_ns = dl;
 

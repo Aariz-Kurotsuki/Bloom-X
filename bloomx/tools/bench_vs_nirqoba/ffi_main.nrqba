@@ -1,0 +1,13 @@
+extern int function ffi_step(int a, int b);
+
+int function main() {
+    var int n = 10000000;
+    var int h = 123456789;
+    var int i = 0;
+    while (i < n) {
+        h = ffi_step(h, i);
+        i = i + 1;
+    }
+    print(h);
+    return 0;
+}

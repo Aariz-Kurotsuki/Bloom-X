@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-BLOOMX_VERSION="1.5.1.0"
+BLOOMX_VERSION="1.6.2.5"
 BLOOMX_BINARY="bloomx"
 
 # ─── Colors ──────────────────────────────────────────────────────────────────

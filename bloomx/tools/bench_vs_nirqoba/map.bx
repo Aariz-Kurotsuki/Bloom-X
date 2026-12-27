@@ -1,0 +1,13 @@
+letx m: #{}
+letx i: 0
+cycle while i <| 200000: [
+    m[str.from(i)] = i
+    i = i + 1
+]
+letx s: 0
+i = 0
+cycle while i <| 200000: [
+    s = s + m[str.from(i)]
+    i = i + 1
+]
+write(str.from(s) + "\n")

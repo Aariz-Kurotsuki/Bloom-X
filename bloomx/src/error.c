@@ -28,6 +28,9 @@ BX_TLS char     g_bx_last_error_code[16] = {0};
 BX_TLS int     g_bx_had_error = 0;
 BX_TLS Lexer  *g_last_lexer   = NULL;
 BX_TLS int     g_bx_exit_code = 0;
+/* Round 4, item F (see error.h): opcode cleanup guard that caught the last
+   memory-limit abort on this thread, or NULL. */
+BX_TLS const char *g_bx_abort_site = NULL;
 /* Memory-accounting target of the instance entered on this thread (limit.h).
    NULL for the CLI and outside embed entries. */
 BX_TLS BxMemAcct *g_bx_mem_acct = NULL;

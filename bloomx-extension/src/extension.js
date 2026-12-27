@@ -68,7 +68,12 @@ const STDLIB_MODULES = {
         "net_recv_file", "net_server"],
   os: ["join", "basename", "dirname", "exists", "args"],
   proc: ["proc_run", "proc_ok", "proc_output", "proc_signal", "proc_check", "proc_lines"],
-  time: ["now", "elapsed", "bench", "fmt", "sleep"]
+  time: ["now", "elapsed", "bench", "fmt", "sleep"],
+  sigil: ["sigil_sha256", "sigil_hmac_sha256", "sigil_hkdf_sha256", "sigil_hchacha20",
+          "sigil_chacha20_block", "sigil_chacha20_xor", "sigil_poly1305",
+          "sigil_poly1305_verify", "sigil_chacha20_poly1305_seal",
+          "sigil_chacha20_poly1305_open", "sigil_xchacha20_poly1305_seal",
+          "sigil_xchacha20_poly1305_open", "sigil_hex", "sigil_unhex", "sigil_text_bytes"]
 };
 
 const HOVER_DOCS = {

@@ -6,7 +6,7 @@ JIT+SJIT with BLOOMX_SJIT=1); stdout, stderr (stats line stripped) and exit
 status must be byte-identical across all three.  Scenarios pin stats so the
 check is never vacuous VM-vs-VM.
 
-What Stage 6c is allowed to do (see docs/history/sjit/SJIT_STAGE6C_PROPOSAL.md):
+What Stage 6c is allowed to do (see docs/archive/sjit/SJIT_STAGE6C_PROPOSAL.md):
   * a top-level `if/elif/else` (or bare `if`) that the JIT block runner
     declines gets ONE `OP_SJIT_BLOCK` site when the block shape is accepted;
   * the whole block runs natively with entry guards on every captured

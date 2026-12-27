@@ -4,17 +4,17 @@
 # Usage:
 #   tools/run_fuzz.sh [seconds] [corpus_dir]
 # Env:
-#   FUZZ_BIN    output binary path (default: /tmp/bloomx/bloomx_fuzz_lexer_parser)
-#   FUZZ_CORPUS corpus directory (default: /tmp/bloomx/bloomx_fuzz_corpus)
+#   FUZZ_BIN    output binary path (default: /tmp/opencode/bloomx_fuzz_lexer_parser)
+#   FUZZ_CORPUS corpus directory (default: /tmp/opencode/bloomx_fuzz_corpus)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
 SECONDS_TO_RUN="${1:-${FUZZ_SECONDS:-60}}"
-OUT="${FUZZ_BIN:-/tmp/bloomx/bloomx_fuzz_lexer_parser}"
-CORPUS="${2:-${FUZZ_CORPUS:-/tmp/bloomx/bloomx_fuzz_corpus}}"
-ARTIFACT_DIR="${FUZZ_ARTIFACTS:-/tmp/bloomx/bloomx_fuzz_artifacts}"
+OUT="${FUZZ_BIN:-/tmp/opencode/bloomx_fuzz_lexer_parser}"
+CORPUS="${2:-${FUZZ_CORPUS:-/tmp/opencode/bloomx_fuzz_corpus}}"
+ARTIFACT_DIR="${FUZZ_ARTIFACTS:-/tmp/opencode/bloomx_fuzz_artifacts}"
 
 mkdir -p "$CORPUS" "$ARTIFACT_DIR"
 # Seed from small examples + torture corpus (skip huge/boundary scripts).

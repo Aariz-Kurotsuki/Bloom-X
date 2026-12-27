@@ -18,10 +18,10 @@
 #include <string.h>
 
 /* ─── String interning (compile-time literals only) ────────────────────────── */
-/* Thread-local (bx_tls.h): compile-time literal table; never freed. */
-static BX_TLS char **intern_table = NULL;
-static BX_TLS int intern_count = 0;
-static BX_TLS int intern_cap = 0;
+/* Thread-local (bx_tls.h): the active compile-time literal table.  In the CLI
+   and outside an embedded instance it is not owned and lives for the process
+   lifetime; an embedded instance swaps its own owned table in (D6). */
+static BX_TLS BxLitTable g_lits;
 
 /* ─── Refcounted string buffers ─────────────────────────────────────────────── */
 /* The BxStrHdr sits right before the chars; refs < 0 marks an immortal
@@ -182,7 +182,18 @@ static char *str_new(const char *s) {
 BloomValue val_str_take(char *plain) {
     BloomValue v;
     v.type = VAL_STR;
+    /* Round 4, item E: takes ownership of `plain` immediately.  If the
+       string allocation raises a memory-limit abort, `plain` is freed before
+       the longjmp continues, so callers never leak the buffer. */
+    ErrorGuard tg;
+    error_guard_push(&tg);
+    if (setjmp(tg.jmp) != 0) {
+        error_guard_pop(&tg);
+        bx_free(plain);
+        error_rethrow();
+    }
     v.s = str_new(plain ? plain : "");
+    error_guard_pop(&tg);
     bx_free(plain);
     return v;
 }
@@ -216,32 +227,60 @@ BloomValue val_str_adopt(char *buf, size_t len) {
 
 const char *str_intern(const char *s) {
     if (!s) s = "";
-    for (int i = 0; i < intern_count; i++) {
-        if (strcmp(intern_table[i], s) == 0)
-            return intern_table[i];
+    BxLitTable *t = &g_lits;
+    for (int i = 0; i < t->count; i++) {
+        if (strcmp(t->table[i], s) == 0)
+            return t->table[i];
     }
-    if (intern_count >= intern_cap) {
-        int new_cap = intern_cap ? intern_cap * 2 : 64;
-        intern_table = (char **)bx_realloc(intern_table, (size_t)new_cap * sizeof(char *));
-        intern_cap = new_cap;
+    if (t->count >= t->cap) {
+        int new_cap = t->cap ? t->cap * 2 : 64;
+        t->table = (char **)bx_realloc(t->table, (size_t)new_cap * sizeof(char *));
+        t->cap = new_cap;
     }
     size_t len = strlen(s);
-    char *lit = str_alloc_raw(len, -1);   /* immortal: never freed by value_drop */
+    char *lit = str_alloc_raw(len, -1);   /* refs < 0: never freed by value_drop */
     memcpy(lit, s, len + 1);
     ((BxStrHdr *)lit)[-1].chars = (int)str_count_chars(lit, len);
-    bx_immortal_add(((BxStrHdr *)lit) - 1);   /* literal strings are immortal */
-    intern_table[intern_count] = lit;
-    return intern_table[intern_count++];
+    /* Owned table (an embedded instance): bx_lit_table_free frees the string
+       header at destroy.  Otherwise the literal stays alive for the process
+       (and is registered so leak checkers treat it as reachable). */
+    if (!t->owned)
+        bx_immortal_add(((BxStrHdr *)lit) - 1);
+    t->table[t->count] = lit;
+    return t->table[t->count++];
 }
 
-/* Thread exit (tls_cleanup.c): free the pointer table; the literal strings
-   are immortal (refs < 0) and may be referenced by chunks handed to another
-   thread, so they stay alive. */
+/* D6: move the active table out to *dst (TLS becomes empty) / install *src as
+   the active table (*src becomes empty).  Used by bx_vm_ctx_enter/leave. */
+void bx_lit_table_get(BxLitTable *dst) {
+    *dst = g_lits;
+    memset(&g_lits, 0, sizeof g_lits);
+}
+
+void bx_lit_table_set(BxLitTable *src) {
+    g_lits = *src;
+    memset(src, 0, sizeof *src);
+}
+
+/* Free the pointer table and, when owned, every interned literal.  Strings
+   were allocated by str_alloc_raw (header sits right before the chars). */
+void bx_lit_table_free(BxLitTable *t) {
+    if (!t) return;
+    if (t->owned) {
+        for (int i = 0; i < t->count; i++)
+            if (t->table[i])
+                bx_free(((BxStrHdr *)t->table[i]) - 1);
+    }
+    bx_free(t->table);
+    memset(t, 0, sizeof *t);
+}
+
+/* Thread exit (tls_cleanup.c): free the pointer table.  For an unowned
+   (CLI) table the literal strings stay alive (refs < 0) because chunks handed
+   to another thread may still reference them; a table still owned by an
+   instance at thread exit is freed with its strings. */
 void bx_value_thread_cleanup(void) {
-    bx_free(intern_table);
-    intern_table = NULL;
-    intern_count = 0;
-    intern_cap   = 0;
+    bx_lit_table_free(&g_lits);
 }
 
 /* ─── Refcounted list buffers ───────────────────────────────────────────────── */
@@ -250,6 +289,7 @@ BloomValue *bx_list_alloc(int n) {
     BxListHdr *h = (BxListHdr *)bx_malloc(sizeof(BxListHdr) + (size_t)n * sizeof(BloomValue));
     h->refs = 1;
     h->len  = n;
+    h->cap  = n;
     BloomValue *items = (BloomValue *)(h + 1);
     for (int i = 0; i < n; i++) items[i] = val_none();
     return items;
@@ -283,17 +323,41 @@ void bx_list_cow(BloomValue *v) {
 
 BloomValue *bx_list_grow(BloomValue *v, int newlen) {
     if (!v->list.items) {
-        v->list.items = bx_list_alloc(newlen);
+        /* Empty list (items == NULL): reserve amortized capacity so a
+           push loop does not reallocate for every item. */
+        int cap = newlen > 8 ? newlen : 8;
+        BxListHdr *h = (BxListHdr *)bx_malloc(sizeof(BxListHdr) +
+                                              (size_t)cap * sizeof(BloomValue));
+        h->refs = 1;
+        h->len  = newlen;
+        h->cap  = cap;
+        BloomValue *items = (BloomValue *)(h + 1);
+        for (int i = 0; i < newlen; i++) items[i] = val_none();
+        v->list.items = items;
         v->list.len   = newlen;
-        return v->list.items;
+        return items;
     }
     bx_list_cow(v);
     BxListHdr *h = ((BxListHdr *)v->list.items) - 1;
     int oldlen = h->len;
-    h = (BxListHdr *)bx_realloc(h, sizeof(BxListHdr) + (size_t)newlen * sizeof(BloomValue));
-    h->len = newlen;
+    if (h->cap < 0) h->cap = oldlen;   /* defensive: no header should have this */
     BloomValue *items = (BloomValue *)(h + 1);
+    if (newlen > h->cap) {
+        /* Amortized growth: capacity doubles (minimum 8), never below the
+           requested length.  The logical length in BxListHdr stays len;
+           value_drop/COW only ever touch the first len items. */
+        int newcap = h->cap > 0 ? h->cap : 8;
+        while (newcap < newlen) {
+            if (newcap > INT_MAX / 2) { newcap = newlen; break; }
+            newcap *= 2;
+        }
+        h = (BxListHdr *)bx_realloc(h, sizeof(BxListHdr) +
+                                   (size_t)newcap * sizeof(BloomValue));
+        h->cap = newcap;
+        items = (BloomValue *)(h + 1);
+    }
     for (int i = oldlen; i < newlen; i++) items[i] = val_none();
+    h->len = newlen;
     v->list.items = items;
     v->list.len   = newlen;
     return items;
@@ -395,6 +459,24 @@ BloomValue val_str(const char *s) {
     v.type = VAL_STR;
     v.s    = str_new(s);
     return v;
+}
+
+int val_str_set(BloomValue *slot, const char *s) {
+    if (!s) s = "";
+    size_t len = strlen(s);
+    if (slot->type == VAL_STR && slot->s) {
+        BxStrHdr *h = ((BxStrHdr *)slot->s) - 1;
+        if (h->refs == 1 && len <= (size_t)h->cap) {
+            memcpy(slot->s, s, len + 1);
+            h->len = (int)len;
+            h->chars = -1;                  /* recount lazily */
+            return 1;
+        }
+    }
+    value_drop(slot);
+    *slot = val_none();                     /* clean state if val_str aborts */
+    *slot = val_str(s);
+    return 0;
 }
 
 BloomValue val_return(BloomValue inner) {
@@ -609,36 +691,54 @@ void map_set(BloomValue *m, const char *key, BloomValue val) {
 BloomValue val_map_of3(const char *k0, BloomValue v0,
                        const char *k1, BloomValue v1,
                        const char *k2, BloomValue v2) {
-    BloomValue m;
-    map_init_blank(&m);
-    map_storage_alloc(8, 8, &m.map.keys, &m.map.vals, &m.map.states,
-                      &m.map.order, &m.map.rc);
+    /* Round 4, item E: the map is built in `m` and the three values are moved
+       out of `vs` one at a time; a memory-limit abort frees the partial map
+       plus every value not yet stored.  `m`, `vs` and `stored` are volatile
+       so the cleanup sees their real values after the longjmp. */
+    volatile BloomValue m;
+    volatile BloomValue vs[3] = { v0, v1, v2 };
+    volatile int stored = 0;
+    map_init_blank((BloomValue *)&m);
+    ErrorGuard g;
+    error_guard_push(&g);
+    if (setjmp(g.jmp) != 0) {
+        error_guard_pop(&g);
+        value_drop((BloomValue *)&m);
+        for (int j = stored; j < 3; j++) value_drop((BloomValue *)&vs[j]);
+        error_rethrow();
+    }
+    map_storage_alloc(8, 8, (char ***)&m.map.keys, (BloomValue **)&m.map.vals,
+                      (uint8_t **)&m.map.states, (int **)&m.map.order,
+                      (int **)&m.map.rc);
     m.map.cap = 8;
     m.map.order_cap = 8;
     const char *ks[3] = { k0, k1, k2 };
-    BloomValue vs[3] = { v0, v1, v2 };
     int mask = 7;
     for (int i = 0; i < 3; i++) {
         uint32_t h = fnv1a_hash_u32(ks[i]);
         int idx = (int)(h & (uint32_t)mask);
         while (m.map.states[idx] == 1) idx = (idx + 1) & mask;
         m.map.keys[idx] = str_new(ks[i]);
-        m.map.vals[idx] = vs[i];
+        m.map.vals[idx] = (BloomValue)vs[i];
         m.map.states[idx] = 1;
         m.map.order[m.map.order_len++] = idx;
         m.map.len++;
+        stored = i + 1;
     }
+    error_guard_pop(&g);
     m.map.gen = 3;
-    return m;
+    BloomValue r = (BloomValue)m;
+    return r;
 }
 
 /* Insert taking ownership of the key string and *val_owned (no clone). */
 void map_set_take(BloomValue *m, char *key_owned, BloomValue *val_owned) {
     if (!m || m->type != VAL_MAP || !key_owned || !val_owned) return;
-    /* Map keys are refcounted string headers; take a refcounted copy of the
-       caller's plain owned string and release the plain buffer. */
-    char *key = str_new(key_owned);
-    bx_free(key_owned);
+    /* R1: grow / copy-on-write FIRST.  These are the only steps below that can
+       raise a memory-limit abort (bx_malloc/bx_realloc).  Until str_new()
+       succeeds the caller still owns key_owned and *val_owned, so its abort
+       cleanup can free/drop them; after str_new() the plain buffer is freed
+       and the insert performs no allocation at all. */
     map_cow(m);
 
     /* Resize if load factor exceeds 75%. */
@@ -647,6 +747,11 @@ void map_set_take(BloomValue *m, char *key_owned, BloomValue *val_owned) {
     } else if ((m->map.len + 1) * 4 >= m->map.cap * 3) {
         map_resize(m, m->map.cap * 2);
     }
+
+    /* Map keys are refcounted string headers; take a refcounted copy of the
+       caller's plain owned string and release the plain buffer. */
+    char *key = str_new(key_owned);
+    bx_free(key_owned);
 
     uint32_t h = fnv1a_hash_u32(key);
     int mask = m->map.cap - 1;
@@ -857,20 +962,47 @@ BloomValue value_clone(BloomValue v) {
                 if (r.func.closure_env) env_retain(r.func.closure_env);
                 return r;
             }
+            /* R5: chunkless fallback copies name/doc/param_names with
+               bx_malloc/str_copy, which can raise a memory-limit abort.  Keep
+               the partial copies in volatile locals so the guard frees them
+               before rethrowing. */
+            volatile char  *g_name   = NULL;
+            volatile char  *g_doc    = NULL;
+            char ** volatile g_params = NULL;
+            volatile int    g_copied = 0;
+            ErrorGuard fg;
+            error_guard_push(&fg);
+            if (setjmp(fg.jmp) != 0) {
+                error_guard_pop(&fg);
+                bx_free((void *)g_name);
+                bx_free((void *)g_doc);
+                if (g_params) {
+                    for (int i = 0; i < g_copied; i++)
+                        bx_free(g_params[i]);
+                    bx_free(g_params);
+                }
+                error_rethrow();
+            }
+            g_name = str_copy(v.func.name);
+            g_doc  = v.func.meta.doc ? str_copy(v.func.meta.doc) : NULL;
+            g_params = (char **)bx_malloc(v.func.pcount * sizeof(char *));
+            for (int i = 0; i < v.func.pcount; i++) {
+                g_params[i] = str_copy(v.func.param_names[i]);
+                g_copied = i + 1;
+            }
             BloomValue r;
             r.type             = VAL_FUNC;
             r.func.pcount      = v.func.pcount;
             r.func.min_args    = v.func.min_args;
             r.func.body        = v.func.body;
             r.func.chunk       = NULL;
-            r.func.name        = str_copy(v.func.name);
-            r.func.meta.doc    = v.func.meta.doc ? str_copy(v.func.meta.doc) : NULL;
-            r.func.param_names = (char **)bx_malloc(v.func.pcount * sizeof(char *));
-            for (int i = 0; i < v.func.pcount; i++)
-                r.func.param_names[i] = str_copy(v.func.param_names[i]);
+            r.func.name        = (char *)g_name;
+            r.func.meta.doc    = (char *)g_doc;
+            r.func.param_names = (char **)g_params;
             r.func.closure_env = v.func.closure_env;
             r.func.closure_weak = 0;
             if (r.func.closure_env) env_retain(r.func.closure_env);
+            error_guard_pop(&fg);
             return r;
         }
 
@@ -1040,62 +1172,90 @@ char *value_to_str(BloomValue v) {
             return str_copy(buf);
 
         case VAL_LIST: {
-            size_t cap = 64, pos = 0;
-            char  *out = (char *)bx_malloc(cap);
+            /* Round 4, item E: a memory-limit abort inside bx_malloc /
+               bx_realloc / the recursive value_to_str() frees the partial
+               buffer and the item string held here. */
+            size_t volatile cap = 64;
+            size_t pos = 0;
+            char *volatile out = NULL;
+            char *volatile item_s = NULL;
+            ErrorGuard lg;
+            error_guard_push(&lg);
+            if (setjmp(lg.jmp) != 0) {
+                error_guard_pop(&lg);
+                if (item_s) bx_free((void *)item_s);
+                if (out) bx_free((void *)out);
+                error_rethrow();
+            }
+            out = (char *)bx_malloc(cap);
 
             out[pos++] = '[';
             for (int i = 0; i < v.list.len; i++) {
                 BloomValue it = v.list.items[i];
-                char *item_s = value_to_str(it);
-                size_t item_len = strlen(item_s);
+                item_s = value_to_str(it);
+                size_t item_len = strlen((const char *)item_s);
                 while (pos + item_len + 4 >= cap) {
                     cap *= 2;
-                    out = (char *)bx_realloc(out, cap);
+                    out = (char *)bx_realloc((void *)out, cap);
                 }
                 if (it.type == VAL_STR) {
                     out[pos++] = '"';
-                    memcpy(out + pos, item_s, item_len); pos += item_len;
+                    memcpy((char *)out + pos, (const char *)item_s, item_len); pos += item_len;
                     out[pos++] = '"';
                 } else {
-                    memcpy(out + pos, item_s, item_len); pos += item_len;
+                    memcpy((char *)out + pos, (const char *)item_s, item_len); pos += item_len;
                 }
-                bx_free(item_s);
+                bx_free((void *)item_s); item_s = NULL;
                 if (i < v.list.len - 1) { out[pos++] = ','; out[pos++] = ' '; }
             }
             out[pos++] = ']';
             out[pos]   = '\0';
-            return out;
+            error_guard_pop(&lg);
+            return (char *)out;
         }
         case VAL_MAP: {
-            size_t cap = 64, pos = 0;
-            char *out = (char *)bx_malloc(cap);
+            /* Round 4, item E: see VAL_LIST above. */
+            size_t volatile cap = 64;
+            size_t pos = 0;
+            char *volatile out = NULL;
+            char *volatile item_s = NULL;
+            ErrorGuard mg;
+            error_guard_push(&mg);
+            if (setjmp(mg.jmp) != 0) {
+                error_guard_pop(&mg);
+                if (item_s) bx_free((void *)item_s);
+                if (out) bx_free((void *)out);
+                error_rethrow();
+            }
+            out = (char *)bx_malloc(cap);
             out[pos++] = '#';
             out[pos++] = '{';
             for (int oi = 0; oi < v.map.order_len; oi++) {
                 int slot = v.map.order[oi];
                 const char *key = v.map.keys[slot];
                 BloomValue val = v.map.vals[slot];
-                char *item_s = value_to_str(val);
+                item_s = value_to_str(val);
                 size_t key_len = strlen(key);
-                size_t item_len = strlen(item_s);
+                size_t item_len = strlen((const char *)item_s);
                 while (pos + key_len + item_len + 8 >= cap) {
                     cap *= 2;
-                    out = (char *)bx_realloc(out, cap);
+                    out = (char *)bx_realloc((void *)out, cap);
                 }
                 out[pos++] = '"';
-                memcpy(out + pos, key, key_len); pos += key_len;
+                memcpy((char *)out + pos, key, key_len); pos += key_len;
                 out[pos++] = '"';
                 out[pos++] = ':';
                 out[pos++] = ' ';
                 if (val.type == VAL_STR) out[pos++] = '"';
-                memcpy(out + pos, item_s, item_len); pos += item_len;
+                memcpy((char *)out + pos, (const char *)item_s, item_len); pos += item_len;
                 if (val.type == VAL_STR) out[pos++] = '"';
                 if (oi < v.map.order_len - 1) { out[pos++] = ','; out[pos++] = ' '; }
-                bx_free(item_s);
+                bx_free((void *)item_s); item_s = NULL;
             }
             out[pos++] = '}';
             out[pos] = '\0';
-            return out;
+            error_guard_pop(&mg);
+            return (char *)out;
         }
 
         default:

@@ -6,7 +6,8 @@
 //     #{ "stdout": str, "stderr": str, "exit_code": int }
 // `resonate proc` merges these helpers into the caller's scope.
 //
-// Built-in (always available, no resonate needed):
+// Built-in (always available in the CLI; an embedded instance needs
+// BX_CAP_PROC before calling it; no resonate needed):
 //   proc.run(program, args) -> #{"stdout": str, "stderr": str, "exit_code": int}
 //       args is a list of strings; it does not include the program name.
 //

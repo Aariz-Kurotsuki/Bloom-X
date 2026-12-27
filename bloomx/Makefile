@@ -33,7 +33,7 @@ REL_LDFLAGS = $(if $(filter 1,$(STATIC)),-static)
 
 # ─── Targets ──────────────────────────────────────────────────────────────────
 
-.PHONY: all debug run bench bench-jit bench-ffi bench-gate2 test test-cli test-diff test-slot-diff test-lsp test-jit clean help fuzz fuzz-json fuzz-net test-net bench-proc test-proc test-embed embed-test-bin bench-embed embed-bench-bin fuzz-gcc fuzz-jit fuzz-loop-jit test-const-diff test-repl-history test-bxcache test-sjit-stage0 test-sjit-stage1 test-sjit-stage3 test-sjit-stage4 test-sjit-stage5 test-sjit-stage5b test-sjit-stage5c test-sjit-stage6b test-sjit-stage6c test-sjit-stage6d test-sjit-polish1 test-sjit-polish2 test-sjit-polish3 test-sjit-polish4 test-sjit-polish5 test-ffi-stage1 test-jit-ffi test-ffi-gate3a test-ffi-gfx test-ffi-fuzz bench-gfx bench-all shim
+.PHONY: all debug run bench bench-jit bench-jit-handle bench-ffi bench-gate2 test test-cli test-diff test-slot-diff test-lsp test-jit clean help fuzz fuzz-json fuzz-net test-net bench-proc test-proc test-embed test-embed-asan embed-test-bin bench-embed embed-bench-bin fuzz-gcc fuzz-jit fuzz-loop-jit test-const-diff test-repl-history test-bxcache test-sjit-stage0 test-sjit-stage1 test-sjit-stage3 test-sjit-stage4 test-sjit-stage5 test-sjit-stage5b test-sjit-stage5c test-sjit-stage6b test-sjit-stage6c test-sjit-stage6d test-sjit-polish1 test-sjit-polish2 test-sjit-polish3 test-sjit-polish4 test-sjit-polish5 test-ffi-stage1 test-jit-ffi test-ffi-gate3a test-ffi-gfx test-ffi-fuzz bench-gfx bench-all shim
 
 all: $(TARGET) $(LSP_TARGET)
 
@@ -67,10 +67,11 @@ $(EMBED_OBJDIR)/%.o: $(SRCDIR)/%.c $(HDRS) $(SRCDIR)/embed.h
 $(EMBED_LIB): $(EMBED_OBJS)
 	ar rcs $@ $(EMBED_OBJS)
 
-embed-test-bin: $(EMBED_LIB) tools/embed_test.c tools/embed_threads_test.c tools/embed_limit_test.c
+embed-test-bin: $(EMBED_LIB) tools/embed_test.c tools/embed_threads_test.c tools/embed_limit_test.c tools/embed_abort_leak_test.c
 	$(CC) $(EMBED_CFLAGS) -Isrc -o $(EMBED_OBJDIR)/embed_test tools/embed_test.c $(EMBED_LIB) -lm -ldl -lpthread
 	$(CC) $(EMBED_CFLAGS) -Isrc -o $(EMBED_OBJDIR)/embed_threads_test tools/embed_threads_test.c $(EMBED_LIB) -lm -ldl -lpthread
 	$(CC) $(EMBED_CFLAGS) -Isrc -o $(EMBED_OBJDIR)/embed_limit_test tools/embed_limit_test.c $(EMBED_LIB) -lm -ldl -lpthread
+	$(CC) $(EMBED_CFLAGS) -Isrc -o $(EMBED_OBJDIR)/embed_abort_leak_test tools/embed_abort_leak_test.c $(EMBED_LIB) -lm -ldl -lpthread
 
 # P2 gate: the plain embed tests plus the ThreadSanitizer build of the same
 # tests and the two-thread / interleaving test (tools/embed_threads_test.c).
@@ -78,6 +79,54 @@ test-embed: embed-test-bin test-embed-tsan
 	@BLOOMX_STDLIB=$(CURDIR)/stdlib $(EMBED_OBJDIR)/embed_test
 	@BLOOMX_STDLIB=$(CURDIR)/stdlib $(EMBED_OBJDIR)/embed_threads_test
 	@BLOOMX_STDLIB=$(CURDIR)/stdlib $(EMBED_OBJDIR)/embed_limit_test
+	@BLOOMX_STDLIB=$(CURDIR)/stdlib $(EMBED_OBJDIR)/embed_abort_leak_test > $(EMBED_OBJDIR)/embed_abort_leak_test.log 2>&1; rc=$$?; tail -2 $(EMBED_OBJDIR)/embed_abort_leak_test.log; exit $$rc
+
+# AddressSanitizer + UndefinedBehaviorSanitizer build of the library and the
+# embed tests, LeakSanitizer on.  The abort-cleanup test (item B) is run one
+# opcode case per process so a leak is attributed to that opcode; every case
+# must exit 0 (no leaks, no ASan/UBSan report).  Objects live in
+# build/embed_asan (incremental, outside the source tree).
+EMBED_ASAN_OBJDIR = build/embed_asan
+EMBED_ASAN_LIB    = $(EMBED_ASAN_OBJDIR)/libbloomx.a
+EMBED_ASAN_CFLAGS = -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
+                    -Wall -Wextra -std=c99 -D_POSIX_C_SOURCE=200809L \
+                    -Wno-unused-parameter -Wno-sign-compare
+
+$(EMBED_ASAN_OBJDIR)/%.o: $(SRCDIR)/%.c $(HDRS) $(SRCDIR)/embed.h
+	@mkdir -p $(dir $@)
+	$(CC) $(EMBED_ASAN_CFLAGS) -c $< -o $@
+
+$(EMBED_ASAN_LIB): $(patsubst $(SRCDIR)/%.c,$(EMBED_ASAN_OBJDIR)/%.o,$(EMBED_SRCS))
+	ar rcs $@ $^
+
+$(EMBED_ASAN_OBJDIR)/embed_test: $(EMBED_ASAN_LIB) tools/embed_test.c
+	$(CC) $(EMBED_ASAN_CFLAGS) -Isrc -o $@ tools/embed_test.c $(EMBED_ASAN_LIB) -lm -ldl -lpthread
+
+$(EMBED_ASAN_OBJDIR)/embed_threads_test: $(EMBED_ASAN_LIB) tools/embed_threads_test.c
+	$(CC) $(EMBED_ASAN_CFLAGS) -Isrc -o $@ tools/embed_threads_test.c $(EMBED_ASAN_LIB) -lm -ldl -lpthread
+
+$(EMBED_ASAN_OBJDIR)/embed_limit_test: $(EMBED_ASAN_LIB) tools/embed_limit_test.c
+	$(CC) $(EMBED_ASAN_CFLAGS) -Isrc -o $@ tools/embed_limit_test.c $(EMBED_ASAN_LIB) -lm -ldl -lpthread
+
+$(EMBED_ASAN_OBJDIR)/embed_abort_leak_test: $(EMBED_ASAN_LIB) tools/embed_abort_leak_test.c
+	$(CC) $(EMBED_ASAN_CFLAGS) -Isrc -o $@ tools/embed_abort_leak_test.c $(EMBED_ASAN_LIB) -lm -ldl -lpthread
+
+test-embed-asan: $(EMBED_ASAN_OBJDIR)/embed_abort_leak_test $(EMBED_ASAN_OBJDIR)/embed_test $(EMBED_ASAN_OBJDIR)/embed_threads_test $(EMBED_ASAN_OBJDIR)/embed_limit_test
+	@echo "== ASan+UBSan (detect_leaks=1): abort-cleanup test, one opcode case per process"
+	@set -e; B=false; \
+	for c in str_upper str_lower str_split str_split_delim str_trim str_replace str_join str_repeat str_fmt read_file list_slice map_keys map_vals import str_conv map_merge index_assign index_assign_path index_assign_path_stack json_array json_object json_string json_string_escape json_nested jit_concat_loop jit_doubling_chain; do \
+	    ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 BLOOMX_STDLIB=$(CURDIR)/stdlib \
+	        $(EMBED_ASAN_OBJDIR)/embed_abort_leak_test $$c > $(EMBED_ASAN_OBJDIR)/abort_$$c.log 2>&1 \
+	        || { echo "FAILED: $$c (see $(EMBED_ASAN_OBJDIR)/abort_$$c.log)"; cat $(EMBED_ASAN_OBJDIR)/abort_$$c.log; B=true; }; \
+	    grep -h '^PASS\|^FAIL' $(EMBED_ASAN_OBJDIR)/abort_$$c.log | head -1; \
+	done; \
+	if [ "$$B" = true ]; then echo "abort-cleanup test FAILED"; exit 1; fi; \
+	if grep -l 'LeakSanitizer\|ERROR: AddressSanitizer\|runtime error:' $(EMBED_ASAN_OBJDIR)/abort_*.log 2>/dev/null; then echo "sanitizer report found"; exit 1; fi; \
+	echo "abort-cleanup test: 26 cases clean (no leaks, no sanitizer report)"
+	@echo "== ASan+UBSan (detect_leaks=1): embed_test + embed_threads_test + embed_limit_test"
+	@ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1 BLOOMX_STDLIB=$(CURDIR)/stdlib $(EMBED_ASAN_OBJDIR)/embed_test > $(EMBED_ASAN_OBJDIR)/embed_test.log 2>&1; rc=$$?; tail -2 $(EMBED_ASAN_OBJDIR)/embed_test.log; exit $$rc
+	@ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1 BLOOMX_STDLIB=$(CURDIR)/stdlib $(EMBED_ASAN_OBJDIR)/embed_threads_test > $(EMBED_ASAN_OBJDIR)/embed_threads_test.log 2>&1; rc=$$?; tail -2 $(EMBED_ASAN_OBJDIR)/embed_threads_test.log; exit $$rc
+	@ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1 BLOOMX_STDLIB=$(CURDIR)/stdlib $(EMBED_ASAN_OBJDIR)/embed_limit_test > $(EMBED_ASAN_OBJDIR)/embed_limit_test.log 2>&1; rc=$$?; tail -2 $(EMBED_ASAN_OBJDIR)/embed_limit_test.log; exit $$rc
 
 # ThreadSanitizer build of the library + embed tests.  Permanent gate item:
 # `make test-embed` runs it.  Objects live in build/embed_tsan (incremental).
@@ -104,7 +153,7 @@ $(EMBED_TSAN_OBJDIR)/embed_limit_test: $(EMBED_TSAN_LIB) tools/embed_limit_test.
 
 test-embed-tsan: $(EMBED_TSAN_OBJDIR)/embed_test $(EMBED_TSAN_OBJDIR)/embed_threads_test $(EMBED_TSAN_OBJDIR)/embed_limit_test
 	@echo "== ThreadSanitizer: embed_test + embed_threads_test + embed_limit_test"
-	@TSAN_OPTIONS=halt_on_error=1 BLOOMX_STDLIB=$(CURDIR)/stdlib $(EMBED_TSAN_OBJDIR)/embed_test | tail -2
+	@TSAN_OPTIONS=halt_on_error=1 BLOOMX_STDLIB=$(CURDIR)/stdlib $(EMBED_TSAN_OBJDIR)/embed_test > $(EMBED_TSAN_OBJDIR)/embed_test.log 2>&1; rc=$$?; tail -2 $(EMBED_TSAN_OBJDIR)/embed_test.log; exit $$rc
 	@TSAN_OPTIONS=halt_on_error=1 BLOOMX_STDLIB=$(CURDIR)/stdlib $(EMBED_TSAN_OBJDIR)/embed_threads_test
 	@TSAN_OPTIONS=halt_on_error=1 BLOOMX_STDLIB=$(CURDIR)/stdlib $(EMBED_TSAN_OBJDIR)/embed_limit_test
 
@@ -252,18 +301,24 @@ bench-ffi: all
 
 # Gate 2 FFI benchmark + visual report: str/none returns, ffi.errno(), edge
 # numbers and native JIT reference loops vs C, plus the full stress benchmark.
-# Writes docs/GATE2_BENCH_REPORT.html and docs/gate2_bench_results.json.
+# Writes docs/archive/ffi/GATE2_BENCH_REPORT.html and docs/archive/ffi/gate2_bench_results.json.
 # Override with: make bench-gate2 G2_N=200000 REPS=3 SKIP_STRESS=1
 bench-gate2: all
 	@BLOOMX_BIN=$(CURDIR)/$(TARGET) tools/gate2bench/run.sh
 
 # Gate 3a-2/3b/3c FFI benchmark + visual report: in-pointers, structs and
-# callbacks vs C direct and Python ctypes. Generates
-# docs/FFI_GATE3_BENCH_REPORT.html and docs/ffi_gate3_bench_results.json in the
-# working tree on demand (not tracked).
+# callbacks vs C direct and Python ctypes. Writes
+# docs/archive/ffi/FFI_GATE3_BENCH_REPORT.html and docs/archive/ffi/ffi_gate3_bench_results.json.
 # Override with: make bench-ffi3 BENCH_N=200000 REPS=5
 bench-ffi3: all
 	@BLOOMX_BIN=$(CURDIR)/$(TARGET) tools/ffi3bench/run.sh
+
+# Gate 3a handle-argument JIT benchmark: a native-compiled function loop calling
+# a foreign function with a `handle` argument, next to the same loop calling an
+# i32 foreign function and a no-call baseline loop.  Override with:
+# make bench-jit-handle BENCH_N=5000000 REPS=5
+bench-jit-handle: all
+	@BLOOMX_BIN=$(CURDIR)/$(TARGET) tools/jithandlebench/run.sh $(or $(BENCH_N),5000000) $(or $(REPS),5)
 
 # Graphics shim benchmark: BloomX FFI vs C direct vs Python ctypes over
 # shim/libbxgfx.so (SDL dummy driver, deterministic).  Needs the shim built.
@@ -564,7 +619,7 @@ help:
 	@echo "  make           — release build  (-O3 -flto)"
 	@echo "  make debug     — debug build    (-O0 -g -fsanitize=address,undefined)"
 	@echo "  make bench     — run benchmark suite"
-	@echo "  make bench-gate2 — Gate 2 FFI benchmark + docs/GATE2_BENCH_REPORT.html"
+	@echo "  make bench-gate2 — Gate 2 FFI benchmark + docs/archive/ffi/GATE2_BENCH_REPORT.html"
 	@echo "  make bench-gfx  — graphics shim benchmark (BloomX FFI vs C vs ctypes)"
 	@echo "  make bench-gfx-aurora — AURORA sky+water benchmark (BloomX/C/Python/Bun)"
 	@echo "  make bench-all  — every benchmark suite (SUITES=\"...\" to subset)"
@@ -580,7 +635,7 @@ help:
 	@echo "  make fuzz      — libFuzzer lexer/parser under ASan/UBSan (needs clang)"
 	@echo "  make shim      — build shim/libbxgfx.so (SDL2 dev files needed)"
 	@echo "  make test-ffi-gate3bc — in-pointers, structs, callbacks (incl. ASan/UBSan)"
-	@echo "  make test-ffi-stage4 — header mini-parser, JitSite FfiFunc regression"
+	@echo "  make test-ffi-stage4 — header mini-parser, JitSite FfiFunc regression, report pin"
 	@echo "  make test-ffi-gfx — SDL2 graphics shim tests (incl. ASan/UBSan)"
 	@echo "  make run FILE=script.bx"
 	@echo "  make clean"

@@ -95,6 +95,13 @@ static const struct {
        index deopts the loop so the VM returns none (and the VM's argument
        errors for a non-list / non-int index fall back untouched). */
     { "list.at",     JBI_LIST_AT, 2 },
+    /* P3 S4: str.from(x) — the VM maps it to OP_STR_CONV (value_to_str).
+       Compiled natively in loop and function sites for int/float/bool
+       arguments only; the result is an owned refcounted string (NSTR). */
+    { "str.from",    JBI_STR_FROM, 1 },
+    /* P4: str.bytes(s) -> int byte length (BxStrHdr.len, like OP_STR_BYTES).
+       Loop/function sites only, NSTR argument only. */
+    { "str.bytes",   JBI_STR_BYTES, 1 },
 };
 
 static int builtin_name_lookup(const char *name, uint8_t *subop, uint8_t *arity) {
@@ -1986,6 +1993,20 @@ static int typecheck_one(const JitSite *s, int i, const JitMathParam *params,
                     variant = JTV_I64;
                     break;
                 }
+                /* P4: str.bytes(s) -> int byte length.  Only a native
+                   string (NSTR) argument in loop/function sites compiles;
+                   an always-erroring none argument keeps the ERR variant so
+                   the VM's "str.bytes() requires a string" fires through
+                   gen_err.  Every other argument type declines so the VM
+                   raises its exact message. */
+                if (op->subop == JBI_STR_BYTES) {
+                    if (s->kind != JIT_SITE_LOOP &&
+                        s->kind != JIT_SITE_FUNC) return 0;
+                    int at = jit_tag_type(tags[op->a]);
+                    if (at == JIT_TY_NSTR) { variant = JTV_I64; break; }
+                    if (at == JIT_TY_NONE) { variant = JTV_ERR; break; }
+                    return 0;
+                }
                 /* list.at(list_var, idx) -> int or float, the list's element
                    type.  Only a real (non-local) list variable/parameter
                    whose specialization proved a uniform int (list_elem 1) or
@@ -2025,6 +2046,26 @@ static int typecheck_one(const JitSite *s, int i, const JitMathParam *params,
                     if (av == JTV_LIST_F) return 0;
 #endif
                     variant = (av == JTV_LIST_I) ? JTV_I64 : JTV_F64;
+                    break;
+                }
+                /* P3 S4: str.from(x) in loop and function sites.  Only a
+                   native int/float/bool argument compiles; the result is an
+                   owned NSTR (same bytes as the VM's value_to_str).  A str,
+                   none or handle argument, and any expr/block site, keep the
+                   VM fallback.  An always-erroring argument keeps the ERR
+                   variant so its own error fires first. */
+                if (op->subop == JBI_STR_FROM) {
+                    if (s->kind != JIT_SITE_LOOP &&
+                        s->kind != JIT_SITE_FUNC) return 0;
+                    int at = jit_tag_type(tags[op->a]);
+                    if (at < 0) return 0;
+                    if (at == JIT_TY_ERR) { variant = JTV_ERR; break; }
+                    if (at != JIT_TY_INT && at != JIT_TY_FLOAT &&
+                        at != JIT_TY_BOOL) return 0;
+#if !BLOOMX_JIT_FLOAT
+                    if (at == JIT_TY_FLOAT) return 0;
+#endif
+                    variant = JTV_NSTR;
                     break;
                 }
                 /* Gate 4: ffi.errno() in loop and function sites. */

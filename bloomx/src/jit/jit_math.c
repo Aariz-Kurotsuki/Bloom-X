@@ -61,6 +61,7 @@
 #include "jit_config.h"
 #include "../value.h"
 #include "../ffi.h"
+#include "../error.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -140,6 +141,9 @@ typedef struct {
        waits here so an error while evaluating the other operand can be
        released by the exit sweep. */
     int                 otmp_off;
+    /* D5: func frame slot holding this frame's cleanup mark (-1 = this
+       body has no owned NSTR slots to register). */
+    int                 cleanup_mark_off;
     int                 otmp2_off;
     int                 failed;
     int                 loop_top;   /* loop sites: continue target   (-1 = none)
@@ -568,6 +572,12 @@ static void emit_ffi_message(MathGen *g, int i) {
         jit_emit_and_rsp_imm8(&g->e, 0xF0);
         jit_emit_call_abs(&g->e,
                           (void *)(uintptr_t)bx_jit_ffi_handle_arg_error);
+    } else if (g->ffi_err_kind[i] == 5) {
+        /* F5: callback error captured by ffi_jit_call (status 3). */
+        jit_emit_store_rbp_disp8(&g->e, JIT_RSP, -8);
+        jit_emit_and_rsp_imm8(&g->e, 0xF0);
+        jit_emit_call_abs(&g->e,
+                          (void *)(uintptr_t)bx_jit_ffi_callback_error);
     } else {
         jit_emit_mov_imm64(&g->e, JIT_RDI,
                            (uint64_t)(uintptr_t)g->ffi_err_name[i]);
@@ -599,6 +609,13 @@ static long long bx_jit_str_len_owned(char *s) {
     bx_str_release(s);
     return n;
 }
+/* P4: str.bytes() on an owned temporary string: read the byte length from
+   the header, then release the string. */
+static long long bx_jit_str_bytes_owned(char *s) {
+    long long n = bx_str_byte_len(s);
+    bx_str_release(s);
+    return n;
+}
 /* P3: `a + b` on two non-null strings (NULL/none is checked by the
    generated code before the call).  Same bx_str_concat as the VM's OP_ADD;
    the result is a new owned refcounted string. */
@@ -613,6 +630,58 @@ static char *bx_jit_str_concat(const char *a, const char *b) {
 static long long bx_jit_str_append(char **pslot, const char *tail) {
     if (!pslot || !*pslot || !tail) return 0;
     return bx_str_append_inplace(pslot, tail, strlen(tail)) ? 1 : 0;
+}
+
+/* P3 S4: str.from(x) for int/float/bool in native loop/function sites.  The
+   text comes from value_to_str(), the exact formatter the VM's OP_STR_CONV
+   uses; the plain buffer is copied into a refcounted string (owned NSTR) and
+   freed at once.  If the refcounted allocation raises a memory-limit abort,
+   the plain buffer is freed before the longjmp continues (ErrorGuard, like
+   val_str_take). */
+static char *bx_jit_owned_from_plain(char *plain) {
+    ErrorGuard eg;
+    error_guard_push(&eg);
+    if (setjmp(eg.jmp) != 0) {
+        error_guard_pop(&eg);
+        bx_free(plain);
+        error_rethrow();
+    }
+    size_t len = strlen(plain);
+    char *s = bx_str_alloc(len);
+    memcpy(s, plain, len + 1);
+    error_guard_pop(&eg);
+    bx_free(plain);
+    return s;
+}
+static char *bx_jit_str_from_int(long long v) {
+    return bx_jit_owned_from_plain(value_to_str(val_int(v)));
+}
+static char *bx_jit_str_from_float_bits(long long bits) {
+    double d;
+    memcpy(&d, &bits, sizeof(d));
+    return bx_jit_owned_from_plain(value_to_str(val_float(d)));
+}
+static char *bx_jit_str_from_bool(long long b) {
+    return bx_jit_owned_from_plain(value_to_str(val_bool(b != 0)));
+}
+
+/* D5: register one owned NSTR slot of the calling native frame.  Returns the
+   mark (cleanup_count before this frame's first registration); generated
+   prologue code saves the first return into the frame's mark slot and the
+   epilogue copies it back into ctx->cleanup_count on every normal return.
+   The array uses plain host realloc: a failure only forgoes abort cleanup
+   (under host OOM), it never touches the script memory budget. */
+static long long bx_jit_cleanup_add(BxNativeCtx *ctx, char **slot) {
+    long long mark = ctx->cleanup_count;
+    if (ctx->cleanup_count >= ctx->cleanup_cap) {
+        long long nc = ctx->cleanup_cap ? ctx->cleanup_cap * 2 : 16;
+        char ***np = (char ***)realloc(ctx->cleanup, (size_t)nc * sizeof(*np));
+        if (!np) return mark;
+        ctx->cleanup = np;
+        ctx->cleanup_cap = nc;
+    }
+    ctx->cleanup[ctx->cleanup_count++] = slot;
+    return mark;
 }
 
 /* Call a C helper with its single argument already in rax (result in rax).
@@ -1669,6 +1738,12 @@ static void gen_foreign_call_strnone(MathGen *g, const JitCall *call,
     int oom = ffi_fail_label(g, 2, name, 0, NULL, op->line, op->col);
     if (g->failed || g->e.overflow) return;
     jit_emit_jcc_label(&g->e, JIT_CC_E, oom);
+    /* F5: status 3 = a BloomX callback invoked by C raised; the message was
+       stashed by ffi_jit_call for this cold block. */
+    jit_emit_cmp_imm8(&g->e, JIT_RAX, 3);
+    int cb = ffi_fail_label(g, 5, name, 0, NULL, op->line, op->col);
+    if (g->failed || g->e.overflow) return;
+    jit_emit_jcc_label(&g->e, JIT_CC_E, cb);
     int nx = fail_label(g, "foreign calls are only supported on x86-64",
                         op->line, op->col);
     if (g->failed || g->e.overflow) return;
@@ -2189,6 +2264,29 @@ static void gen_int(MathGen *g, int i) {
                 void *len_fn = owned ? (void *)(uintptr_t)bx_jit_str_len_owned
                                      : (void *)(uintptr_t)bx_str_chars;
                 emit_call_rax_arg(g, len_fn);
+                return;
+            }
+            if (op->subop == JBI_STR_BYTES &&
+                (g->site->kind == JIT_SITE_LOOP ||
+                 g->site->kind == JIT_SITE_FUNC) &&
+                tag_type_of(g, op->a) == JIT_MATH_NSTR) {
+                /* P4: str.bytes(s) — byte length from BxStrHdr.len, like the
+                   VM's OP_STR_BYTES.  A str-returning call can yield none
+                   (NULL) at run time; str.bytes(none) raises the VM's
+                   message.  An owned result is released after its length is
+                   read. */
+                int owned = expr_owned_nstr(g, op->a);
+                gen_nstr(g, op->a);
+                if (g->failed || g->e.overflow) return;
+                int null_lbl = fail_label(g, "str.bytes() requires a string",
+                                          op->line, op->col);
+                if (g->failed || g->e.overflow) return;
+                jit_emit_test_rr(&g->e, JIT_RAX);
+                jit_emit_jcc_label(&g->e, JIT_CC_E, null_lbl);
+                void *bytes_fn = owned
+                                     ? (void *)(uintptr_t)bx_jit_str_bytes_owned
+                                     : (void *)(uintptr_t)bx_str_byte_len;
+                emit_call_rax_arg(g, bytes_fn);
                 return;
             }
             if (op->subop == JBI_LIST_AT) {
@@ -3200,6 +3298,7 @@ static void gen_err(MathGen *g, int i) {
             case JBI_TANH:    msg = "num.tanh() requires a number"; break;
             case JBI_RELU:    msg = "num.relu() requires a number"; break;
             case JBI_LEN:     msg = "len() requires list or str"; break;
+            case JBI_STR_BYTES: msg = "str.bytes() requires a string"; break;
             default:        msg = "num.round() requires a number"; break;
         }
     } else if (op->family == JOP_CALL) {
@@ -3536,6 +3635,7 @@ static int expr_owned_nstr(const MathGen *g, int i) {
     if (tag_type_of(g, i) != JIT_MATH_NSTR) return 0;
     const JitOp *op = &g->site->ops[i];
     if (op->family == JOP_ARITH && op->subop == JAR_ADD) return 1;
+    if (op->family == JOP_BUILTIN && op->subop == JBI_STR_FROM) return 1;
     if (op->family != JOP_CALL) return 0;
     if (op->a >= g->site->call_count) return 0;
     const JitCall *call = &g->site->calls[op->a];
@@ -3589,6 +3689,28 @@ static void gen_nstr(MathGen *g, int i) {
         jit_emit_test_rr(&g->e, JIT_RCX);
         jit_emit_jcc_label(&g->e, JIT_CC_E, bad);
         emit_call_str_concat(g);
+        return;
+    }
+    if (op->family == JOP_BUILTIN && op->subop == JBI_STR_FROM) {
+        /* P3 S4: str.from(x) — evaluate the int/float/bool argument, then
+           format it (value_to_str) into a new owned, refcounted string. */
+        int at = tag_type_of(g, op->a);
+        if (at == JIT_MATH_FLOAT) {
+            gen_float(g, op->a);
+            if (g->failed || g->e.overflow) return;
+            jit_emit_movq_gpr_xmm(&g->e, JIT_RAX, JIT_XMM0);
+            emit_call_rax_arg(g, (void *)(uintptr_t)bx_jit_str_from_float_bits);
+        } else if (at == JIT_MATH_BOOL) {
+            gen_bool(g, op->a);
+            if (g->failed || g->e.overflow) return;
+            emit_call_rax_arg(g, (void *)(uintptr_t)bx_jit_str_from_bool);
+        } else if (at == JIT_MATH_INT) {
+            gen_int(g, op->a);
+            if (g->failed || g->e.overflow) return;
+            emit_call_rax_arg(g, (void *)(uintptr_t)bx_jit_str_from_int);
+        } else {
+            g->failed = 1;
+        }
         return;
     }
     g->failed = 1;
@@ -4569,6 +4691,17 @@ static int release_would_emit(const MathGen *g, int param_count) {
 }
 
 static void loop_emit_epilogue(MathGen *g) {
+    /* J1 (D5 for loop frames): every normal return trims the shared cleanup
+       list back to this frame's mark so entries never outlive the frame
+       whose slots they point at.  The shared ctx pointer lives in the frame
+       (ctx_slot); rcx/rdx are scratch and the return status in rax is
+       untouched.  rdi is still the frame base here. */
+    if (g->cleanup_mark_off >= 0) {
+        jit_emit_load_r_off(&g->e, JIT_RCX, JIT_RDI, g->ctx_slot);
+        jit_emit_load_r_off(&g->e, JIT_RDX, JIT_RDI, g->cleanup_mark_off);
+        jit_emit_store_r_off(&g->e, JIT_RCX, JIT_RDX,
+                             (int)offsetof(BxNativeCtx, cleanup_count));
+    }
     jit_emit_mov_rr(&g->e, JIT_RSP, JIT_RBP);
     for (int ri = g->nregs - 1; ri >= 0; ri--)
         jit_emit_pop_r(&g->e, jit_alloc_regs[ri]);
@@ -4669,6 +4802,7 @@ JitLoop *jit_loop_compile_site_calls(const JitSite *site,
     g.ret_slot = -1;
     g.otmp_off = -1;
     g.otmp2_off = -1;
+    g.cleanup_mark_off = -1;
     /* Gate 4: comparisons of owned str-returning call results keep the
        transient pointers in two scratch slots so an error while evaluating
        the other operand releases them from the exit sweep / landing pad. */
@@ -4722,6 +4856,38 @@ JitLoop *jit_loop_compile_site_calls(const JitSite *site,
         g.otmp_off  = frame;
         g.otmp2_off = frame + 8;
         frame += 24;
+    }
+    /* J1: collect every owned NSTR frame slot of this loop (local bindings
+       and the transient compare operands), like the function-body D5 list.
+       The loop's shared ctx (BxNativeCtx) receives their addresses so an
+       abort longjmp out of native code can release them; reserve one word
+       for the frame's cleanup mark.  A call-free loop has no ctx slot yet,
+       so reserve one for the saved ctx pointer.  The mark is followed by an
+       8-byte top pad so [rbp-8] stays free for emit_preserved_call (J1a:
+       the function layout could put the mark at [rbp-8]). */
+    int cleanup_slots[JIT_MAX_PARAMS + 3];
+    int cleanup_n = 0;
+    for (int vi = 0; vi < site->var_count && vi < JIT_MAX_PARAMS; vi++) {
+        for (int oi = 0; oi < site->op_count; oi++) {
+            const JitOp *o = &site->ops[oi];
+            if (o->family == JOP_LETX && o->a == vi &&
+                jit_tag_type(tags[oi]) == JIT_TY_NSTR) {
+                cleanup_slots[cleanup_n++] = 8 * vi;
+                break;
+            }
+        }
+    }
+    if (g.otmp_off >= 0) {
+        cleanup_slots[cleanup_n++] = g.otmp_off;
+        cleanup_slots[cleanup_n++] = g.otmp2_off;
+    }
+    if (cleanup_n > 0) {
+        if (g.ctx_slot < 0) {
+            g.ctx_slot = frame;
+            frame += 8;
+        }
+        g.cleanup_mark_off = frame;
+        frame += 16;                           /* mark + [rbp-8] top pad   */
     }
     g.frame_size = frame;
     alloc_local_regs(&g);
@@ -4794,10 +4960,10 @@ JitLoop *jit_loop_compile_site_calls(const JitSite *site,
     jit_emit_mov_rr(&g.e, JIT_RSI, JIT_RDI);
     jit_emit_mov_rr(&g.e, JIT_RDI, JIT_RSP);
     jit_emit_store_r_off(&g.e, JIT_RDI, JIT_RDX, 8 * param_count);
-    if (has_native) {
+    if (g.ctx_slot >= 0)
         jit_emit_store_r_off(&g.e, JIT_RDI, JIT_RCX, g.ctx_slot);
+    if (has_native)
         jit_emit_store_r_off(&g.e, JIT_RDI, JIT_RSI, g.slots_slot);
-    }
     /* Gate 4: owned NSTR locals and scratch slots start as NULL so every
        exit sweep and catch landing can release them safely even before a
        `letx` has run (the entry-guard deopt target jumps to the sweep). */
@@ -4810,6 +4976,28 @@ JitLoop *jit_loop_compile_site_calls(const JitSite *site,
         jit_emit_store_r_off(&g.e, JIT_RDI, JIT_RAX, g.otmp2_off);
     }
     emit_fconst_init(&g);
+    /* J1: register this frame's owned NSTR slots with the shared ctx so an
+       abort longjmp out of native code can release them.  rsi (slots) is
+       preserved; rdi is restored to the frame base afterwards.  Two pushes
+       keep rsp 16-byte aligned for the call. */
+    if (g.cleanup_mark_off >= 0 && !g.failed && !g.e.overflow) {
+        jit_emit_push_r(&g.e, JIT_RSI);
+        jit_emit_push_r(&g.e, JIT_RSI);
+        for (int k = 0; k < cleanup_n; k++) {
+            jit_emit_lea_rbp(&g.e, JIT_RDI, -g.frame_size);
+            jit_emit_load_r_off(&g.e, JIT_RDI, JIT_RDI, g.ctx_slot);
+            jit_emit_lea_rbp(&g.e, JIT_RSI, cleanup_slots[k] - g.frame_size);
+            jit_emit_call_abs(&g.e, (void *)(uintptr_t)bx_jit_cleanup_add);
+            if (k == 0) {
+                jit_emit_lea_rbp(&g.e, JIT_RCX,
+                                 g.cleanup_mark_off - g.frame_size);
+                jit_emit_store_r_off(&g.e, JIT_RCX, JIT_RAX, 0);
+            }
+        }
+        jit_emit_lea_rbp(&g.e, JIT_RDI, -g.frame_size);
+        jit_emit_pop_r(&g.e, JIT_RSI);
+        jit_emit_pop_r(&g.e, JIT_RSI);
+    }
 
     /* Entry guards (before any mutation): slot type must equal the
        specialized type, then copy the payload into the local array.  An
@@ -5193,6 +5381,16 @@ void jit_loop_free(JitLoop *l) {
    native frame was touched, so the caller raises the VM error at the
    recorded line:col. */
 static void func_emit_epilogue(MathGen *g) {
+    /* D5: every normal return trims the shared cleanup list back to this
+       frame's mark so entries never outlive the frame whose slots they
+       point at.  rbx is the shared ctx in function bodies; rcx is scratch
+       and the result rides in rax/rdx, which stay untouched. */
+    if (g->cleanup_mark_off >= 0) {
+        jit_emit_load_r_off(&g->e, JIT_RCX, JIT_RBP,
+                            g->cleanup_mark_off - g->frame_size);
+        jit_emit_store_r_off(&g->e, JIT_RBX, JIT_RCX,
+                             (int)offsetof(BxNativeCtx, cleanup_count));
+    }
     jit_emit_mov_rr(&g->e, JIT_RSP, JIT_RBP);
     for (int ri = g->nregs - 1; ri >= 0; ri--)
         jit_emit_pop_r(&g->e, jit_alloc_regs[ri]);
@@ -5344,6 +5542,7 @@ JitFunc *jit_func_compile_site_calls(const JitSite *site,
     g.ctx_slot = -1;
     g.otmp_off = -1;
     g.otmp2_off = -1;
+    g.cleanup_mark_off = -1;
     g.func_ret_label = -1;
     g.ret_slot = -1;
     /* Float constant shelf: appended above the call/try areas, with 8 bytes
@@ -5374,6 +5573,33 @@ JitFunc *jit_func_compile_site_calls(const JitSite *site,
             add += 8;
         }
         frame += add + 8;
+    }
+    /* D5: collect every owned NSTR frame slot of this body (local bindings
+       and the transient/result slots) and reserve one word for the frame's
+       cleanup mark. */
+    int cleanup_slots[JIT_MAX_PARAMS + 3];
+    int cleanup_n = 0;
+    for (int vi = 0; vi < site->var_count && vi < JIT_MAX_PARAMS; vi++) {
+        for (int oi = 0; oi < site->op_count; oi++) {
+            const JitOp *o = &site->ops[oi];
+            if (o->family == JOP_LETX && o->a == vi &&
+                jit_tag_type(tags[oi]) == JIT_TY_NSTR) {
+                cleanup_slots[cleanup_n++] = 8 * vi;
+                break;
+            }
+        }
+    }
+    if (g.otmp_off >= 0) {
+        cleanup_slots[cleanup_n++] = g.otmp_off;
+        cleanup_slots[cleanup_n++] = g.otmp2_off;
+    }
+    if (g.ret_slot >= 0) cleanup_slots[cleanup_n++] = g.ret_slot;
+    if (cleanup_n > 0) {
+        g.cleanup_mark_off = frame;
+        /* J1a: +8 top pad keeps the mark away from [rbp-8], the
+           emit_preserved_call scratch slot (a preserved call there used to
+           overwrite the mark and corrupt ctx->cleanup_count). */
+        frame += 16;
     }
     g.frame_size = frame;
     g.try_depth_base = try_depth_base;
@@ -5459,6 +5685,27 @@ JitFunc *jit_func_compile_site_calls(const JitSite *site,
     emit_fconst_init(&g);
     if (g_bx_limit_flag)
         emit_ckpt(&g.e, g.limit_label);
+    /* D5: register this frame's owned NSTR slots with the shared ctx so an
+       abort longjmp out of native code can release them.  rsi (args) is
+       preserved; rdi is restored to the frame base afterwards.  Two pushes
+       keep rsp 16-byte aligned for the call. */
+    if (g.cleanup_mark_off >= 0 && !g.failed && !g.e.overflow) {
+        jit_emit_push_r(&g.e, JIT_RSI);
+        jit_emit_push_r(&g.e, JIT_RSI);
+        for (int k = 0; k < cleanup_n; k++) {
+            jit_emit_mov_rr(&g.e, JIT_RDI, JIT_RBX);
+            jit_emit_lea_rbp(&g.e, JIT_RSI, cleanup_slots[k] - g.frame_size);
+            jit_emit_call_abs(&g.e, (void *)(uintptr_t)bx_jit_cleanup_add);
+            if (k == 0) {
+                jit_emit_lea_rbp(&g.e, JIT_RCX,
+                                 g.cleanup_mark_off - g.frame_size);
+                jit_emit_store_r_off(&g.e, JIT_RCX, JIT_RAX, 0);
+            }
+        }
+        jit_emit_lea_rbp(&g.e, JIT_RDI, -g.frame_size);
+        jit_emit_pop_r(&g.e, JIT_RSI);
+        jit_emit_pop_r(&g.e, JIT_RSI);
+    }
     /* Item 9c (M4): real parameters come from the args array (rsi); captured
        scalars come from this body's slice of the capture snapshot
        (captures[cap_base + ordinal], ordinal = order among the site's

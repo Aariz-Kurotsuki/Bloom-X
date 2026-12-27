@@ -1,0 +1,23 @@
+import hashmap;
+import string;
+
+int function main() {
+    var HashMap<string_owned, int> m = map_new<string_owned, int>(524288);
+    var int i = 0;
+    while (i < 200000) {
+        let string_owned k = string.from_int(i);
+        let int h = hash_owned_text(&k);
+        map_put<string_owned, int>(&m, k, h, i);
+        i = i + 1;
+    }
+    var int s = 0;
+    i = 0;
+    while (i < 200000) {
+        let string_owned k = string.from_int(i);
+        let int h = hash_owned_text(&k);
+        s = s + map_get_or<string_owned, int>(&m, k, h, 0);
+        i = i + 1;
+    }
+    print(s);
+    return 0;
+}

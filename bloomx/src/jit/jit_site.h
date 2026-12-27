@@ -154,7 +154,9 @@ enum { JCV_INT = 1, JCV_FLOAT, JCV_STR, JCV_BOOL };
 enum { JBI_ABS = 1, JBI_FLOOR, JBI_CEIL, JBI_SQRT, JBI_POW, JBI_ROUND,
        JBI_LOG, JBI_EXP, JBI_SIGMOID, JBI_TANH, JBI_RELU, JBI_LEN,
        JBI_ERRNO, /* Gate 4: ffi.errno() zero-argument builtin (loop sites) */
-       JBI_LIST_AT /* list.at(list_var, int_idx): loop/block sites only */ };
+       JBI_LIST_AT, /* list.at(list_var, int_idx): loop/block sites only */
+       JBI_STR_FROM, /* P3 S4: str.from(int|float|bool) -> owned NSTR */
+       JBI_STR_BYTES /* P4: str.bytes(str) -> int byte length */ };
 
 /* compiled type variants (typed variant byte) */
 enum {

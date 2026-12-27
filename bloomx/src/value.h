@@ -39,7 +39,9 @@ typedef struct {
     int cap;
     int chars;    /* cached UTF-8 code-point count; -1 = not computed yet */
 } BxStrHdr;
-typedef struct { int refs; int len; } BxListHdr;
+/* len = logical items, cap >= len; _pad keeps the header 16 bytes so the
+   BloomValue array that follows stays 8-byte aligned. */
+typedef struct { int refs; int len; int cap; int _pad; } BxListHdr;
 
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wpedantic"
@@ -108,6 +110,15 @@ typedef char bx_value_size_check[sizeof(BloomValue) == 72 ? 1 : -1];
 BloomValue val_int   (long long i);
 BloomValue val_float (double f);
 BloomValue val_str   (const char *s);   /* copies s */
+/* P3 S3: replace *slot with a copy of host string `s`.  When *slot already
+   holds a refcounted VAL_STR whose buffer is uniquely referenced (refs == 1)
+   and big enough, the bytes are copied into that buffer in place: no
+   allocation, no free, and the memory budget stays charged as before.  Any
+   other case drops the old value and allocates a fresh copy, so a string the
+   script kept (stored in a global/list/map or still referenced elsewhere) is
+   never modified.  Returns 1 when the existing buffer was reused, 0 for a
+   fresh copy. */
+int val_str_set(BloomValue *slot, const char *s);
 BloomValue val_bool  (int b);
 BloomValue val_none  (void);
 BloomValue val_handle(unsigned long long token); /* Gate 3a opaque handle token */
@@ -196,7 +207,24 @@ void       chunk_retain (Chunk *c);
 void       chunk_release(Chunk *c);
 
 /* ─── String interning ───────────────────────────────────────────────────────── */
-const char *str_intern(const char *s);   /* returns pointer to immortal interned copy */
+const char *str_intern(const char *s);   /* interned copy (see BxLitTable) */
+
+/* D6: compile-time literal table.  One table is active per thread (TLS); an
+   embedded instance owns its own table, swapped in by bx_vm_ctx_enter and out
+   by bx_vm_ctx_leave, so its literals (and the pointer table) are freed when
+   the instance is destroyed.  owned == 0 (CLI, host-side compiles, any table
+   that is not an instance's) keeps strings alive for the process lifetime, as
+   before.  Every field is plain data so enter/leave can move it by value. */
+typedef struct BxLitTable {
+    char **table;
+    int    count;
+    int    cap;
+    int    owned;            /* 1: strings are freed by bx_lit_table_free */
+} BxLitTable;
+
+void bx_lit_table_get (BxLitTable *dst);   /* *dst = active table; TLS zeroed */
+void bx_lit_table_set (BxLitTable *src);   /* active table = *src; *src zeroed */
+void bx_lit_table_free(BxLitTable *t);     /* free table and, if owned, strings */
 
 /* ─── Utilities ─────────────────────────────────────────────────────────────── */
 int    value_truthy (BloomValue v);

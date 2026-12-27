@@ -1,5 +1,5 @@
 !define APP_NAME "BloomX"
-!define APP_VERSION "1.5.1.0"
+!define APP_VERSION "1.6.2.5"
 !define APP_PUBLISHER "BloomX Project"
 !define APP_URL "https://github.com/Aariz-Kurotsuki/Bloom-X"
 !define INSTALL_DIR "$PROGRAMFILES64\BloomX"

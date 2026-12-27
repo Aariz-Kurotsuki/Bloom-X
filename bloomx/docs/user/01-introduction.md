@@ -8,4 +8,4 @@ BloomX compiles source code to bytecode at runtime and executes it on a purpose-
 
 ---
 
-**Next:** [Architecture](02-architecture.md)
+**Next:** [Syntax](02-syntax.md)

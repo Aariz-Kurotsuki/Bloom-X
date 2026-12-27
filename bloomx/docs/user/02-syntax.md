@@ -1,7 +1,7 @@
 # 3. Syntax
 
 Every form in the language on one page. For the full rules and examples of each
-construct see the [Language Reference](../bloomx_docs.md) or `LANGUAGE.md`.
+construct see the [Language Reference](../bloomx_docs.md) or [`LANGUAGE.md`](../../LANGUAGE.md).
 
 ## Comments
 
@@ -205,4 +205,4 @@ is not a keyword either. `write`, `read`, `assert`, `swap`, `exit`, `eval`, `len
 
 ---
 
-**Prev:** [Architecture](02-architecture.md) | **Next:** [Full Documentation](../bloomx_docs.md)
+**Prev:** [Introduction](01-introduction.md) | **Next:** [Full Documentation](../bloomx_docs.md)

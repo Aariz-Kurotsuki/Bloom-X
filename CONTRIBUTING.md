@@ -34,7 +34,8 @@ make clean    # Remove build artifacts
 | `bloomx/stdlib/` | Standard library written in BloomX (`.bx` files) |
 | `bloomx/examples/` | Example scripts organized by topic |
 | `bloomx/assets/` | Icons, MIME type definitions, branding |
-| `bloomx/docs/` | Language documentation and technical handbook |
+| `bloomx/docs/user/` | User documentation (language, syntax, stdlib, FFI usage) |
+| `bloomx/docs/dev/` | Developer documentation (architecture, VM internals, testing, design/hardening reports) |
 | `bloomx-extension/` | VSCodium / VS Code syntax extension |
 | `packaging/` | AppImage, Homebrew, and Windows build scripts |
 | `install.sh` | System-wide install from source |

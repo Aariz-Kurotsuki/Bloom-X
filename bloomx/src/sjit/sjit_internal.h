@@ -62,6 +62,28 @@ typedef struct SjitReq {
     int         pcount;
 } SjitReq;
 
+/* U1b: one owned cell of a native frame that the run_spec abort handler
+   settles when a helper longjmp discards the frame (the native epilogue
+   never runs).  kind tells how to read the cell; cap >= 0 marks a capture
+   cell (exported to its env slot when written, released otherwise) while
+   cap < 0 marks an owned local/temporary that is simply released.
+   Owned string locals/temps and every capture cell are forced to frame
+   slots by alloc_registers so their address is stable and readable from
+   the handler (callee-saved registers are restored by longjmp). */
+enum { SJIT_SLOT_STR = 1, SJIT_SLOT_BOX = 2, SJIT_SLOT_SCALAR = 3 };
+#define SJIT_MAX_ABORT_SLOTS 96   /* owned frame cells per spec; larger bodies decline */
+typedef union SjitSnap {
+    BloomValue box;               /* SJIT_SLOT_BOX */
+    char *str;                    /* SJIT_SLOT_STR */
+    unsigned long long bits;      /* SJIT_SLOT_SCALAR */
+} SjitSnap;
+typedef struct SjitSlot {
+    int32_t off;      /* rbp-relative offset of the slot / 72-byte box */
+    int16_t cap;      /* capture index, or -1 for a non-capture owned cell */
+    uint8_t kind;     /* SJIT_SLOT_* */
+    uint8_t type;     /* ValueType of a scalar capture */
+} SjitSlot;
+
 typedef struct SjitSpec {
     uint64_t sig;                 /* 4 bits per parameter: ValueType */
     uint8_t  atypes[SJIT_MAX_PARAMS];
@@ -89,6 +111,8 @@ typedef struct SjitSpec {
     int         capenv_count;
     SjitCap     caps[SJIT_MAX_CAPS];
     int         cap_count;
+    SjitSlot   *slots;            /* U1b: owned frame cells for abort cleanup */
+    int         slot_count;
     uint64_t stamp;               /* LRU clock */
 } SjitSpec;
 

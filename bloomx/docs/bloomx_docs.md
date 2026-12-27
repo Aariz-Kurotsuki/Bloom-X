@@ -1,12 +1,15 @@
 # BloomX Language Documentation
-### v1.5.1.0 — Complete Reference
+### v1.6.2.5 — Complete Reference
+
+> This is the user-facing guide. Architecture and VM internals are not part of
+> this release package.
 
 ---
 
 ## Table of Contents
 
 1. [What is BloomX](#1-what-is-bloomx)
-2. [Architecture](#2-architecture)
+2. Architecture — see the developer documentation (not included in this package)
 3. [Quick Start](#3-quick-start)
 4. [Syntax Rules](#4-syntax-rules)
 5. [Types & Values](#5-types--values)
@@ -23,7 +26,7 @@
 16. [Modules](#16-modules)
 17. [REPL](#17-repl)
 18. [Performance Guide](#18-performance-guide)
-19. [VM Internals](#19-vm-internals)
+19. VM Internals — see the developer documentation (not included in this package)
 20. [Foreign Function Interface (FFI)](#20-foreign-function-interface-ffi)
 
 ---
@@ -42,47 +45,7 @@ BloomX compiles source code to bytecode at runtime and executes it on a purpose-
 
 ## 2. Architecture
 
-Understanding how BloomX works internally makes everything else click. Source code passes through four stages before anything executes.
-
-```
-Source (.bx file)
-      │
-      ▼
-  [ Lexer ]          lexer.c
-  Converts raw text to a flat stream of tokens.
-  Tracks line/column for precise error reporting.
-      │
-      ▼
-  [ Parser ]         parser.c
-  Consumes tokens and builds an Abstract Syntax Tree (AST).
-  Handles precedence, block structure, and all language constructs.
-      │
-      ▼
-  [ Compiler ]       vm.c (compile_node)
-  Walks the AST and emits bytecode instructions into a Chunk.
-  Performs constant folding, name pool deduplication, and
-  resolves all builtin dispatch at compile time — not runtime.
-      │
-      ▼
-  [ Virtual Machine ]  vm.c (vm_run)
-  Executes bytecode on a stack-based VM.
-  Manages a scope chain of hash-table environments (Env).
-  Handles I/O, error recovery, and stdlib calls.
-```
-
-### Key Data Structures
-
-**BloomValue** (`value.h`) — a tagged union representing any value in the language. Every variable, argument, return value, and stack slot is a `BloomValue`. The tag field identifies the type; the union holds the actual data. Strings are heap-allocated and reference-counted. Lists store values in a flat contiguous array for cache locality.
-
-**Chunk** — a compiled function or script body. Contains the bytecode array, a constant pool (for literal values and name strings), and line number information for error reporting.
-
-**Env** (`env.c`) — a variable scope implemented as an open-addressing hash table. Each function call or block creates a child Env that chains to its parent. Variable lookup walks up the chain. Because it's a hash table, lookup is O(1) average — critical for tight loops.
-
-**VM** (`vm.h`) — the execution engine. Holds the instruction pointer, a value stack, the current Env chain, a try-frame stack for error recovery, and metadata like script arguments.
-
-**Error system** (`error.c`) — all errors go through a single path. The error function fills a message buffer, prints a Rust-style source snippet with a caret indicator, and calls `longjmp` to unwind to either the nearest try-frame or the top-level `setjmp` in `main.c`. No exceptions, no heap allocation on the error path.
-
----
+Moved to the developer documentation (not included in this package).
 
 ## 3. Quick Start
 
@@ -1651,69 +1614,63 @@ See "proc.*" in section 14 for the safety rules (never a shell, run-and-wait onl
 
 ### `stdlib/sigil.bx`
 
-Pure-BloomX cryptography experiment: SHA-256, HMAC-SHA256, HKDF-SHA256,
-HChaCha20, ChaCha20, Poly1305, ChaCha20-Poly1305 and XChaCha20-Poly1305,
-all implemented in BloomX and operating on byte lists (`list` of ints 0..255).
-
-> **Status: educational / experimental.** BloomX has no bitwise operators, so
-> this module implements them through a 65,536-entry XOR table and arithmetic
-> helpers. It is **not constant-time, not audited, and must not protect real
-> secrets** — use a vetted native crypto library for that. The XOR table costs
-> roughly 0.05 s and ~1 MiB at import.
-
-```text
-resonate sigil          // installed on the stdlib path
-resonate "sigil.bx"     // from a checkout with BLOOMX_STDLIB=bloomx/stdlib
+```
+resonate sigil
+resonate "stdlib/sigil.bx"   // same module, full path form
 ```
 
-```text
-sigil_sha256(msg)                              // → 32-byte list
-sigil_hmac_sha256(key, msg)                    // → 32-byte list
-sigil_hkdf_sha256(salt, ikm, info, length)     // → list (length 0..8160) or none
-sigil_hchacha20(key, nonce16)                  // key 32 B, nonce 16 B → 32-byte list or none
-sigil_chacha20_block(key, counter, nonce12)    // → 64-byte list or none
-sigil_chacha20_xor(key, counter, nonce12, data)// → list or none
-sigil_poly1305(key, msg)                       // key 32 B → 16-byte tag list or none
-sigil_poly1305_verify(key, msg, tag)           // → bool
-sigil_chacha20_poly1305_seal(key, nonce12, aad, pt)
-sigil_chacha20_poly1305_open(key, nonce12, aad, ct, tag)
-sigil_xchacha20_poly1305_seal(key, nonce24, aad, pt)
-sigil_xchacha20_poly1305_open(key, nonce24, aad, ct, tag)
-sigil_hex(bytes)                               // → lowercase hex str
-sigil_unhex(text)                              // hex str (either case) → list or none
-sigil_text_bytes(text)                         // UTF-8 string → byte list or none
+Pure-BloomX cryptography: SHA-256, HMAC-SHA256, HKDF-SHA256, HChaCha20,
+ChaCha20, Poly1305, ChaCha20-Poly1305 and XChaCha20-Poly1305. All byte data is
+a `list` of ints `0..255`.
+
+```
+sigil_hex(bytes) -> str                           // "" for invalid byte lists
+sigil_unhex(text) -> list | none
+sigil_text_bytes(text) -> list | none             // UTF-8 encode
+sigil_sha256(msg) -> list                         // 32 bytes ([] on invalid input)
+sigil_hmac_sha256(key, msg) -> list               // 32 bytes
+sigil_hkdf_sha256(salt, ikm, info, length) -> list | none
+sigil_hchacha20(key, nonce16) -> list | none      // 32 bytes
+sigil_chacha20_block(key, counter, nonce12) -> list | none   // 64 bytes
+sigil_chacha20_xor(key, counter, nonce12, data) -> list | none
+sigil_poly1305(key, msg) -> list | none           // 16 bytes
+sigil_poly1305_verify(key, msg, tag) -> bool
+sigil_chacha20_poly1305_seal(key, nonce12, aad, pt) -> map | none
+sigil_chacha20_poly1305_open(key, nonce12, aad, ct, tag) -> list | none
+sigil_xchacha20_poly1305_seal(key, nonce24, aad, pt) -> map | none
+sigil_xchacha20_poly1305_open(key, nonce24, aad, ct, tag) -> list | none
 ```
 
-`seal` returns a map `#{"ciphertext": [...], "tag": [...]}`. `open` returns
-the plaintext byte list, or `none` for a wrong key/nonce/AAD, tampered or
-truncated ciphertext, or wrong tag/length; it verifies the tag before
-decrypting. Public key/nonce/tag length checks return `none` on mismatch.
-`sigil_chacha20_xor` accepts counters `0..4294967295` and refuses to wrap the
-32-bit block counter. `sigil_sha256` and `sigil_hmac_sha256` return `/[]` if
-given a non-byte list.
+`seal` returns `#{"ciphertext": [...], "tag": [...]}`; `open` returns the
+plaintext byte list, or `none` on wrong key, bad tag or malformed input.
+`none` is also returned for wrong key/nonce/counter lengths and for counters
+outside `0..4294967295`. Invalid byte lists return `none`/`[]` rather than
+raising an error.
 
-```bloomx
-resonate "sigil.bx"
+Example:
 
-letx key: sigil_unhex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
-letx nonce: sigil_unhex("000102030405060708090a0b0c0d0e0f1011121314151617")
-letx msg: sigil_text_bytes("attack at dawn")
-letx sealed: sigil_xchacha20_poly1305_seal(key, nonce, /[], msg)
-
-write(sigil_hex(sealed["ciphertext"]))
-letx opened: sigil_xchacha20_poly1305_open(
-    key, nonce, /[], sealed["ciphertext"], sealed["tag"])
-write(opened == msg)   // true
+```
+resonate "stdlib/sigil.bx"
+letx key: sigil_sha256(sigil_text_bytes("demo key"))
+letx nonce: sigil_unhex("000102030405060708090a0b")
+letx msg: sigil_text_bytes("hello")
+letx r: sigil_chacha20_poly1305_seal(key, nonce, /[], msg)
+write(sigil_hex(r["ciphertext"]))
+write(sigil_hex(r["tag"]))
+assert(sigil_chacha20_poly1305_open(key, nonce, /[], r["ciphertext"], r["tag"]) == msg)
 ```
 
-Tests live in `examples/03-stdlib/test_sigil.bx` and use FIPS 180-4 SHA-256
-examples, RFC 4231 HMAC-SHA256, RFC 5869 HKDF-SHA256, RFC 8439 ChaCha20 /
-Poly1305 / AEAD vectors, and draft-irtf-cfrg-xchacha-03 HChaCha20 and A.1
-vectors, plus tamper, truncation, wrong-key and round-trip checks:
+**Security and performance notes**
 
-```sh
-BLOOMX_STDLIB=bloomx/stdlib bloomx --no-cache bloomx/examples/03-stdlib/test_sigil.bx
-```
+- The module is pure BloomX. Because BloomX has no bitwise operators, XOR and
+  AND (and the rotations built on them) go through a 65,536-entry XOR table
+  built once at module load, plus arithmetic helpers.
+- It is **not constant-time** — timing can depend on the key, message and tag
+  — and it **has not been audited**. Do not use it to protect real secrets;
+  use a vetted native crypto library (or atlas-sigil's C engine) when you
+  need a hardened implementation.
+- It is **slow** compared with native code because every step runs in the
+  interpreter (hashing ~80 KB takes roughly 2 seconds).
 
 ---
 
@@ -1854,7 +1811,7 @@ Start the REPL by running `./bloomx` with no arguments:
 
 ```
 $ ./bloomx
-BloomX v1.5.1.0 — type 'help()' or 'exit()'
+BloomX v1.6.2.5 — type 'help()' or 'exit()'
 >>
 ```
 
@@ -2001,115 +1958,7 @@ if mb <| 10: [
 
 ## 19. VM Internals
 
-This section is for contributors and the curious.
-
-### Bytecode
-
-BloomX compiles directly to a flat byte array. Each instruction is one byte (the opcode), optionally followed by one or two argument bytes. The full instruction set is defined in `vm.h`.
-
-Representative opcodes:
-
-| Opcode        | Args       | Effect                                       |
-|---------------|------------|----------------------------------------------|
-| `OP_CONST`    | `u8: idx`  | Push constant pool entry                     |
-| `OP_GET`      | `u8: idx`  | Push variable value (walks scope chain)      |
-| `OP_SET`      | `u8: idx`  | Pop and write to nearest scope that has name |
-| `OP_DEFINE`   | `u8: idx`  | Pop and define in current scope              |
-| `OP_ADD`      | —          | Pop two, push sum                            |
-| `OP_CALL`     | `u8: argc` | Pop argc args + func, push return value      |
-| `OP_JMP`      | `u16: off` | Unconditional forward jump                   |
-| `OP_LOOP`     | `u16: off` | Unconditional backward jump                  |
-| `OP_JMP_FALSE`| `u16: off` | Pop, jump if falsy                           |
-| `OP_TRY`      | `u16: off` | Push try frame, set catch ip                 |
-| `OP_IMPORT`   | `u8: idx`  | Load and exec module file                    |
-| `OP_PUSH_INTO`| —          | Pop 1 or 2 vals, push into list or map       |
-| `OP_LETX`     | `u8: idx`  | Define new local in current scope only        |
-| `OP_GET_SLOT` | `d: u8, o: u8, idx: u8` | Fast local read: scope depth, creation ordinal, name index |
-| `OP_SET_SLOT` | `d: u8, o: u8, idx: u8` | Fast local write: same operands                  |
-
-### The Scope Chain
-
-Every function call and every `[ ]` block creates a new `Env`. Each `Env` is an open-addressing hash table (FNV-1a, power-of-2 capacity, 75% load factor, tombstone delete). Variable lookup probes the current table, then walks parent pointers until found or the chain ends.
-
-This means:
-
-- Reading a global from inside a deeply nested function is slightly slower than reading a local
-- Deeply nested loops with many variables in scope are fast because the innermost scope's table stays small
-- `probe *` shows the full chain, parent by parent
-
-Because the compiler now knows every declaration, a reference to a variable in the
-same function body compiles to `OP_GET_SLOT`/`OP_SET_SLOT` carrying `(scope depth,
-creation ordinal, name index)` and skips the hash lookup. The runtime validates the
-slot on every access (scope depth, ordinal still holds that name) and falls back to
-a name lookup if the live environment does not match — for example after a plain
-`resonate` merged names in, or for closures, `eval` and REPL units, which use the
-name path. `env.c`'s hash table remains authoritative. Build with
-`-DBLOOMX_SLOT_FASTPATH=0` to compile the slot path out (declare-before-use checks
-remain in force); `make test-slot-diff` runs the differential check between the two.
-
-### Value Representation
-
-`BloomValue` is a tagged union:
-
-```c
-typedef struct {
-    ValueType type;      // VAL_INT, VAL_FLOAT, VAL_STR, ...
-    union {
-        long        i;   // VAL_INT
-        double      f;   // VAL_FLOAT
-        char       *s;   // VAL_STR (heap-allocated)
-        BloomList  *lst; // VAL_LIST
-        BloomMap   *map; // VAL_MAP
-        BloomFunc  *fn;  // VAL_FUNC
-    };
-} BloomValue;
-```
-
-Lists use a flat `BloomValue *items` array — all values are stored inline, adjacent in memory. This gives the CPU cache a straight shot through the data during iteration, which matters for the AI math workloads.
-
-Maps store keys and values in parallel flat arrays with a separate `uint8_t *states` array marking each slot as `EMPTY`, `LIVE`, or `DEAD` (tombstone). A separate `order[]` index array preserves insertion order for deterministic iteration.
-
-### Error Recovery
-
-All errors funnel through `error_runtime()` in `error.c`. Before jumping, the function saves the error message to `g_bx_last_error`. It then checks `g_bx_try_depth` — if positive, it jumps to the innermost try frame's `jmp_buf`. Otherwise it jumps to the top-level `setjmp` in `main.c`, which in file mode calls `exit(1)` and in REPL mode resets the prompt.
-
-This means try/catch adds zero overhead to the happy path — there is no stack unwinding, no object construction. It is a plain C `setjmp`/`longjmp` with a small bookkeeping struct.
-
-### String Interning (v1.0.1.0)
-
-String literals in the compiled bytecode are interned — every unique string constant is stored exactly once in an intern table. This saves memory and enables pointer-equality checks. The intern table lives in `value.c` and is a dynamic array of `char*` entries. Cleanup at shutdown frees non-interned strings; interned strings are immortal.
-
-### Computed Goto Dispatch (v1.0.1.0)
-
-The VM uses GCC's computed goto extension for threaded code dispatch — each opcode is a label in a `dispatch_table[]` array, and the main loop dispatches via `goto *dispatch_table[op]`. This eliminates the conventional `switch`/`while` overhead, yielding ~8% faster execution across most workloads.
-
-### Constant Folding
-
-The compiler folds arithmetic on literal values at compile time. `2 * 1024` emits a single `OP_CONST 2048` rather than two pushes and a multiply. This is done in `compile_node` for `NODE_BINOP` when both children are `NODE_INT_LIT` or `NODE_FLOAT_LIT`. String concatenation on two string literals is also folded.
-
-### Debugging the VM
-
-Pass `-d` (or `--debug`) to dump the bytecode disassembly to stderr before execution, then run normally. The disassembler in `vm.c` prints each chunk (the top level followed by every nested function chunk, named `script.bx :: func`), one instruction per line with its byte offset, source line, opcode name and decoded operands: constants are shown with their values (`K[1] 20`), names with the variable name (`n[0] fib`), and jump operands with their target address (`off=9 ; -> 0017`). `--debug` also works with `-e` (the chunk is labelled `<eval>`).
-
-`--profile` (and `--check`, which parses and compiles without running) are described in the CLI section near the top of this document.
-
-### Language server (`bloomx-lsp`)
-
-`make` also builds `bloomx-lsp`, a small editor-independent Language Server Protocol server that speaks JSON-RPC 2.0 over stdin/stdout with `Content-Length` framing. It links the real lexer, parser and compiler, so its diagnostics are the same errors the interpreter reports — without executing the script.
-
-| Message | Behaviour |
-|---|---|
-| `initialize` / `initialized` | textDocumentSync = 1 (full text), hover, completion with `.` trigger |
-| `textDocument/didOpen`, `didChange`, `didSave` | compile the document and publish diagnostics (`textDocument/publishDiagnostics`): at most the first compile error, with its code, line/column, severity 1 and the plain message |
-| `textDocument/didClose` | forget the document and clear its diagnostics |
-| `textDocument/hover` | markdown docs for keywords and builtins (dotted names such as `str.upper` resolve as a whole), otherwise the trimmed `func ...` or variable-binding line from the document |
-| `textDocument/completion` | keywords, builtins, and identifiers found in the document |
-| `shutdown` / `exit` | standard handshake (exit code 0 after shutdown, 1 otherwise) |
-
-Diagnostics are compile-only: nothing runs, imports are not loaded, and the coloured error text the CLI prints is suppressed, so stdout carries only protocol frames and stderr stays quiet. Unknown requests receive JSON-RPC error `-32601`. The test client is `tools/test_lsp.py` (`make test-lsp`, needs `python3`).
-
-
----
+Moved to the developer documentation (not included in this package).
 
 ## 20. Foreign Function Interface (FFI)
 
@@ -2443,7 +2292,7 @@ sites when the loop has no VM-only call. Full details:
 * `make test-ffi-stage1` (36), `make test-jit-ffi` (33, includes a
   `-DBLOOMX_JIT_FLOAT=0` build), `make test-ffi-gate3a` (29),
   `make test-ffi-gate3bc` (37, ASan/UBSan lane), `make test-ffi-stage4`
-  (5), `make test-ffi-fuzz`
+  (5 + pinned FFI Gate 3 benchmark manifest), `make test-ffi-fuzz`
   (default + VM-only + ASan lanes).
 * Graphics: `make test-ffi-gfx` (C selftest 113 checks + `bxgfx_test.py`
   18 checks; the suite needs SDL2 development files to rebuild the shim; on

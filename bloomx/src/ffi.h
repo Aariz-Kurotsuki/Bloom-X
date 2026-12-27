@@ -180,6 +180,11 @@ typedef struct {
    is unknown in the active table. */
 extern BX_TLS BxFfiHandleSlot *bx_ffi_handles;   /* index 0 is never a handle */
 extern BX_TLS uint32_t         bx_ffi_handle_cap;
+/* Reset the handle-registration scan hint to slot 1.  Called by
+   bx_vm_ctx_enter/leave after swapping the active table so a fresh instance's
+   first handle is always token (slot 1, gen 1); the hint is an optimisation
+   only and never affects which slots are considered free. */
+void bx_ffi_handle_hint_reset(void);
 
 /* Free a per-instance FFI callback registry (BxVmCtx.ffi_cb).  Releases the
    retained callback functions and wrapper chunks under the caller's current
@@ -219,6 +224,11 @@ const char *bx_jit_ffi_handle_oom_error(const char *name);
    function is not called), 2 on unsupported platforms. */
 int ffi_jit_call(const void *ffi_ptr, const uint64_t *argbits,
                  uint64_t *out_bits, char **out_str);
+
+/* F5: message of a callback error raised while ffi_jit_call ran (the call
+   returns 3 in that case).  Static TLS buffer, valid until the next
+   ffi_jit_call; used by the JIT callback-error cold block. */
+const char *bx_jit_ffi_callback_error(void);
 
 /* Gate 4 native JIT support: errno clear/snapshot helpers used around the
    direct scalar JIT call so it has the same ffi.errno() contract as

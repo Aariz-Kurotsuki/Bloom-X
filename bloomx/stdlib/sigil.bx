@@ -1,14 +1,14 @@
-// stdlib/sigil.bx — pure-BloomX cryptography (M9 experiment).
+// stdlib/sigil.bx — pure-BloomX cryptography.
 //
 // This module implements SHA-256, HMAC-SHA256, HKDF-SHA256, HChaCha20,
 // ChaCha20, Poly1305, ChaCha20-Poly1305 and XChaCha20-Poly1305 from scratch
 // in BloomX, operating on byte lists (list of ints 0..255).
 //
-// HONEST STATUS: educational / experimental. BloomX has no bitwise
-// operators, so bitwise operations go through a 65536-entry XOR table and
-// arithmetic helpers. This code is NOT constant-time, NOT audited, and NOT
-// suitable for protecting real secrets. Use atlas-sigil's C engine when you
-// need a hardened implementation.
+// BloomX has no bitwise operators, so bitwise operations go through a
+// 65536-entry XOR table and arithmetic helpers. The implementation is not
+// constant-time and has not been audited; see the security notes under
+// stdlib/sigil.bx in docs/bloomx_docs.md. Use atlas-sigil's C engine when
+// you need a hardened implementation.
 //
 // Public API (all byte lists are ints 0..255):
 //   sigil_hex(bytes) -> str

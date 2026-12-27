@@ -19,6 +19,7 @@
  */
 
 #include "embed.h"
+#include <ctype.h>
 #include "vm.h"
 #include "tls_cleanup.h"
 #include "env.h"
@@ -42,10 +43,12 @@
 
 /* Cached call wrappers: one per (name, argc) pair used by bloomx_call().  The
    wrapper chunk is built once; a repeated call only rewrites its argument
-   const slots.  Small fixed table, linear scan (calls usually repeat a few
-   names), least-recently-used eviction; entries in use by an outer vm_run are
-   never rebuilt or evicted. */
-#define BX_CALL_CACHE_MAX 16
+   const slots.  P3 S1+S2: 64 entries in 64 hash buckets with chained indices
+   (no entry ever moves, so a pointer held across nested calls stays valid);
+   on a miss the LRU idle entry is reused, or a free slot claimed.  Entries in
+   use by an outer vm_run are never rebuilt or evicted. */
+#define BX_CALL_CACHE_MAX 64
+#define BX_CALL_CACHE_BUCKETS 64
 
 typedef struct {
     char      *name;        /* key part 1 (NULL: slot unused)                */
@@ -54,6 +57,7 @@ typedef struct {
     Chunk      chunk;       /* const fn; const arg...; call argc; halt       */
     int        in_use;      /* >0 while a vm_run is executing this wrapper   */
     unsigned long long used;/* last-use tick, for LRU eviction               */
+    int        next;        /* next entry index in its bucket chain, -1 end  */
 } BxCallCacheEntry;
 
 struct BloomXInstance {
@@ -61,6 +65,7 @@ struct BloomXInstance {
     BxVmCtx ctx;                /* VM process globals belonging to us       */
     char    last_error[512];
     char    last_code[16];
+    char    last_abort_site[40];   /* item F: guard that caught the last E901 */
     int     last_line;
     int     last_col;
     int     exit_code;
@@ -68,9 +73,18 @@ struct BloomXInstance {
     size_t  ret_cap;
     int     active;             /* embed_enter depth (>0: globals already ours) */
     BxLimitBlock limit;         /* P1 time limit: stop byte + config        */
+    uint64_t proc_timeout_ms;   /* D2: default proc.run timeout (0 = none)  */
+    unsigned caps;              /* D1: capability mask (BX_CAP_NONE = deny all
+                                   gated builtins); locked after the first
+                                   load/call                            */
     BxMemAcct mem;              /* round 4: memory budget + live bytes      */
     int     started;            /* a load or call has run: limits locked    */
+    int     mem_stored_unlimited; /* D9: storage was handed to this instance
+                                     while it had no memory budget, so its
+                                     blocks are uncharged; switching to a
+                                     limited budget afterwards is refused   */
     BxCallCacheEntry call_cache[BX_CALL_CACHE_MAX];
+    int call_buckets[BX_CALL_CACHE_BUCKETS]; /* hash bucket heads, -1 = empty */
     unsigned long long call_tick;
     /* Round 4, item 3: per-instance scratch table for list/map tokens.  Views
        retain a script value (read-only); host-built containers hold a
@@ -155,7 +169,9 @@ static void embed_entry_release(BxScratchEntry *e) {
 static void embed_scratch_clear(BloomXInstance *in) {
     if (in->scratch_len == 0) return;
     BxMemAcct *prev = g_bx_mem_acct;
-    g_bx_mem_acct = &in->mem;
+    /* Item A: an unlimited instance never charged anything, so its entries
+       have nothing to uncharge (blocks are only uncharged where charged). */
+    if (in->mem.has_limit) g_bx_mem_acct = &in->mem;
     for (int i = 0; i < in->scratch_len; i++)
         embed_entry_release(&in->scratch[i]);
     in->scratch_len = 0;
@@ -169,7 +185,7 @@ static void embed_scratch_truncate(BloomXInstance *in, int n) {
     if (n < 0) n = 0;
     if (n >= in->scratch_len) return;
     BxMemAcct *prev = g_bx_mem_acct;
-    g_bx_mem_acct = &in->mem;
+    if (in->mem.has_limit) g_bx_mem_acct = &in->mem;
     for (int i = n; i < in->scratch_len; i++)
         embed_entry_release(&in->scratch[i]);
     in->scratch_len = n;
@@ -262,6 +278,26 @@ static int embed_fail(BloomXInstance *in, int status, const char *code,
     return status;
 }
 
+/* D11: a successful API call must not leave the previous failure's message
+   behind ("error details of the last failed call").  A dead instance keeps
+   its E901 message untouched, so later calls still report the original limit
+   error (D13). */
+static void embed_clear_error(BloomXInstance *in) {
+    if (in->limit.dead) return;
+    in->last_error[0] = '\0';
+    in->last_code[0]  = '\0';
+    in->last_line = 0;
+    in->last_col  = 0;
+}
+
+/* Early argument rejection: BX_ERR_ARGUMENT, and when there is an instance
+   the message is recorded so last_error never keeps a stale message from an
+   earlier failure (D11).  NULL `in` cannot record anything. */
+static int embed_arg_fail(BloomXInstance *in, const char *what) {
+    if (!in) return BX_ERR_ARGUMENT;
+    return embed_fail(in, BX_ERR_ARGUMENT, "E000", 0, 0, "%s", what);
+}
+
 /* Copy the VM's last error into the instance and pick the status code. */
 static int embed_capture(BloomXInstance *in) {
     snprintf(in->last_error, sizeof(in->last_error), "%s",
@@ -274,7 +310,10 @@ static int embed_capture(BloomXInstance *in) {
         return BX_ERR_EXIT;
     }
     if (strcmp(g_bx_last_error_code, BX_LIMIT_ERROR_CODE) == 0) {
-        /* P1: the instance is dead from here on. */
+        /* P1: the instance is dead from here on.  Item F: remember which
+           opcode cleanup guard caught the abort ("" when none did). */
+        snprintf(in->last_abort_site, sizeof in->last_abort_site, "%s",
+                 g_bx_abort_site ? g_bx_abort_site : "");
         in->limit.dead = 1;
         return BX_ERR_LIMIT;
     }
@@ -319,14 +358,23 @@ static void embed_enter(BloomXInstance *in, EmbedFrame *f) {
     /* Round 4: allocations made while this instance runs are charged to its
        memory budget (one TLS pointer store; nothing else on the hot path).
        Nested entries save/restore the previous target, so a host function
-       calling another instance never charges the wrong counter. */
+       calling another instance never charges the wrong counter.
+       Item A: only an instance with a budget (has_limit) is ever the
+       accounting target.  An unlimited instance leaves g_bx_mem_acct NULL
+       (parking any enclosing limited instance), so its allocations and frees
+       do not touch a counter at all (zero-cost opt-out). */
     f->prev_acct = g_bx_mem_acct;
-    g_bx_mem_acct = &in->mem;
+    g_bx_mem_acct = in->mem.has_limit ? &in->mem : NULL;
     if (in->active == 0) {
         /* Outermost entry: the process globals belong to somebody else.
            One pass: globals -> outer, instance -> globals, in->ctx zeroed. */
+        /* D11: this call starts with a fresh error slate; a success leaves
+           last_error empty instead of showing an older failure. */
+        embed_clear_error(in);
         in->ctx.limit_flag = (in->limit.has_limit && !in->limit.dead)
                                  ? &in->limit.stop : NULL;
+        in->ctx.proc_timeout_ms = in->proc_timeout_ms;
+        in->ctx.caps = &in->caps;
         bx_vm_ctx_enter(&in->ctx, &f->outer);
         f->swapped = 1;
         /* P1: start this outermost call's budget after the enter, so the
@@ -355,6 +403,8 @@ static void embed_enter(BloomXInstance *in, EmbedFrame *f) {
     g_bx_last_error_line = 0;
     g_bx_last_error_col = 0;
     g_bx_exit_code = 0;
+    g_bx_abort_site = NULL;          /* item F: fresh abort-site tag */
+    in->last_abort_site[0] = '\0';
     in->active++;
 }
 
@@ -393,6 +443,9 @@ static void embed_leave(BloomXInstance *in, EmbedFrame *f) {
 /* to_bloom() failure status (beyond the BX_ERR_* codes): the host-built
    container graph is cyclic or nested too deeply; reported as BX_ERR_ARGUMENT. */
 #define EMBED_CONV_GRAPH 100
+/* D12: a BX_STR whose pointer is NULL.  Reported as BX_ERR_ARGUMENT (a NULL
+   pointer argument), consistently with the builders, not BX_ERR_TYPE. */
+#define EMBED_CONV_STRNULL 101
 
 typedef struct {
     uint64_t   tok;
@@ -408,7 +461,7 @@ typedef struct {
 static void embed_memo_free(BloomXInstance *in, BxCopyMemo *m) {
     if (!m->e) return;
     BxMemAcct *prev = g_bx_mem_acct;
-    g_bx_mem_acct = &in->mem;
+    if (in->mem.has_limit) g_bx_mem_acct = &in->mem;
     for (int i = 0; i < m->len; i++) value_drop(&m->e[i].val);
     g_bx_mem_acct = prev;
     free(m->e);
@@ -580,8 +633,9 @@ static int embed_copy_container(BloomXInstance *in, uint64_t tok,
 
 /* Convert one host BxValue into a script BloomValue.  Returns 1 on success,
    or 0 with *err_status set (BX_ERR_TYPE: unsupported / wrong type;
-   BX_ERR_ARGUMENT: stale or foreign-instance token).  May longjmp on a
-   memory-budget miss while copying strings/containers. */
+   BX_ERR_ARGUMENT: stale or foreign-instance token; EMBED_CONV_STRNULL:
+   BX_STR with a NULL pointer, D12).  May longjmp on a memory-budget miss
+   while copying strings/containers. */
 static int to_bloom(BloomXInstance *in, const BxValue *v, BloomValue *out,
                     int *err_status) {
     *err_status = BX_ERR_TYPE;
@@ -591,7 +645,10 @@ static int to_bloom(BloomXInstance *in, const BxValue *v, BloomValue *out,
         case BX_INT:    *out = val_int((long long)v->v.i); return 1;
         case BX_FLOAT:  *out = val_float(v->v.f); return 1;
         case BX_BOOL:   *out = val_bool(v->v.i ? 1 : 0); return 1;
-        case BX_STR:    if (!v->v.s) return 0; *out = val_str(v->v.s); return 1;
+        case BX_STR:
+            if (!v->v.s) { *err_status = EMBED_CONV_STRNULL; return 0; }
+            *out = val_str(v->v.s);
+            return 1;
         case BX_HANDLE: *out = val_handle((unsigned long long)v->v.h); return 1;
         case BX_LIST:
         case BX_MAP: {
@@ -612,6 +669,27 @@ static int to_bloom(BloomXInstance *in, const BxValue *v, BloomValue *out,
         }
     }
     return 0;
+}
+
+/* P3 S3: convert one host argument directly into a cached call's const slot.
+   Same results and error statuses as to_bloom(), but a string overwrites a
+   uniquely-referenced buffer already in the slot in place (val_str_set), so
+   a repeated call with the same string values allocates and frees nothing.
+   Only used when the instance has no call in progress (see bloomx_call). */
+static int to_bloom_slot(BloomXInstance *in, const BxValue *v, BloomValue *slot,
+                         int *err_status) {
+    *err_status = BX_ERR_TYPE;
+    if (!v || !slot) return 0;
+    if (v->type == BX_STR) {
+        if (!v->v.s) { *err_status = EMBED_CONV_STRNULL; return 0; }
+        val_str_set(slot, v->v.s);
+        return 1;
+    }
+    BloomValue nv;
+    if (!to_bloom(in, v, &nv, err_status)) return 0;
+    value_drop(slot);
+    *slot = nv;
+    return 1;
 }
 
 /* Copy a script string into the instance's return buffer (valid until the
@@ -740,8 +818,19 @@ const char *bx_hostfn_call(void *p, int argc, BloomValue *args, BloomValue *out)
         }
     }
 
-    /* Fresh error slate: a failed nested bloomx_call sets the instance's
-       error fields, and bloomx_error() writes them for a callback failure. */
+    /* Fresh error slate for the callback: a failed nested bloomx_call sets
+       the instance's error fields, and bloomx_error() writes them for a
+       callback failure.  D11: the caller's error fields are saved and put
+       back once the callback outcome has been copied into h->err, so a
+       callback that succeeds after a failing nested API call (or a script
+       that catches a host-function error) cannot leave a stale message on a
+       successful outer call. */
+    char saved_error[sizeof in->last_error];
+    char saved_code[sizeof in->last_code];
+    int  saved_line = in->last_line;
+    int  saved_col  = in->last_col;
+    memcpy(saved_error, in->last_error, sizeof saved_error);
+    memcpy(saved_code,  in->last_code,  sizeof saved_code);
     in->last_error[0] = '\0';
     in->last_code[0]  = '\0';
     in->last_line = 0;
@@ -753,6 +842,10 @@ const char *bx_hostfn_call(void *p, int argc, BloomValue *args, BloomValue *out)
         embed_scratch_truncate(in, in->scratch_epoch == epoch ? mark : 0);
         snprintf(h->err, sizeof h->err, "%s",
                  in->last_error[0] ? in->last_error : "host function failed");
+        memcpy(in->last_error, saved_error, sizeof saved_error);
+        memcpy(in->last_code,  saved_code,  sizeof saved_code);
+        in->last_line = saved_line;
+        in->last_col  = saved_col;
         return h->err;
     }
 
@@ -772,8 +865,16 @@ const char *bx_hostfn_call(void *p, int argc, BloomValue *args, BloomValue *out)
         error_guard_pop(&guard);
     }
     embed_scratch_truncate(in, in->scratch_epoch == epoch ? mark : 0);
+    memcpy(in->last_error, saved_error, sizeof saved_error);
+    memcpy(in->last_code,  saved_code,  sizeof saved_code);
+    in->last_line = saved_line;
+    in->last_col  = saved_col;
     if (!ok) {
-        if (errst == EMBED_CONV_GRAPH)
+        if (errst == EMBED_CONV_STRNULL)
+            snprintf(h->err, sizeof h->err,
+                     "host function '%s': returned a string whose pointer is NULL",
+                     h->name);
+        else if (errst == EMBED_CONV_GRAPH)
             snprintf(h->err, sizeof h->err,
                      "host function '%s': returned a cyclic list/map, or one "
                      "nested too deeply (containers are copied by value)",
@@ -801,13 +902,22 @@ static int embed_load_source(BloomXInstance *in, const char *source,
     Parser  *volatile p = NULL;
     ASTNode *volatile ast = NULL;
     int      volatile parsed = 0;
-    Chunk chunk;
-    chunk_init(&chunk);
     char  **volatile lines = NULL;
     int      volatile nlines = 0;
 
     EmbedFrame ef;
     embed_enter(in, &ef);
+
+    /* D8: the chunk lives on the heap behind a volatile pointer.  A stack
+       Chunk filled in after setjmp has an indeterminate value if compile or
+       run longjmps back (C11 7.13.2.1p3); a volatile pointer is always
+       re-read from memory, so the abort handler frees the real chunk. */
+    Chunk *volatile chunk = (Chunk *)calloc(1, sizeof *chunk);
+    if (!chunk) {
+        embed_leave(in, &ef);
+        return embed_fail(in, BX_ERR_RUNTIME, "E000", 0, 0, "out of memory");
+    }
+    chunk_init(chunk);
 
     ErrorGuard guard;
     error_guard_push(&guard);
@@ -820,7 +930,8 @@ static int embed_load_source(BloomXInstance *in, const char *source,
         }
         if (l) lexer_free((Lexer *)l);
         g_last_lexer = NULL;
-        chunk_free(&chunk);
+        chunk_free(chunk);
+        free(chunk);
         if (lines) {
             for (int i = 0; i < nlines; i++) free(lines[i]);
             bx_free((void *)lines);
@@ -844,7 +955,8 @@ static int embed_load_source(BloomXInstance *in, const char *source,
         parser_free((Parser *)p);
         lexer_free((Lexer *)l);
         g_last_lexer = NULL;
-        chunk_free(&chunk);
+        chunk_free(chunk);
+        free(chunk);
         error_guard_pop(&guard);
         int st = embed_fail(in, BX_ERR_RUNTIME, "E100",
                             g_bx_last_error_line, g_bx_last_error_col, "%s",
@@ -855,7 +967,7 @@ static int embed_load_source(BloomXInstance *in, const char *source,
 
     /* Seed the compile-time scope with what the instance already defines
        (same rule as the REPL): earlier loads and host bloomx_set() calls. */
-    compile_ast_seeded((ASTNode *)ast, &chunk, in->env);
+    compile_ast_seeded((ASTNode *)ast, chunk, in->env);
 
     nlines = l->line_count;
     lines = (char **)bx_calloc((size_t)nlines, sizeof(char *));
@@ -867,9 +979,10 @@ static int embed_load_source(BloomXInstance *in, const char *source,
     lexer_free((Lexer *)l);   l = NULL;
     g_last_lexer = NULL;
 
-    BloomValue result = vm_run(&chunk, in->env, (char **)lines, nlines);
+    BloomValue result = vm_run(chunk, in->env, (char **)lines, nlines);
     value_drop(&result);
-    chunk_free(&chunk);
+    chunk_free(chunk);
+    free(chunk);
     for (int i = 0; i < nlines; i++) free(lines[i]);
     bx_free((void *)lines);
 
@@ -879,20 +992,26 @@ static int embed_load_source(BloomXInstance *in, const char *source,
 }
 
 int bloomx_load_source(BloomXInstance *in, const char *source, const char *name) {
+    /* D16: `name` is reserved and ignored; diagnostics come from the line
+       table and carry no file name (documented in embed.h). */
     (void)name;
-    if (!in || !source) return BX_ERR_ARGUMENT;
+    if (!in) return BX_ERR_ARGUMENT;
+    if (!source) return embed_arg_fail(in, "source is NULL");
     if (in->limit.dead) return embed_dead_check(in);
     embed_scratch_clear(in);            /* entry call: stale tokens from here on */
-    int nested = (g_bx_mem_acct == &in->mem);
+    /* D3: re-entrancy means "this instance already has an entry in progress",
+       not "the accounting pointer happens to be this instance" (which is
+       NULL for a BX_MEM_UNLIMITED instance).  Computed before the entry. */
+    int nested = in->active > 0;
     int st = embed_load_source(in, source, NULL);
     if (nested && st == BX_ERR_LIMIT) error_rethrow_uncatchable();
     return st;
 }
 
 int bloomx_load_file(BloomXInstance *in, const char *path) {
-    if (!in || !path) return BX_ERR_ARGUMENT;
+    if (!in) return BX_ERR_ARGUMENT;
+    if (!path) return embed_arg_fail(in, "script path is NULL");
     if (in->limit.dead) return embed_dead_check(in);
-    embed_scratch_clear(in);            /* entry call: stale tokens from here on */
 
     FILE *f = fopen(path, "rb");
     if (!f) return embed_fail(in, BX_ERR_ARGUMENT, "E000", 0, 0,
@@ -927,7 +1046,12 @@ int bloomx_load_file(BloomXInstance *in, const char *path) {
         snprintf(dir, sizeof(dir), ".");
     }
 
-    int nested = (g_bx_mem_acct == &in->mem);
+    /* D10: the scratch is cleared only once the file has been read.  A failed
+       open (or read) is rejected before the load runs and leaves the old
+       tokens valid, as embed.h says. */
+    embed_scratch_clear(in);            /* entry call: stale tokens from here on */
+    /* D3: see bloomx_load_source. */
+    int nested = in->active > 0;
     int st = embed_load_source(in, src, dir);
     free(src);
     if (nested && st == BX_ERR_LIMIT) error_rethrow_uncatchable();
@@ -962,7 +1086,9 @@ static void embed_cache_clear(BxCallCacheEntry *e) {
    that could fall out of sync with the updated slots. */
 static int embed_cache_build(BxCallCacheEntry *e, const char *name,
                              BloomValue *slot, int argc) {
+    int next = e->next;             /* chain link survives the rebuild */
     embed_cache_clear(e);
+    e->next = next;
     size_t nlen = strlen(name);
     char *nm = (char *)malloc(nlen + 1);
     if (!nm) return 0;
@@ -993,6 +1119,35 @@ static int embed_cache_build(BxCallCacheEntry *e, const char *name,
     return 1;
 }
 
+/* Hash the (name, argc) key to a bucket (FNV-1a on the name, mixed argc). */
+static unsigned embed_cache_hash(const char *name, int argc) {
+    unsigned h = 2166136261u;
+    for (const unsigned char *p = (const unsigned char *)name; *p; p++) {
+        h ^= *p;
+        h *= 16777619u;
+    }
+    h ^= (unsigned)argc * 2654435761u;
+    h ^= h >> 16;
+    return h & (unsigned)(BX_CALL_CACHE_BUCKETS - 1);
+}
+
+/* Unlink entry index `idx` from whichever bucket chain holds it.  (The entry's
+   own name may already be cleared by a failed in-place rebuild, so the chain
+   is searched rather than recomputed from the key; this only runs on a cache
+   miss.) */
+static void embed_cache_unlink(BloomXInstance *in, int idx) {
+    for (int b = 0; b < BX_CALL_CACHE_BUCKETS; b++) {
+        int *link = &in->call_buckets[b];
+        while (*link >= 0) {
+            if (*link == idx) {
+                *link = in->call_cache[idx].next;
+                return;
+            }
+            link = &in->call_cache[*link].next;
+        }
+    }
+}
+
 /* Look up (name, argc) in the call cache, rebuilding its wrapper if the
    global now holds a different script function, or claim a free / least
    recently used idle slot for a new entry.  Returns NULL when every slot is
@@ -1002,12 +1157,15 @@ static BxCallCacheEntry *embed_cache_get(BloomXInstance *in, const char *name,
     /* volatile: this is inlined into bloomx_call() around a setjmp, and the
        compiler otherwise warns that loop locals may be clobbered by longjmp */
     BxCallCacheEntry *volatile ent = NULL;
-    for (int i = 0; i < BX_CALL_CACHE_MAX; i++) {
-        BxCallCacheEntry *volatile c = &in->call_cache[i];
+    int bucket = (int)embed_cache_hash(name, argc);
+    for (int idx = in->call_buckets[bucket]; idx >= 0; ) {
+        BxCallCacheEntry *volatile c = &in->call_cache[idx];
+        int next = c->next;
         if (c->name && c->argc == argc && strcmp(c->name, name) == 0) {
             ent = c;
             break;
         }
+        idx = next;
     }
     if (ent && !embed_same_script_fn(&ent->fn, slot)) {
         /* The function was replaced (redefinition, another load, ...). */
@@ -1017,16 +1175,23 @@ static BxCallCacheEntry *embed_cache_get(BloomXInstance *in, const char *name,
     }
     if (ent) return ent;
 
-    BxCallCacheEntry *volatile victim = NULL;
+    int victim_idx = -1;
     for (int i = 0; i < BX_CALL_CACHE_MAX; i++) {
         BxCallCacheEntry *volatile c = &in->call_cache[i];
         if (c->in_use) continue;                /* wrapper still on a VM stack */
-        if (!c->name) { victim = c; break; }
-        if (!victim || c->used < victim->used) victim = c;
+        if (!c->name) { victim_idx = i; break; }
+        if (victim_idx < 0 || c->used < in->call_cache[victim_idx].used)
+            victim_idx = i;
     }
-    if (victim && embed_cache_build(victim, name, slot, argc))
-        return victim;
-    return NULL;
+    if (victim_idx < 0) return NULL;            /* every slot is busy */
+    BxCallCacheEntry *volatile victim = &in->call_cache[victim_idx];
+    embed_cache_unlink(in, victim_idx);
+    victim->next = -1;
+    if (!embed_cache_build(victim, name, slot, argc))
+        return NULL;
+    victim->next = in->call_buckets[bucket];
+    in->call_buckets[bucket] = victim_idx;
+    return victim;
 }
 
 /* P3: direct native entry.  Try the function-body JIT runner for the callee
@@ -1087,8 +1252,10 @@ static int embed_direct_jit(const BloomValue *fn, int argc,
 
 int bloomx_call(BloomXInstance *in, const char *name, int argc,
                 const BxValue *argv, BxValue *ret) {
-    if (!in || !name || argc < 0 || (argc > 0 && !argv))
-        return BX_ERR_ARGUMENT;
+    if (!in) return BX_ERR_ARGUMENT;
+    if (!name) return embed_arg_fail(in, "function name is NULL");
+    if (argc < 0) return embed_arg_fail(in, "argument count is negative");
+    if (argc > 0 && !argv) return embed_arg_fail(in, "argument array is NULL");
     if (in->limit.dead) return embed_dead_check(in);
     if (argc > BX_EMBED_MAX_ARGS)
         return embed_fail(in, BX_ERR_ARGUMENT, "E000", 0, 0,
@@ -1112,10 +1279,36 @@ int bloomx_call(BloomXInstance *in, const char *name, int argc,
     /* Round 4: enter the instance BEFORE converting arguments or building a
        wrapper chunk, so those allocations are charged to (and released by)
        this instance even when a host function of another instance calls it. */
-    int nested = (g_bx_mem_acct == &in->mem);
+    /* D3: re-entrancy means "this instance already has an entry in progress"
+       (computed before the entry), not "the accounting pointer happens to be
+       this instance" — that pointer is NULL for BX_MEM_UNLIMITED, which made
+       a dead instance's outer call return BX_OK. */
+    int nested = in->active > 0;
     in->started = 1;             /* limits are locked from the first call on */
     EmbedFrame ef;
     embed_enter(in, &ef);
+
+    /* P3 S3: when a top-level call (no call of this instance in progress)
+       has a string argument, look the cached wrapper up first and convert
+       that argument straight into its const slot: val_str_set() overwrites a
+       uniquely-referenced buffer already there instead of allocating and
+       freeing a copy on every call.  Calls without string arguments keep the
+       original order (convert into bargs_storage first, then move into the
+       const pool).
+
+       Nested calls (a host callback into a running instance) never touch the
+       shared cache: the outer top-level call may still be running natively
+       with its argument slots borrowed from that entry's const pool, so a
+       nested call that reused the same entry would drop strings out from
+       under it.  They take the throwaway-wrapper path below instead, exactly
+       like the cache-full fallback. */
+    int has_str = 0;
+    for (int i = 0; i < argc; i++)
+        if (argv[i].type == BX_STR) { has_str = 1; break; }
+    BxCallCacheEntry *volatile ent = NULL;
+    if (has_str && !nested)
+        ent = embed_cache_get(in, name, slot, argc);
+    int slot_mode = ent != NULL;
 
     BloomValue bargs_storage[BX_EMBED_MAX_ARGS];
     BloomValue *volatile bargs = bargs_storage;
@@ -1127,7 +1320,21 @@ int bloomx_call(BloomXInstance *in, const char *name, int argc,
         if (setjmp(cg.jmp) == 0) {
             for (int i = 0; i < argc; i++) {
                 int est = BX_ERR_TYPE;
-                if (!to_bloom(in, &argv[i], &bargs[i], &est)) {
+                int ok;
+                if (slot_mode && argv[i].type == BX_STR) {
+                    /* P3 S3: string argument straight into the cached slot,
+                       overwriting a uniquely-referenced buffer in place. */
+                    ok = to_bloom_slot(in, &argv[i],
+                                       &ent->chunk.consts[1 + i], &est);
+                } else {
+                    ok = to_bloom(in, &argv[i], &bargs[i], &est);
+                    if (ok && slot_mode) {
+                        /* scalar (or container copy): move into the slot */
+                        value_drop(&ent->chunk.consts[1 + i]);
+                        ent->chunk.consts[1 + i] = bargs[i];
+                    }
+                }
+                if (!ok) {
                     conv_status = est;
                     break;
                 }
@@ -1136,8 +1343,11 @@ int bloomx_call(BloomXInstance *in, const char *name, int argc,
             error_guard_pop(&cg);
         } else {
             /* Memory-budget miss while copying an argument (string or
-               host-built container): drop what was converted, report. */
-            for (int j = 0; j < nconv; j++) value_drop(&bargs[j]);
+               host-built container): drop what was converted, report.
+               Cached slots are owned by the entry and simply keep the
+               values converted so far. */
+            if (!slot_mode)
+                for (int j = 0; j < nconv; j++) value_drop(&bargs[j]);
             embed_scratch_clear(in);
             error_guard_pop(&cg);
             conv_status = embed_capture(in);
@@ -1147,11 +1357,16 @@ int bloomx_call(BloomXInstance *in, const char *name, int argc,
         }
     }
     if (conv_status != BX_OK) {
-        for (int j = 0; j < nconv; j++) value_drop(&bargs[j]);
+        if (!slot_mode)
+            for (int j = 0; j < nconv; j++) value_drop(&bargs[j]);
         embed_scratch_clear(in);
         embed_leave(in, &ef);
         /* nconv is the number of successfully converted arguments, i.e. the
            zero-based index of the argument whose conversion failed. */
+        if (conv_status == EMBED_CONV_STRNULL)
+            return embed_fail(in, BX_ERR_ARGUMENT, "E000", 0, 0,
+                              "argument %d is a string whose pointer is NULL",
+                              (int)nconv + 1);
         if (conv_status == EMBED_CONV_GRAPH)
             return embed_fail(in, BX_ERR_ARGUMENT, "E000", 0, 0,
                               "argument %d is a cyclic list/map, or nested too "
@@ -1169,41 +1384,48 @@ int bloomx_call(BloomXInstance *in, const char *name, int argc,
        view in the new scratch. */
     embed_scratch_clear(in);
 
-    /* Cached wrapper for (name, argc); a hit is only valid while the global
-       still holds the same script function (checked inside). */
-    BxCallCacheEntry *ent = embed_cache_get(in, name, slot, argc);
-
+    if (!ent && !nested)
+        ent = embed_cache_get(in, name, slot, argc);
+    slot_mode = ent != NULL;     /* no-str calls looked the entry up just now */
     if (ent) {
-        /* Cache hit (or fresh entry): only the argument slots change.  The
-           previous call's values are dropped; ownership of bargs moves into
-           the const pool.  This is safe during nested calls on the same
-           entry: the outer wrapper has already pushed its arguments before
-           OP_CALL enters the callee that calls back into the host. */
-        for (int i = 0; i < argc; i++) {
-            value_drop(&ent->chunk.consts[1 + i]);
-            ent->chunk.consts[1 + i] = bargs[i];
+        if (!has_str) {
+            /* No string arguments: move the freshly converted values into
+               the const pool (with strings they were written there during
+               conversion). */
+            for (int i = 0; i < argc; i++) {
+                value_drop(&ent->chunk.consts[1 + i]);
+                ent->chunk.consts[1 + i] = bargs[i];
+            }
         }
         ent->in_use++;
         ent->used = ++in->call_tick;
     }
 
     /* Uncached fallback (all slots busy or allocation failure): throwaway
-       wrapper chunk, same shape as the FFI callback wrapper. */
-    Chunk wc;
+       wrapper chunk, same shape as the FFI callback wrapper.  D8: a heap
+       chunk behind a volatile pointer, so it is still valid (and freed
+       exactly once) after a longjmp out of the run. */
+    Chunk *volatile wc = NULL;
     if (!ent) {
-        chunk_init(&wc);
-        int fi = chunk_add_const(&wc, value_clone(*slot));
-        for (int i = 0; i < argc; i++)
-            chunk_add_const(&wc, bargs[i]);
-        chunk_emit(&wc, OP_CONST, 1);
-        chunk_emit(&wc, (uint8_t)fi, 1);
-        for (int i = 0; i < argc; i++) {
-            chunk_emit(&wc, OP_CONST, 1);
-            chunk_emit(&wc, (uint8_t)(1 + i), 1);
+        wc = (Chunk *)calloc(1, sizeof *wc);
+        if (!wc) {
+            for (int i = 0; i < argc; i++) value_drop(&bargs[i]);
+            embed_leave(in, &ef);
+            return embed_fail(in, BX_ERR_RUNTIME, "E000", 0, 0, "out of memory");
         }
-        chunk_emit(&wc, OP_CALL, 1);
-        chunk_emit(&wc, (uint8_t)argc, 1);
-        chunk_emit(&wc, OP_HALT, 1);
+        chunk_init(wc);
+        int fi = chunk_add_const(wc, value_clone(*slot));
+        for (int i = 0; i < argc; i++)
+            chunk_add_const(wc, bargs[i]);
+        chunk_emit(wc, OP_CONST, 1);
+        chunk_emit(wc, (uint8_t)fi, 1);
+        for (int i = 0; i < argc; i++) {
+            chunk_emit(wc, OP_CONST, 1);
+            chunk_emit(wc, (uint8_t)(1 + i), 1);
+        }
+        chunk_emit(wc, OP_CALL, 1);
+        chunk_emit(wc, (uint8_t)argc, 1);
+        chunk_emit(wc, OP_HALT, 1);
     }
 
     BloomValue result = val_none();
@@ -1214,8 +1436,10 @@ int bloomx_call(BloomXInstance *in, const char *name, int argc,
     if (setjmp(guard.jmp) == 0) {
         /* P3: native bodies run straight from here; everything else (and any
            JIT decline) goes through the wrapper chunk + vm_run as before. */
-        if (!embed_direct_jit(slot, argc, bargs, in->env, &result))
-            result = vm_run(ent ? &ent->chunk : &wc, in->env, NULL, 0);
+        const BloomValue *call_args =
+            slot_mode ? &ent->chunk.consts[1] : bargs;
+        if (!embed_direct_jit(slot, argc, call_args, in->env, &result))
+            result = vm_run(ent ? &ent->chunk : wc, in->env, NULL, 0);
         error_guard_pop(&guard);
     } else {
         error_guard_pop(&guard);
@@ -1228,7 +1452,10 @@ int bloomx_call(BloomXInstance *in, const char *name, int argc,
 
     value_drop(&result);
     if (ent) ent->in_use--;
-    else chunk_free(&wc);
+    else {
+        chunk_free(wc);
+        free(wc);
+    }
     embed_leave(in, &ef);
     /* A host function that called back into the SAME instance and ignored a
        limit error must not let the dead instance keep running: re-raise the
@@ -1240,18 +1467,28 @@ int bloomx_call(BloomXInstance *in, const char *name, int argc,
 /* ── Variables ───────────────────────────────────────────────────────────── */
 
 int bloomx_get(BloomXInstance *in, const char *name, BxValue *out) {
-    if (!in || !name || !out) return BX_ERR_ARGUMENT;
-    embed_scratch_clear(in);            /* entry call: then create the view */
+    if (!in) return BX_ERR_ARGUMENT;
+    if (!name) return embed_arg_fail(in, "variable name is NULL");
+    if (!out) return embed_arg_fail(in, "output pointer is NULL");
+    /* D10: look the variable up before clearing the scratch.  A missing name
+       is rejected before the call runs and leaves the old tokens valid, as
+       embed.h says. */
     BloomValue *vp = env_get_ptr(in->env, name);
     if (!vp) {
         return embed_fail(in, BX_ERR_ARGUMENT, "E000", 0, 0,
                           "no script variable named '%s'", name);
     }
+    embed_scratch_clear(in);            /* entry call: then create the view */
+    embed_clear_error(in);              /* D11: a successful call clears the error */
     return embed_out_value(in, *vp, out);
 }
 
 int bloomx_set(BloomXInstance *in, const char *name, const BxValue *val) {
-    if (!in || !name || !val) return BX_ERR_ARGUMENT;
+    if (!in) return BX_ERR_ARGUMENT;
+    if (!name) return embed_arg_fail(in, "variable name is NULL");
+    if (!val) return embed_arg_fail(in, "value pointer is NULL");
+    /* D11: fresh error slate for this call. */
+    embed_clear_error(in);
     /* Round 4: the value is stored in this instance's env, so charge the
        copy made here (and its later free) to this instance even though no
        script code runs here: the conversion below runs with this instance as
@@ -1268,12 +1505,67 @@ int bloomx_set(BloomXInstance *in, const char *name, const BxValue *val) {
          code E901 and "memory limit exceeded (...)" is returned to the host,
          nothing was changed and the instance is NOT marked dead. */
     BxMemAcct *prev_acct = g_bx_mem_acct;
-    int nested = (prev_acct == &in->mem);
+    if (!in->mem.has_limit &&
+        val->type != BX_LIST && val->type != BX_MAP) {
+        /* Item A fast path: an instance with no memory budget can never
+           raise a memory-limit error while storing a scalar or string, so
+           none of the limit machinery runs here (no uncatchable save/restore,
+           no setjmp guard, no counter switch; an enclosing limited instance's
+           account is parked so the copy is not charged to it).  Container
+           tokens take the guarded path below (their deep copy can exceed the
+           per-allocation ceiling). */
+        if (val->type == BX_STR && val->v.s) {
+            size_t n = strlen(val->v.s);
+            if (n > bx_max_alloc_bytes() - 1) {
+                return embed_fail(in, BX_ERR_RUNTIME, "E000", 0, 0,
+                                  "memory request too large storing a string (%zu bytes)", n);
+            }
+        }
+        if (prev_acct) g_bx_mem_acct = NULL;
+        BloomValue bv_storage;
+        int est = BX_ERR_TYPE;
+        int ok = to_bloom(in, val, &bv_storage, &est);
+        if (ok) {
+            embed_scratch_clear(in);
+            env_set_local(in->env, name, bv_storage);  /* takes a ref */
+            value_drop(&bv_storage);
+        }
+        g_bx_mem_acct = prev_acct;
+        if (!ok) {
+            /* D10: a bloomx_set that fails while converting its value does
+               invalidate the scratch, as embed.h says. */
+            embed_scratch_clear(in);
+            if (est == EMBED_CONV_STRNULL)
+                return embed_fail(in, BX_ERR_ARGUMENT, "E000", 0, 0,
+                                  "value is a string whose pointer is NULL");
+            if (est == EMBED_CONV_GRAPH)
+                return embed_fail(in, BX_ERR_ARGUMENT, "E000", 0, 0,
+                                  "value is a cyclic list/map, or nested too deeply "
+                                  "(containers are copied by value and cannot "
+                                  "contain themselves)");
+            if (est == BX_ERR_ARGUMENT)
+                return embed_fail(in, BX_ERR_ARGUMENT, "E000", 0, 0,
+                                  "list/map token is stale or unknown (tokens are "
+                                  "valid until the next API call on the instance)");
+            return embed_fail(in, BX_ERR_TYPE, "E000", 0, 0,
+                              "value type %d cannot cross the boundary", (int)val->type);
+        }
+        /* D9: this value was stored while the instance had no memory budget,
+           so its blocks are uncharged; a later switch to a limited budget is
+           refused by bloomx_set_limits. */
+        in->mem_stored_unlimited = 1;
+        return BX_OK;
+    }
+    /* D3: a host function may be calling bloomx_set on the instance whose
+       script is running; that is in->active > 0 (not the accounting pointer,
+       which is NULL for a BX_MEM_UNLIMITED instance). */
+    int nested = in->active > 0;
     int prev_soft = g_bx_mem_soft;
     int prev_unc = error_uncatchable_take();
     int was_dead = in->limit.dead;
-    g_bx_mem_acct = &in->mem;
+    g_bx_mem_acct = in->mem.has_limit ? &in->mem : NULL;
     g_bx_mem_soft = nested ? 0 : 1;
+    g_bx_abort_site = NULL;          /* item F: fresh abort-site tag */
     ErrorGuard guard;
     error_guard_push(&guard);
     if (setjmp(guard.jmp) != 0) {
@@ -1295,6 +1587,10 @@ int bloomx_set(BloomXInstance *in, const char *name, const BxValue *val) {
         g_bx_mem_acct = prev_acct;
         g_bx_mem_soft = prev_soft;
         error_uncatchable_restore(prev_unc);
+        embed_scratch_clear(in);        /* D10: conversion failure invalidates */
+        if (est == EMBED_CONV_STRNULL)
+            return embed_fail(in, BX_ERR_ARGUMENT, "E000", 0, 0,
+                              "value is a string whose pointer is NULL");
         if (est == EMBED_CONV_GRAPH)
             return embed_fail(in, BX_ERR_ARGUMENT, "E000", 0, 0,
                               "value is a cyclic list/map, or nested too deeply "
@@ -1316,6 +1612,9 @@ int bloomx_set(BloomXInstance *in, const char *name, const BxValue *val) {
     g_bx_mem_acct = prev_acct;
     g_bx_mem_soft = prev_soft;
     error_uncatchable_restore(prev_unc);
+    /* D9: containers stored while the instance has no memory budget are
+       uncharged; a later switch to a limited budget is refused. */
+    if (!in->mem.has_limit) in->mem_stored_unlimited = 1;
     return BX_OK;
 }
 
@@ -1411,7 +1710,9 @@ static void embed_out_host_item(const BxValue *it, BxValue *out) {
 }
 
 int bloomx_list_len(BloomXInstance *in, BxValue list, int64_t *out_len) {
-    if (!in || !out_len) return BX_ERR_ARGUMENT;
+    if (!in) return BX_ERR_ARGUMENT;
+    if (!out_len) return embed_arg_fail(in, "output pointer is NULL");
+    embed_clear_error(in);
     int st = BX_OK;
     BxScratchEntry *e = embed_lookup_container(in, list, BX_SCRATCH_LIST, &st);
     if (!e) return st;
@@ -1421,7 +1722,9 @@ int bloomx_list_len(BloomXInstance *in, BxValue list, int64_t *out_len) {
 }
 
 int bloomx_list_get(BloomXInstance *in, BxValue list, int64_t index, BxValue *out) {
-    if (!in || !out) return BX_ERR_ARGUMENT;
+    if (!in) return BX_ERR_ARGUMENT;
+    if (!out) return embed_arg_fail(in, "output pointer is NULL");
+    embed_clear_error(in);
     int st = BX_OK;
     BxScratchEntry *e = embed_lookup_container(in, list, BX_SCRATCH_LIST, &st);
     if (!e) return st;
@@ -1444,7 +1747,9 @@ int bloomx_list_get(BloomXInstance *in, BxValue list, int64_t index, BxValue *ou
 }
 
 int bloomx_map_len(BloomXInstance *in, BxValue map, int64_t *out_len) {
-    if (!in || !out_len) return BX_ERR_ARGUMENT;
+    if (!in) return BX_ERR_ARGUMENT;
+    if (!out_len) return embed_arg_fail(in, "output pointer is NULL");
+    embed_clear_error(in);
     int st = BX_OK;
     BxScratchEntry *e = embed_lookup_container(in, map, BX_SCRATCH_MAP, &st);
     if (!e) return st;
@@ -1454,7 +1759,9 @@ int bloomx_map_len(BloomXInstance *in, BxValue map, int64_t *out_len) {
 }
 
 int bloomx_map_get(BloomXInstance *in, BxValue map, BxValue key, BxValue *out) {
-    if (!in || !out) return BX_ERR_ARGUMENT;
+    if (!in) return BX_ERR_ARGUMENT;
+    if (!out) return embed_arg_fail(in, "output pointer is NULL");
+    embed_clear_error(in);
     int st = BX_OK;
     BxScratchEntry *e = embed_lookup_container(in, map, BX_SCRATCH_MAP, &st);
     if (!e) return st;
@@ -1482,7 +1789,9 @@ int bloomx_map_get(BloomXInstance *in, BxValue map, BxValue key, BxValue *out) {
 }
 
 int bloomx_map_key_at(BloomXInstance *in, BxValue map, int64_t index, BxValue *out) {
-    if (!in || !out) return BX_ERR_ARGUMENT;
+    if (!in) return BX_ERR_ARGUMENT;
+    if (!out) return embed_arg_fail(in, "output pointer is NULL");
+    embed_clear_error(in);
     int st = BX_OK;
     BxScratchEntry *e = embed_lookup_container(in, map, BX_SCRATCH_MAP, &st);
     if (!e) return st;
@@ -1512,7 +1821,9 @@ int bloomx_map_key_at(BloomXInstance *in, BxValue map, int64_t index, BxValue *o
 /* ── Host builders ───────────────────────────────────────────────────────── */
 
 int bloomx_list_new(BloomXInstance *in, BxValue *out_list) {
-    if (!in || !out_list) return BX_ERR_ARGUMENT;
+    if (!in) return BX_ERR_ARGUMENT;
+    if (!out_list) return embed_arg_fail(in, "output pointer is NULL");
+    embed_clear_error(in);
     BxScratchEntry *e = embed_scratch_add(in, BX_SCRATCH_LIST);
     if (!e)
         return embed_fail(in, BX_ERR_ARGUMENT, "E000", 0, 0, "out of memory");
@@ -1523,7 +1834,9 @@ int bloomx_list_new(BloomXInstance *in, BxValue *out_list) {
 }
 
 int bloomx_map_new(BloomXInstance *in, BxValue *out_map) {
-    if (!in || !out_map) return BX_ERR_ARGUMENT;
+    if (!in) return BX_ERR_ARGUMENT;
+    if (!out_map) return embed_arg_fail(in, "output pointer is NULL");
+    embed_clear_error(in);
     BxScratchEntry *e = embed_scratch_add(in, BX_SCRATCH_MAP);
     if (!e)
         return embed_fail(in, BX_ERR_ARGUMENT, "E000", 0, 0, "out of memory");
@@ -1602,6 +1915,7 @@ static int embed_host_item_store(BloomXInstance *in, const BxValue *item, BxValu
 
 int bloomx_list_push(BloomXInstance *in, BxValue list, BxValue item) {
     if (!in) return BX_ERR_ARGUMENT;
+    embed_clear_error(in);
     int st = BX_OK;
     BxScratchEntry *e = embed_lookup_container(in, list, BX_SCRATCH_LIST, &st);
     if (!e) return st;
@@ -1618,12 +1932,13 @@ int bloomx_list_push(BloomXInstance *in, BxValue list, BxValue item) {
        this instance's own running script fails just this call and leaves the
        instance alive and the container unchanged. */
     BxMemAcct *prev_acct = g_bx_mem_acct;
-    int nested = (prev_acct == &in->mem);
+    int nested = in->active > 0;   /* D3: an entry of this instance is already running */
     int prev_soft = g_bx_mem_soft;
     int prev_unc = error_uncatchable_take();
     int was_dead = in->limit.dead;
-    g_bx_mem_acct = &in->mem;
+    g_bx_mem_acct = in->mem.has_limit ? &in->mem : NULL;   /* item A: unlimited = uncharged */
     g_bx_mem_soft = nested ? 0 : 1;
+    g_bx_abort_site = NULL;          /* item F: fresh abort-site tag */
     ErrorGuard guard;
     error_guard_push(&guard);
     if (setjmp(guard.jmp) != 0) {
@@ -1658,11 +1973,14 @@ int bloomx_list_push(BloomXInstance *in, BxValue list, BxValue item) {
     g_bx_mem_acct = prev_acct;
     g_bx_mem_soft = prev_soft;
     error_uncatchable_restore(prev_unc);
+    /* D9: items stored while the instance has no memory budget are uncharged. */
+    if (!in->mem.has_limit) in->mem_stored_unlimited = 1;
     return BX_OK;
 }
 
 int bloomx_map_set(BloomXInstance *in, BxValue map, BxValue key, BxValue item) {
     if (!in) return BX_ERR_ARGUMENT;
+    embed_clear_error(in);
     int st = BX_OK;
     BxScratchEntry *e = embed_lookup_container(in, map, BX_SCRATCH_MAP, &st);
     if (!e) return st;
@@ -1681,12 +1999,13 @@ int bloomx_map_set(BloomXInstance *in, BxValue map, BxValue key, BxValue item) {
     volatile const char *vks = ks;
 
     BxMemAcct *prev_acct = g_bx_mem_acct;
-    int nested = (prev_acct == &in->mem);
+    int nested = in->active > 0;   /* D3: an entry of this instance is already running */
     int prev_soft = g_bx_mem_soft;
     int prev_unc = error_uncatchable_take();
     int was_dead = in->limit.dead;
-    g_bx_mem_acct = &in->mem;
+    g_bx_mem_acct = in->mem.has_limit ? &in->mem : NULL;   /* item A: unlimited = uncharged */
     g_bx_mem_soft = nested ? 0 : 1;
+    g_bx_abort_site = NULL;          /* item F: fresh abort-site tag */
     ErrorGuard guard;
     error_guard_push(&guard);
     if (setjmp(guard.jmp) != 0) {
@@ -1745,6 +2064,8 @@ int bloomx_map_set(BloomXInstance *in, BxValue map, BxValue key, BxValue item) {
     g_bx_mem_acct = prev_acct;
     g_bx_mem_soft = prev_soft;
     error_uncatchable_restore(prev_unc);
+    /* D9: items stored while the instance has no memory budget are uncharged. */
+    if (!in->mem.has_limit) in->mem_stored_unlimited = 1;
     return BX_OK;
 }
 
@@ -1758,11 +2079,27 @@ int bloomx_set_limits(BloomXInstance *in, const BxLimits *lim) {
     if (in->active > 0 || in->started)
         return embed_fail(in, BX_ERR_ARGUMENT, "E000", 0, 0,
                           "bloomx_set_limits must be called before the first load or call");
-    /* deadline = now + time_ms * 1e6 ns must fit in uint64_t */
-    if (lim->time_ms > UINT64_MAX / 1000000ULL)
+    /* D20: deadline = now + time_ms * 1e6 ns must fit in uint64_t.  The
+       check uses the current monotonic clock, so a budget large enough to
+       wrap the deadline (near 584 years) is rejected here instead of
+       turning into an immediate deadline.  bx_limit_arm() also saturates,
+       since the clock has moved on by the time the call is armed. */
+    if (lim->time_ms > (UINT64_MAX - bx_limit_mono_ns()) / 1000000ULL)
         return embed_fail(in, BX_ERR_ARGUMENT, "E000", 0, 0,
                           "time limit is too large");
+    /* D9: values stored while the instance had no memory budget are
+       uncharged blocks; a budget cannot be applied retroactively, so refuse
+       the switch instead of silently under-counting them.  Rejected before
+       the call runs: the scratch (and its tokens) is untouched. */
+    if (lim->mem_bytes != BX_MEM_UNLIMITED && !in->mem.has_limit &&
+        in->mem_stored_unlimited)
+        return embed_fail(in, BX_ERR_ARGUMENT, "E000", 0, 0,
+                          "cannot set a memory limit after values were stored "
+                          "while the instance was unlimited (create a fresh "
+                          "instance and set the limit before bloomx_set / "
+                          "builders)");
     embed_scratch_clear(in);            /* entry call: stale tokens from here on */
+    embed_clear_error(in);              /* D11: a successful call clears the error */
     if (in->limit.has_limit) bx_limit_disarm(&in->limit);
     in->limit.time_ms = lim->time_ms;
     in->limit.has_limit = lim->time_ms != 0 ? 1 : 0;
@@ -1771,7 +2108,9 @@ int bloomx_set_limits(BloomXInstance *in, const BxLimits *lim) {
     __atomic_store_n(&in->limit.stop, 0, __ATOMIC_RELEASE);
     /* Round 4: memory budget.  0 = automatic default, BX_MEM_UNLIMITED =
        opt out, anything else is a manual byte budget.  The live counter is
-       untouched: only allowed before the first load/call, when it is 0. */
+       untouched here: set_limits is only allowed before the first load/call,
+       and storage handed over while the instance was unlimited is refused
+       above, so the counter is still 0 (D9). */
     if (lim->mem_bytes == BX_MEM_UNLIMITED) {
         in->mem.has_limit = 0;
         in->mem.limit = 0;
@@ -1782,15 +2121,75 @@ int bloomx_set_limits(BloomXInstance *in, const BxLimits *lim) {
     return BX_OK;
 }
 
+/* D2: host-configurable default timeout for proc.run() on this instance
+   (milliseconds, 0 = no default timeout).  Used when no time limit is active
+   or when it is shorter than the remaining time budget; a child that exceeds
+   it is killed with its process group and proc.run() raises a catchable
+   runtime error.  When the script's own time budget runs out first the
+   uncatchable E901 limit error is raised instead.  May be changed between
+   calls; refused while the instance is executing on this thread. */
+int bloomx_set_proc_timeout(BloomXInstance *in, uint64_t timeout_ms) {
+    if (!in) return BX_ERR_ARGUMENT;
+    if (in->active > 0)
+        return embed_fail(in, BX_ERR_ARGUMENT, "E000", 0, 0,
+                          "bloomx_set_proc_timeout cannot be called while the instance is running");
+    in->proc_timeout_ms = timeout_ms;
+    return BX_OK;
+}
+
+uint64_t bloomx_proc_timeout(const BloomXInstance *in) {
+    return in ? in->proc_timeout_ms : 0;
+}
+
+/* D1: capability mask.  Must be set before the first load/call and while the
+   instance is not running, so the mask the entered instance points at
+   (in->caps) can never change under a running script.  Unlike
+   bloomx_set_limits this does not touch the scratch table or the error
+   slate: nothing has been loaded or called yet. */
+int bloomx_set_capabilities(BloomXInstance *in, unsigned caps) {
+    if (!in) return BX_ERR_ARGUMENT;
+    if (in->active > 0 || in->started)
+        return embed_fail(in, BX_ERR_ARGUMENT, "E000", 0, 0,
+                          "bloomx_set_capabilities must be called before the first load or call");
+    if (caps & ~(unsigned)BX_CAP_ALL)
+        return embed_fail(in, BX_ERR_ARGUMENT, "E000", 0, 0,
+                          "unknown capability bit");
+    in->caps = caps;
+    return BX_OK;
+}
+
+unsigned bloomx_capabilities(const BloomXInstance *in) {
+    return in ? in->caps : 0;
+}
+
 void bloomx_after_fork(void) {
     bx_limit_after_fork();
 }
 
 /* ── Host functions: registration and failure ────────────────────────────── */
 
+/* D19: a host function name must be a BloomX identifier ([A-Za-z_][A-Za-z0-9_]*)
+   so the script can actually reference it.  Names with spaces, dots, control
+   characters or a leading digit are rejected instead of being registered
+   under a name no script can write. */
+static int embed_host_name_ok(const char *name) {
+    unsigned char c = (unsigned char)name[0];
+    if (!(isalpha(c) || c == '_')) return 0;
+    for (const char *p = name + 1; *p; p++) {
+        c = (unsigned char)*p;
+        if (!(isalnum(c) || c == '_')) return 0;
+    }
+    return 1;
+}
+
 int bloomx_register(BloomXInstance *in, const char *name, BxHostFn fn, void *userdata) {
-    if (!in || !name || !name[0] || !fn)
-        return BX_ERR_ARGUMENT;
+    if (!in) return BX_ERR_ARGUMENT;
+    if (!name || !name[0]) return embed_arg_fail(in, "function name is NULL or empty");
+    if (!embed_host_name_ok(name))
+        return embed_arg_fail(in, "function name is not a valid identifier "
+                                  "([A-Za-z_][A-Za-z0-9_]*)");
+    if (!fn) return embed_arg_fail(in, "host function pointer is NULL");
+    embed_clear_error(in);              /* D11: a successful call clears the error */
     embed_scratch_clear(in);            /* entry call: stale tokens from here on */
     BxHostFnObj *h = (BxHostFnObj *)calloc(1, sizeof *h);
     if (!h)
@@ -1822,12 +2221,20 @@ int bloomx_register(BloomXInstance *in, const char *name, BxHostFn fn, void *use
 
     env_set_local(in->env, name, fv);    /* clones → refs 2 (or drops an old one) */
     bx_hostfn_release(h);                /* the env's clone owns it now (refs 1)  */
+    /* D9: the env entry was allocated while the instance had no memory
+       budget; switching to a limited budget afterwards is refused. */
+    if (!in->mem.has_limit) in->mem_stored_unlimited = 1;
     return BX_OK;
 }
 
 int bloomx_error(BloomXInstance *in, const char *message) {
-    if (in) embed_fail(in, BX_ERR_RUNTIME, "E300", 0, 0, "%s",
-                       message ? message : "host error");
+    /* D13: a dead instance keeps its recorded limit error (E901 + original
+       message); writing an ordinary error here would replace it.  The
+       callback's own failure still reaches the script as a normal error
+       through the return value of the host function. */
+    if (in && !in->limit.dead)
+        embed_fail(in, BX_ERR_RUNTIME, "E300", 0, 0, "%s",
+                   message ? message : "host error");
     return 1;
 }
 
@@ -1851,6 +2258,20 @@ BloomXInstance *bloomx_create(const char *stdlib_dir) {
     in->mem.used = 0;
     in->mem.limit = BX_MEM_DEFAULT_BYTES;
     in->mem.has_limit = 1;
+    /* D2: proc.run() waits at most BX_PROC_DEFAULT_TIMEOUT_MS by default;
+       the host can change it with bloomx_set_proc_timeout(). */
+    in->proc_timeout_ms = BX_PROC_DEFAULT_TIMEOUT_MS;
+    /* D1: a new instance starts with no capabilities (BX_CAP_NONE); the host
+       grants what the script needs with bloomx_set_capabilities() before the
+       first load/call. */
+    in->caps = BX_CAP_NONE;
+    /* P3 S1+S2: empty call-cache hash chains (calloc zeroed them to 0). */
+    for (int i = 0; i < BX_CALL_CACHE_BUCKETS; i++) in->call_buckets[i] = -1;
+    for (int i = 0; i < BX_CALL_CACHE_MAX; i++) in->call_cache[i].next = -1;
+    /* D6: string literals and interned identifier names are owned by the
+       instance; enter/leave swap its tables in, destroy frees them. */
+    in->ctx.lits.owned  = 1;
+    in->ctx.names.owned = 1;
     in->env = env_new(NULL);
     if (!in->env) { free(in); return NULL; }
     env_mark_root(in->env);               /* lives until bloomx_destroy */
@@ -1922,4 +2343,8 @@ const char *bloomx_error_code(const BloomXInstance *in) {
 
 int bloomx_exit_code(const BloomXInstance *in) {
     return in ? in->exit_code : 0;
+}
+
+const char *bloomx_last_abort_site(const BloomXInstance *in) {
+    return in ? in->last_abort_site : NULL;
 }

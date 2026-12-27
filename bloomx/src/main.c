@@ -1,5 +1,5 @@
 /*
- * bloomx/main.c — v1.5.1.0
+ * bloomx/main.c — v1.6.2.5
  *
  *   bloomx script.bx   →  compile + run a .bx file via the VM
  *   bloomx             →  interactive REPL backed by the VM

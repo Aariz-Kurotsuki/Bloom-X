@@ -1,0 +1,10 @@
+int function main() {
+    var f64 sum = 0.0 as f64;
+    var int64 i = 0 as int64;
+    while (i < 100000000) {
+        sum = sum + (1.0 as f64) / ((i + 1) as f64);
+        i = i + 1;
+    }
+    print((sum * 1000000.0 as f64) as int64);
+    return 0;
+}

@@ -18,6 +18,44 @@
  *   bloomx_destroy(in);
  *
  * Single-threaded: one instance must not be used from two threads at once.
+ *
+ * ── READ THIS: CAPABILITIES, LIMITS AND WHAT THEY DO NOT COVER ──────────
+ * A new instance starts with NO capabilities (BX_CAP_NONE): io.* file builtins,
+ * proc.run, net.*, top-level `foreign` blocks (in the main script, in eval()
+ * and in imported files), and resonate/import of script files are denied until
+ * the host grants the matching bits with bloomx_set_capabilities(), which must
+ * be called before the first load/call.  A denied operation raises an ordinary
+ * catchable runtime error (code "E300", message "capability denied: <what>
+ * (<BX_CAP_X>)"); the instance stays usable.  Pure computation, host functions
+ * registered with bloomx_register, sys.*, str.*, num.*, list.* and map.* do
+ * not need a capability.
+ *
+ * A capability mask is a POLICY GATE inside the VM, NOT an OS sandbox.  It
+ * keeps an embedded script from calling the gated builtins unless the host
+ * allows them; it does not confine code that the host did grant or that runs
+ * with the host's rights:
+ *   - a granted host function or FFI call runs with the full rights of the
+ *     host process (a granted FFI library can do anything the host can);
+ *   - an imported .bx file is still read from whatever path the script names:
+ *     there is no import root jail yet (see docs/archive/embedding/P1_PROPOSAL_FOR_AURA.md);
+ *   - the process keeps the host user's OS rights; there is no seccomp,
+ *     namespace or user separation.
+ * Treat an embedded script as a program running with the full OS rights of
+ * the host process.  See docs/archive/embedding/EMBEDDING_DIAGNOSIS_FOR_AURA.md, D1.
+ *
+ * Time and memory limits are a cooperative resource budget for well-behaved
+ * scripts on top of that, not a security boundary:
+ *   - Blocking work is bounded and reported (D2): sys.sleep is clamped to
+ *     the remaining budget, proc.run's child (and its process group) is
+ *     killed when the budget runs out, and a slow host callback / FFI call
+ *     is reported as E901 as soon as it returns — the call no longer returns
+ *     BX_OK.  One blocking call still overruns the budget by its own
+ *     duration (it cannot be interrupted from inside).  Without a time
+ *     limit, proc.run has a host-configurable default timeout (30 s; 0 = no
+ *     timeout in the CLI).
+ *   - A memory-limit abort inside proc.run kills the child's process group,
+ *     closes the pipes and frees the capture buffers before the error
+ *     unwinds (D4, fixed).
  */
 #ifndef BLOOMX_EMBED_H
 #define BLOOMX_EMBED_H
@@ -36,7 +74,8 @@ typedef enum {
     BX_INT,      /* int64 */
     BX_FLOAT,    /* float64 */
     BX_BOOL,     /* 0 or 1 */
-    BX_STR,      /* NUL-terminated string; handled by value (copied) */
+    BX_STR,      /* NUL-terminated string; handled by value (copied);
+                    characters after the first NUL are dropped (D18)      */
     BX_HANDLE,   /* opaque 64-bit handle token; valid only in the instance
                     that created it, on whichever thread runs that instance */
     BX_LIST,     /* opaque 64-bit token for a list (v.h); see below           */
@@ -60,15 +99,17 @@ typedef enum {
  * previous scratch is stale: passing it back returns BX_ERR_ARGUMENT and
  * never reads freed memory.  A token from another instance is handled the
  * same way (BX_ERR_ARGUMENT).  An entry call that is rejected before it
- * runs (dead instance, unknown function name, wrong arity, NULL arguments)
- * does not touch the scratch, so tokens stay valid across such a failure.
- * A bloomx_call / bloomx_set that fails while converting its arguments
- * (stale token, unsupported type, memory limit) does invalidate.
+ * runs (dead instance, unknown function or variable name, unreadable script
+ * file, wrong arity, NULL arguments) does not touch the scratch, so tokens
+ * stay valid across such a failure.  A bloomx_call / bloomx_set that fails
+ * while converting its arguments (stale token, unsupported type, NULL string
+ * pointer, memory limit) does invalidate.
  *
  * Wrong-type arguments (e.g. an int where a list is expected, a map token
  * where a list is expected, or a container used as a map key) return
  * BX_ERR_TYPE.  NULL pointer arguments and out-of-range indices / missing
- * map keys return BX_ERR_ARGUMENT.
+ * map keys return BX_ERR_ARGUMENT.  A BX_STR whose v.s pointer is NULL is
+ * BX_ERR_ARGUMENT everywhere (call, set, host-function return, builders).
  */
 typedef struct {
     BxType type;
@@ -97,9 +138,12 @@ static inline BxValue bxv_bool(int on)            { BxValue b; b.type = BX_BOOL;
 static inline BxValue bxv_str(const char *s)      { BxValue b; b.type = BX_STR;   b.v.s = s;   return b; }
 static inline BxValue bxv_handle(uint64_t h)      { BxValue b; b.type = BX_HANDLE; b.v.h = h;  return b; }
 
-/* Create / destroy an instance.  stdlib_dir is the directory holding the
-   BloomX stdlib (for `resonate math` etc.); NULL uses $BLOOMX_STDLIB, else
-   none (only built-ins and explicit file paths). */
+/* Create / destroy an instance.  stdlib_dir is the PARENT directory of the
+   BloomX stdlib — the directory that CONTAINS `stdlib/` (e.g. ".../bloomx"),
+   NOT ".../stdlib" itself; the resolver tries <dir>/stdlib/<name>.bx.  NULL
+   uses $BLOOMX_STDLIB (same rule), else none (only built-ins and explicit
+   file paths).  Passing ".../stdlib" makes `resonate math` fail unless the
+   process happens to run in a directory that has stdlib/ below it (D14). */
 BloomXInstance *bloomx_create(const char *stdlib_dir);
 /* Frees the instance.  Calling it twice on the same pointer (or on NULL) is
    a safe no-op.  Destroying an instance another thread is still using is a
@@ -107,7 +151,9 @@ BloomXInstance *bloomx_create(const char *stdlib_dir);
 void            bloomx_destroy(BloomXInstance *in);
 
 /* Load a script file, or a source string.  The script runs once in the
-   instance's global scope; its functions and variables stay available. */
+   instance's global scope; its functions and variables stay available.
+   `name` is reserved and currently ignored (diagnostics carry no script
+   name, and a failed open/read reports no line or column). */
 int bloomx_load_file  (BloomXInstance *in, const char *path);
 int bloomx_load_source(BloomXInstance *in, const char *source, const char *name);
 
@@ -123,29 +169,78 @@ int bloomx_load_source(BloomXInstance *in, const char *source, const char *name)
 int bloomx_call(BloomXInstance *in, const char *name,
                 int argc, const BxValue *argv, BxValue *ret);
 
-/* Execution limits (P1 sandbox: time since round 1, memory since round 4).
-   Time:   time_ms == 0 means no time limit.  The budget applies to each
-           outermost load/call.
+/* Execution limits (time since round 1, memory since round 4).
+
+   NOT A SECURITY SANDBOX.  The limits are a cooperative resource budget for
+   well-behaved scripts: they bound resource use, they do not confine code.
+   What a script may call is decided by the capability mask (default none,
+   D1); see the note above bloomx_set_capabilities() and the top of this
+   file.  Blocking calls are bounded and reported since D2.
+
+   Time:   a time limit uses one process-wide watchdog thread, started on
+           the first limited call of the process (unlimited instances never
+           start it).  The thread is detached and lives for the rest of the
+           process; it only sleeps until the next deadline and sets stop
+           bytes, so it costs nothing between calls (D15).  A budget large
+           enough to overflow the monotonic deadline (about 584 years) is
+           refused by bloomx_set_limits with BX_ERR_ARGUMENT (D20).
+           time_ms == 0 means no time limit.  The budget applies to each
+           outermost load/call.  Operations that can block (sys.sleep,
+           proc.run, OP_READ, io.* file calls, net.* calls, host functions,
+           FFI calls) re-check the budget when they return and end the call
+           with BX_ERR_LIMIT if it ran out — the overrun is the duration of
+           that one call.  sys.sleep is clamped to the remaining budget and
+           proc.run's child is killed with its process group when the budget
+           runs out (D2).
    Memory: mem_bytes == 0 selects the automatic default (64 MiB of script
            memory per instance), BX_MEM_UNLIMITED opts out, any other value
            is a manual budget in bytes.  A fresh instance starts with the
            automatic 64 MiB limit even if bloomx_set_limits is never called.
            The budget is on live script memory held by the instance (values,
-           strings, lists, maps, closures, compile output) across all calls;
-           native/FFI memory, host memory, the VM object and JIT code buffers
-           are not counted.  An allocation that would cross it fails before
-           allocating, so the script cannot hold more than the budget.
+           strings, lists, maps, closures, compile output) across all calls.
+           Counted as of D7: the net.* socket table and its per-socket
+           buffers (receive buffer/frame, pending frames, outgoing and
+           incoming package arrays and payloads, transfer bitmaps) and the
+           net.send_file read buffer, so net.* traffic is bounded by the same
+           budget as script values.  Counted as of F3: the FFI copy-in
+           buffers made for a foreign call (string arguments over 127 bytes
+           and `in` list arguments over 128 bytes, at most one per argument,
+           charged before C runs and released when the call returns or
+           aborts).
+           NOT counted: FFI native memory — FfiFunc blocks and the FFI handle
+           table, whose growth is capped at 16384 slots (384 KiB per
+           instance; creating more live handles is an ordinary runtime error)
+           — host memory (including embed scratch, memo arrays and call-cache
+           name strings), the VM object, JIT/SJIT code buffers, profiler
+           arrays, bxcache buffers, and small transient net.* scratch buffers
+           used only during one call (frame send buffer, package/missing
+           lists).  String literals and interned names (identifiers, chunk
+           names) belong to the instance: they are charged while it is alive
+           and freed when it is destroyed (D6).  Literals interned outside an
+           embedded instance (the CLI, host-side compiles) stay alive for the
+           process lifetime.  An allocation that would cross the budget fails
+           before allocating, so a script cannot hold more counted memory
+           than the budget.  When an E901 abort fires inside JIT-compiled
+           function code, the owned string slots of the active native frames
+           are released before the error propagates, so the dead instance
+           does not strand strings in host memory (D5).
    Call bloomx_set_limits() before the first bloomx_load_source /
    bloomx_load_file / bloomx_call on the instance: compiled code for an
    unlimited-time instance has no limit checkpoints, so the call is rejected
    with BX_ERR_ARGUMENT once the instance has started.
+   A memory budget cannot be applied retroactively: if values, host-built
+   containers or host functions were stored while the instance had no memory
+   budget (BX_MEM_UNLIMITED), bloomx_set_limits refuses to switch to a
+   limited budget (BX_ERR_ARGUMENT, the instance is unchanged); use a fresh
+   instance and set the limit first (D9).
    When either limit is exceeded the uncatchable error E901 ends that call,
    returns BX_ERR_LIMIT, and marks the instance dead: every later
    bloomx_call / load on it returns BX_ERR_LIMIT until bloomx_destroy().  A
    second instance is unaffected.  Script try/catch cannot catch E901.  A
    host function that calls back into the same instance and ignores the
    BX_ERR_LIMIT it gets cannot let the dead instance continue: the outer call
-   also ends with BX_ERR_LIMIT. */
+   also ends with BX_ERR_LIMIT — also when mem_bytes == BX_MEM_UNLIMITED
+   (time-only limits), where this rule was previously broken (D3, fixed). */
 typedef struct {
     uint64_t time_ms;    /* wall-clock budget per outermost load/call; 0 = none */
     uint64_t mem_bytes;  /* 0 = 64 MiB auto, BX_MEM_UNLIMITED = none, else bytes */
@@ -155,6 +250,71 @@ typedef struct {
 #define BX_MEM_UNLIMITED ((uint64_t)-1)
 
 int bloomx_set_limits(BloomXInstance *in, const BxLimits *lim);
+
+/* Default timeout for proc.run() on this instance (D2), in milliseconds.
+   A new instance starts with BX_PROC_DEFAULT_TIMEOUT_MS (30 s) so a child
+   that never exits cannot hang an embedded call forever; pass 0 to wait for
+   the child as long as it runs (the CLI is not an embedded instance and
+   waits without a timeout).  When a time limit is active too, proc.run() is
+   bounded by the remaining budget; when the budget runs out first the child
+   is killed and the call ends with the uncatchable BX_ERR_LIMIT / E901.
+   When this timeout or the no-limit default fires first, the child's process
+   group is killed, reaped, and proc.run() raises a normal catchable runtime
+   error ("... timed out after N ms") — the instance stays usable.
+   bloomx_set_proc_timeout() may be called before the first load/call or
+   between calls; it is refused (BX_ERR_ARGUMENT) while the instance is
+   running. */
+#define BX_PROC_DEFAULT_TIMEOUT_MS 30000ULL
+int bloomx_set_proc_timeout(BloomXInstance *in, uint64_t timeout_ms);
+uint64_t bloomx_proc_timeout(const BloomXInstance *in);
+
+/* ── Capabilities (D1) ──────────────────────────────────────────────────────
+   A policy gate inside the VM, not an OS sandbox (see the top of this file).
+   A new instance starts with BX_CAP_NONE and grants nothing until the host
+   calls bloomx_set_capabilities().
+
+   BX_CAP_IO      io.read_file, io.write_file, io.exists, io.delete_file,
+                  io.append_file
+   BX_CAP_PROC    proc.run
+   BX_CAP_NET     every net.* builtin (net.tcp, net.bind, net.listen,
+                  net.accept, net.connect, net.send, net.recv, net.close,
+                  net.settimeout, net.setheartbeat, net.flush, net.send_file,
+                  net.recv_file, net.local_port, net.chunk, net.negotiate and
+                  the net.test_* builtins).  net.send_file and net.recv_file
+                  also need BX_CAP_IO because they open a caller-supplied
+                  path for reading/writing; without it they are denied with
+                  "capability denied: net.send_file (BX_CAP_IO)" (same for
+                  net.recv_file) and no file is opened.
+   BX_CAP_FFI     top-level `foreign` blocks in the main script, in eval()
+                  and in files loaded by resonate/import
+   BX_CAP_IMPORT  resonate / import of script files (including stdlib
+                  modules); the engine's own list helper preload is not gated
+
+   A denied builtin raises a catchable runtime error (BX_ERR_RUNTIME, code
+   "E300", message "capability denied: <what> (<BX_CAP_X>)"); a denied
+   `foreign` declaration fails compile/load with a message naming
+   BX_CAP_FFI.  In both cases the instance stays usable. */
+typedef enum {
+    BX_CAP_IO     = 1u << 0,
+    BX_CAP_PROC   = 1u << 1,
+    BX_CAP_NET    = 1u << 2,
+    BX_CAP_FFI    = 1u << 3,
+    BX_CAP_IMPORT = 1u << 4
+} BxCapability;
+
+#define BX_CAP_NONE 0u
+#define BX_CAP_ALL  (BX_CAP_IO | BX_CAP_PROC | BX_CAP_NET | BX_CAP_FFI | BX_CAP_IMPORT)
+
+/* Set the capability mask of an instance.  Must be called before the first
+   bloomx_load_* / bloomx_call / bloomx_eval on the instance and while it is
+   not running; afterwards, or if in is NULL or caps contains bits outside
+   BX_CAP_ALL, it returns BX_ERR_ARGUMENT and leaves the instance unchanged.
+   On success returns BX_OK (an instance created without a call to this
+   function has BX_CAP_NONE). */
+int bloomx_set_capabilities(BloomXInstance *in, unsigned caps);
+
+/* Current capability mask of the instance; 0 if in is NULL. */
+unsigned bloomx_capabilities(const BloomXInstance *in);
 
 /* Fork safety: call in a forked child before the first BloomX call when the
    host forked without libc's pthread_atfork handlers (raw syscalls, custom
@@ -235,8 +395,9 @@ int bloomx_set(BloomXInstance *in, const char *name, const BxValue *val);
  * fresh script values; a shared child stays shared in the copy.  Script
  * containers are values (a script cannot build a cycle), so a cycle in the
  * host-built graph is rejected with BX_ERR_ARGUMENT ("cyclic list/map") and
- * nothing is passed in; containers nested deeper than 1000 levels are
- * rejected the same way.  A failed call/set/host-function return does not
+ * nothing is passed in; a chain of more than 1001 containers (more than 1000
+ * nested below the root) is rejected the same way — chains of 999, 1000 and
+ * 1001 containers are accepted (D17).  A failed call/set/host-function return does not
  * kill the instance.  A host-built container is independent of the script
  * copy: the script may mutate its copy without changing the host-built
  * scratch.
@@ -277,17 +438,40 @@ int bloomx_map_key_at(BloomXInstance *in, BxValue map, int64_t index, BxValue *o
 
    The callback may call bloomx_call / bloomx_get / bloomx_set / bloomx_error
    on the same instance (re-entrant).  Registering an existing name replaces
-   it.  BloomX code never sees the C pointer, only a function value. */
+   it.  BloomX code never sees the C pointer, only a function value.
+   D19: `name` must be a valid BloomX identifier ([A-Za-z_][A-Za-z0-9_]*);
+   any other name (empty, spaces, dots, control characters, leading digit) is
+   rejected with BX_ERR_ARGUMENT and nothing is registered.  A keyword or a
+   builtin name is accepted by the identifier check but cannot be referenced
+   from a script; the host replaces such a binding only if it was a builtin
+   that would otherwise win. */
 typedef int (*BxHostFn)(BloomXInstance *in, void *userdata,
                         int argc, const BxValue *argv, BxValue *ret);
 
 int bloomx_register(BloomXInstance *in, const char *name,
                     BxHostFn fn, void *userdata);
+/* Record a catchable error for the host-function call in progress and return
+   the value the callback should return.  On a dead instance (limit already
+   hit) this is a no-op: the instance keeps its recorded E901 limit error
+   (D13). */
 int bloomx_error(BloomXInstance *in, const char *message);
 
-/* Error details of the last failed call (empty string when none).
-   line/col may be NULL. */
+/* Error details of the last failed call.  Empty ("") when none: the outermost
+   bloomx_call / load, and every successful bloomx_get / bloomx_set /
+   accessor / builder / register call, clear the previous failure's message
+   (D11); an early NULL-argument rejection with a non-NULL instance records
+   an "argument is NULL" style message instead of keeping the old one.  A
+   dead instance keeps its limit error (E901 and the original message) until
+   bloomx_destroy().  line/col may be NULL. */
 const char *bloomx_last_error(const BloomXInstance *in, int *line, int *col);
+/* Round 4, item F: opcode handler whose cleanup guard caught the most recent
+   memory-limit (E901) abort during this instance's last load/call/set, e.g.
+   "OP_STR_UPPER", "OP_IMPORT" or "OP_ADD".  Returns "" when the last recorded
+   limit failure did not go through a guarded opcode handler (for example a
+   time-limit stop, or an abort while operands were still being built) and
+   NULL for a NULL instance.  The string lives in the instance; it is cleared
+   at the start of every embed entry. */
+const char *bloomx_last_abort_site(const BloomXInstance *in);
 const char *bloomx_error_code(const BloomXInstance *in);
 /* Exit status requested by the script when the last result was BX_ERR_EXIT. */
 int         bloomx_exit_code(const BloomXInstance *in);

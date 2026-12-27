@@ -14,6 +14,7 @@
 #include "env.h"
 #include "parser.h"
 #include "error.h"
+#include "embed.h"   /* D1: BxCapability / BX_CAP_* bits */
 
 /* Compile-time switch for the direct-slot variable fast path (mirrors
    BLOOMX_JIT_FASTPATH).  Set to 0 to compile every variable access through
@@ -490,11 +491,26 @@ typedef struct BxVmCtx {
     volatile unsigned char *limit_flag; /* P1: &instance limit.stop when the
                                     instance has a time limit, else NULL; swapped
                                     into g_bx_limit_flag by enter/leave */
+    uint64_t proc_timeout_ms;    /* D2: host-configured default proc.run timeout
+                                    in ms (0 = none); swapped into
+                                    g_bx_proc_timeout_ms by enter/leave */
+    const unsigned *caps;        /* D1: &instance caps while an embedded instance
+                                    is entered; NULL = no capability gate (CLI
+                                    and host-side setup).  Swapped into
+                                    g_bx_caps by enter/leave */
     void  *prev_ctx;             /* saved g_bx_cur_ctx of an enclosing entered
                                     instance (NULL at the outermost level), so
                                     leave restores a nested cross-instance call's
                                     own context (e.g. A -> host fn -> B -> leave
                                     resumes with A entered) */
+    BxLitTable    lits;          /* D6: interned string literals of this
+                                    instance (owned = 1 for an embedded
+                                    instance; freed by bx_vm_ctx_free).
+                                    Swapped into the thread's active table by
+                                    enter/leave */
+    BxInternTable names;         /* D6: interned identifier names / chunk names
+                                    (owned = 1 for an embedded instance; freed
+                                    by bx_vm_ctx_free).  Swapped like lits */
 } BxVmCtx;
 
 /* The context of the instance currently entered on THIS thread (NULL outside

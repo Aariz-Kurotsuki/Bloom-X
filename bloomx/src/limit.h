@@ -42,9 +42,10 @@ extern BX_TLS volatile unsigned char *g_bx_limit_flag;
  * charged: the CLI pays only the block header, never a limit check.
  *
  * `used` is live script memory held by the instance: values, strings, lists,
- * maps, closures, compile output.  Not counted: native/FFI memory, host
- * memory, the VM object itself, JIT/SJIT code buffers, and the process-wide
- * intern table once an instance is gone.
+ * maps, closures, compile output, FFI copy-in buffers.  Not counted: FFI
+ * native metadata (FfiFunc blocks, handle table), host memory, the VM object
+ * itself, JIT/SJIT code buffers, and the process-wide intern table once an
+ * instance is gone.
  *
  * Crossing the budget raises the same uncatchable E901 error as the time
  * limit and kills the instance (see embed.h).
@@ -71,5 +72,16 @@ extern BX_TLS int g_bx_mem_soft;
 void bx_limit_arm(BxLimitBlock *b);
 void bx_limit_disarm(BxLimitBlock *b);
 void bx_limit_after_fork(void);
+
+/* D2: remaining time on the entered instance's budget, for clamping blocking
+   calls (sys.sleep, proc.run's timeout) to what is left.
+   Returns BX_LIMIT_NO_DEADLINE when no time limit is active on this thread
+   (unlimited instance / CLI), otherwise the nanoseconds left; 0 means the
+   deadline has been reached.  Reads the same CLOCK_MONOTONIC deadline the
+   watchdog uses, so it is valid while the call is armed (between enter and
+   leave in embed.c). */
+#define BX_LIMIT_NO_DEADLINE UINT64_MAX
+uint64_t bx_limit_remaining_ns(void);
+uint64_t bx_limit_mono_ns(void);
 
 #endif /* BX_LIMIT_H */

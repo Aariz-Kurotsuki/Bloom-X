@@ -78,6 +78,14 @@ BX_NORETURN void error_rethrow_uncatchable(void);
    entry points call this when they start a new operation. */
 void error_clear_uncatchable(void);
 extern BX_TLS jmp_buf *g_bx_try_jmps;   /* active VM try frame stack (if any) */
+/* Round 4, item F: name of the opcode cleanup guard that caught the most
+   recent memory-limit (E901) abort, e.g. "OP_STR_UPPER", or NULL when the
+   abort did not pass through a guarded opcode handler (it fired while the
+   operands were still being built, or in a path with no guard).  Set by the
+   per-opcode ErrorGuard handlers in vm.c right before error_rethrow();
+   cleared at the start of every embed entry (embed.c) and exposed to hosts
+   through bloomx_last_abort_site().  The abort-location tests assert on it. */
+extern BX_TLS const char *g_bx_abort_site;
 extern BX_TLS int     g_bx_try_depth;   /* top try depth, -1 when none */
 extern BX_TLS int     g_bx_error_print_suppress; /* >0 while a nested run has an outer try */
 extern BX_TLS char    g_bx_last_error[512];

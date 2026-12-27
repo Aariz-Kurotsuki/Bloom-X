@@ -20,7 +20,9 @@
 #include "jit_diag.h"
 #include "../value.h"
 #include "../vm.h"          /* FRAMES_MAX */
+#include "../error.h"       /* ErrorGuard, error_rethrow (J1 abort cleanup) */
 
+#include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -609,7 +611,37 @@ int jit_loop_runner_eval(JitLoopRunner *r, Env *env, int frame_count) {
     lctx.callees = (sp->graph && l->native_calls)
                        ? bx_call_graph_root_table(sp->graph) : NULL;
     lctx.captures = cap_total > 0 ? capbits : NULL;
+    /* J1 (D5 for loop frames): the loop site registers its owned NSTR frame
+       slots in lctx.cleanup.  If a memory-limit abort longjmps out of native
+       code (skipping the frame's own release sweep), walk the registered
+       slots, copy each live string pointer out of the now-dead native frame
+       first (without calling anything), release the copies, free the list,
+       and re-raise the same error.  Normal returns trim the list in the loop
+       epilogue and free it here. */
+    ErrorGuard cg;
+    error_guard_push(&cg);
+    if (setjmp(cg.jmp) != 0) {
+        for (long long i = 0; i < lctx.cleanup_count; i++) {
+            char **slot = lctx.cleanup[i];
+            lctx.cleanup[i] = slot ? (char **)(void *)*slot : NULL;
+        }
+        for (long long i = 0; i < lctx.cleanup_count; i++) {
+            char *str = (char *)(void *)lctx.cleanup[i];
+            if (str) bx_str_release(str);
+        }
+        free(lctx.cleanup);
+        lctx.cleanup = NULL;
+        lctx.cleanup_count = 0;
+        lctx.cleanup_cap = 0;
+        error_guard_pop(&cg);
+        error_rethrow();
+    }
     int rc = l->fn((void **)slots, &e, &status, &lctx);
+    error_guard_pop(&cg);
+    free(lctx.cleanup);
+    lctx.cleanup = NULL;
+    lctx.cleanup_count = 0;
+    lctx.cleanup_cap = 0;
     if (rc == 0) {
         r->last_was_jit = 1;
         (*pc_native)++;

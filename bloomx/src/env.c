@@ -32,17 +32,10 @@ static uint32_t fnv1a_hash_u32(const char *s) {
    Every env key and chunk name pointer is interned, so two pointers are equal
    iff their strings are equal.  Hot lookup paths compare keys by pointer and
    only fall back to strcmp for callers that pass a non-interned literal.
-   Interned strings live for the process lifetime (bounded by the number of
-   distinct identifier names; a few KiB in practice). */
-typedef struct {
-    char **slots;
-    int    cap;
-    int    count;
-} BxInternTable;
-
-/* Thread-local: the table only grows and never frees, exactly as before; a
-   thread now has its own copy so two threads parsing/interning at once do
-   not race on the resize.  Names still compare equal through strcmp. */
+   The active table is TLS (BxInternTable in env.h).  Outside an embedded
+   instance (the CLI) it is not owned and its strings live for the process,
+   bounded by the number of distinct names.  An embedded instance swaps its
+   own owned table in/out around each call (D6) and frees it at destroy. */
 static BX_TLS BxInternTable g_intern;
 
 static void intern_grow(void) {
@@ -77,19 +70,42 @@ const char *bx_intern(const char *s) {
     size_t len = strlen(s);
     char *r = (char *)bx_malloc(len + 1);
     memcpy(r, s, len + 1);
-    bx_immortal_add(r);          /* strings can outlive this thread's table */
+    if (!g_intern.owned)
+        bx_immortal_add(r);      /* unowned table: strings outlive it */
     g_intern.slots[idx] = r;
     g_intern.count++;
     return r;
 }
 
-/* Thread exit (tls_cleanup.c): free the hash slots; the interned strings
-   themselves stay alive (see tls_cleanup.h). */
+/* D6: move the active name table out to *dst / install *src (both leave the
+   source empty).  Used by bx_vm_ctx_enter/leave. */
+void bx_name_table_get(BxInternTable *dst) {
+    *dst = g_intern;
+    memset(&g_intern, 0, sizeof g_intern);
+}
+
+void bx_name_table_set(BxInternTable *src) {
+    g_intern = *src;
+    memset(src, 0, sizeof *src);
+}
+
+/* Free the slot array and, when owned, every interned name (bx_intern
+   allocated them with bx_malloc). */
+void bx_name_table_free(BxInternTable *t) {
+    if (!t) return;
+    if (t->owned) {
+        for (int i = 0; i < t->cap; i++)
+            if (t->slots[i]) bx_free(t->slots[i]);
+    }
+    bx_free(t->slots);
+    memset(t, 0, sizeof *t);
+}
+
+/* Thread exit (tls_cleanup.c): free the hash slots; for an unowned (CLI)
+   table the interned strings themselves stay alive, since chunks handed to
+   another thread may reference them (see tls_cleanup.h). */
 void bx_intern_thread_cleanup(void) {
-    bx_free(g_intern.slots);
-    g_intern.slots = NULL;
-    g_intern.cap   = 0;
-    g_intern.count = 0;
+    bx_name_table_free(&g_intern);
 }
 
 /* Pointer-first key equality: interned keys compare without touching memory. */
@@ -105,13 +121,35 @@ static void env_resize(Env *env, int new_capacity) {
     int *old_order = env->order;
     int old_order_count = env->order_count;
 
-    char **new_keys = (char **)bx_calloc((size_t)new_capacity, sizeof(char *));
-    BloomValue *new_values = (BloomValue *)bx_calloc((size_t)new_capacity, sizeof(BloomValue));
-    uint8_t *new_states = (uint8_t *)bx_calloc((size_t)new_capacity, sizeof(uint8_t));
+    int new_ocap = old_order_count > 0 ? old_order_count : 1;
 
-    env->keys = new_keys;
-    env->values = new_values;
-    env->states = new_states;
+    /* Round 4, item E: every allocation happens before env is touched, and a
+       memory-limit abort frees whatever was already allocated, so the old
+       table stays intact and reachable (and nothing leaks). */
+    char **volatile new_keys = NULL;
+    BloomValue *volatile new_values = NULL;
+    uint8_t *volatile new_states = NULL;
+    int *volatile new_order = NULL;
+    ErrorGuard rg;
+    error_guard_push(&rg);
+    if (setjmp(rg.jmp) != 0) {
+        error_guard_pop(&rg);
+        if (new_order) bx_free((void *)new_order);
+        if (new_states) bx_free((void *)new_states);
+        if (new_values) bx_free((void *)new_values);
+        if (new_keys) bx_free((void *)new_keys);
+        error_rethrow();
+    }
+    new_keys = (char **)bx_calloc((size_t)new_capacity, sizeof(char *));
+    new_values = (BloomValue *)bx_calloc((size_t)new_capacity, sizeof(BloomValue));
+    new_states = (uint8_t *)bx_calloc((size_t)new_capacity, sizeof(uint8_t));
+    new_order = (int *)bx_calloc((size_t)new_ocap, sizeof(int));
+    error_guard_pop(&rg);
+    /* No abortable call below: only pointer swaps and bx_free(). */
+
+    env->keys = (char **)new_keys;
+    env->values = (BloomValue *)new_values;
+    env->states = (uint8_t *)new_states;
     env->capacity = new_capacity;
     env->count = 0;
 
@@ -137,8 +175,7 @@ static void env_resize(Env *env, int new_capacity) {
     /* Rebuild the creation-order index: each ordinal's key is looked up
        again in the new table.  Ordinals themselves never change. */
     {
-        int new_ocap = old_order_count > 0 ? old_order_count : 1;
-        int *new_order = (int *)bx_calloc((size_t)new_ocap, sizeof(int));
+        int *no = (int *)new_order;   /* allocated above, no abortable call here */
         for (int k = 0; k < old_order_count; k++) {
             int oslot = old_order ? old_order[k] : -1;
             int nslot = -1;
@@ -152,9 +189,9 @@ static void env_resize(Env *env, int new_capacity) {
                 }
                 nslot = idx;
             }
-            new_order[k] = nslot;
+            no[k] = nslot;
         }
-        env->order = new_order;
+        env->order = no;
         env->order_cap = new_ocap;
         env->order_count = old_order_count;
     }
@@ -172,15 +209,33 @@ Env *env_new(Env *parent) {
     e->refs     = 1;
     e->root     = 0;
     e->parent   = parent;
-    if (parent) env_retain(parent);
-
-    e->keys = (char **)bx_calloc((size_t)e->capacity, sizeof(char *));
-    e->values = (BloomValue *)bx_calloc((size_t)e->capacity, sizeof(BloomValue));
-    e->states = (uint8_t *)bx_calloc((size_t)e->capacity, sizeof(uint8_t));
-    e->order = NULL;
+    e->keys     = NULL;
+    e->values   = NULL;
+    e->states   = NULL;
+    e->order    = NULL;
     e->order_count = 0;
     e->order_cap = 0;
     e->bloom = 0;
+    if (parent) env_retain(parent);
+
+    /* Round 4, item E: the three table allocations can raise an uncatchable
+       memory-limit longjmp; release the Env and whatever was allocated so far
+       before unwinding. */
+    ErrorGuard eg;
+    error_guard_push(&eg);
+    if (setjmp(eg.jmp) != 0) {
+        error_guard_pop(&eg);
+        bx_free(e->keys);
+        bx_free(e->values);
+        bx_free(e->states);
+        bx_free(e);
+        if (parent) env_release(parent);
+        error_rethrow();
+    }
+    e->keys = (char **)bx_calloc((size_t)e->capacity, sizeof(char *));
+    e->values = (BloomValue *)bx_calloc((size_t)e->capacity, sizeof(BloomValue));
+    e->states = (uint8_t *)bx_calloc((size_t)e->capacity, sizeof(uint8_t));
+    error_guard_pop(&eg);
     return e;
 }
 
@@ -293,7 +348,11 @@ int env_has_local_h(Env *env, const char *key, uint32_t hash) {
     return env_find_local_h(env, key, hash) >= 0;
 }
 
-static void env_set_local_impl(Env *env, const char *key, BloomValue val, int take) {
+/* Define or replace `key` with a clone of `val` (the caller keeps `val`).
+   Round 4, item E: the key is interned BEFORE the slot is marked live, so a
+   memory-limit abort inside bx_intern() leaves the table untouched instead
+   of leaving a live slot with a NULL key. */
+static void env_set_local_impl(Env *env, const char *key, BloomValue val) {
     if (!env || !key) return;
 
     int mask = env->capacity - 1;
@@ -307,20 +366,21 @@ static void env_set_local_impl(Env *env, const char *key, BloomValue val, int ta
         if (st == ENV_STATE_LIVE) {
             if (key_eq(env->keys[idx], key)) {
                 value_drop(&env->values[idx]);
-                env->values[idx] = take ? val : value_clone(val);
+                env->values[idx] = value_clone(val);
                 return;
             }
         } else if (st == ENV_STATE_DEAD) {
             if (first_dead < 0) first_dead = idx;
         } else { /* EMPTY */
             int ins = (first_dead >= 0) ? first_dead : idx;
+            const char *ik = (const char *)bx_intern(key);  /* may abort: nothing changed yet */
             env->states[ins] = ENV_STATE_LIVE;
-            env->keys[ins] = (char *)bx_intern(key);
-            env->values[ins] = take ? val : value_clone(val);
+            env->keys[ins] = (char *)ik;
+            env->values[ins] = value_clone(val);
             env->bloom |= 1ULL << (h & 63u);
             env->count++;
 
-            /* Resize at ~75% load factor */
+            /* Resize at ~75% load factor (value already reachable in env) */
             if (env->count * 4 >= env->capacity * 3) {
                 env_resize(env, env->capacity * 2);
                 /* The resize rebuilt the entries we already indexed; find
@@ -343,15 +403,83 @@ static void env_set_local_impl(Env *env, const char *key, BloomValue val, int ta
     }
 }
 
+/* Move *val into `key` (used by OP_DEFINE / OP_DEFINE_SLOT / parameter
+   bindings).  Ownership contract on a memory-limit abort: *val is VAL_NONE
+   when the abort escapes this function.  Either the value was not stored
+   yet (an abort inside bx_intern()), in which case it is released here, or
+   it was stored and *val was set to none BEFORE the next abortable call
+   (env_resize / order growth), in which case the env chain (reachable from
+   the VM) frees it.  Callers therefore never drop *val on abort. */
+static void env_set_local_take(Env *env, const char *key, BloomValue *val) {
+    if (!env || !key || !val) return;
+
+    int mask = env->capacity - 1;
+    uint32_t volatile h = fnv1a_hash_u32(key);
+    int volatile idx = (int)(h & (uint32_t)mask);
+
+    int volatile first_dead = -1;
+    while (1) {
+        uint8_t st = env->states[idx];
+
+        if (st == ENV_STATE_LIVE) {
+            if (key_eq(env->keys[idx], key)) {
+                value_drop(&env->values[idx]);
+                env->values[idx] = *val;
+                val->type = VAL_NONE;
+                return;
+            }
+        } else if (st == ENV_STATE_DEAD) {
+            if (first_dead < 0) first_dead = idx;
+        } else { /* EMPTY */
+            int ins = (first_dead >= 0) ? first_dead : idx;
+            /* bx_intern() may raise a memory-limit abort: nothing in the
+               table has changed yet, so release the value and hand an empty
+               slot back to the caller before rethrowing. */
+            const char *volatile ik = NULL;
+            {
+                ErrorGuard ig;
+                error_guard_push(&ig);
+                if (setjmp(ig.jmp) != 0) {
+                    error_guard_pop(&ig);
+                    value_drop(val);
+                    val->type = VAL_NONE;
+                    error_rethrow();
+                }
+                ik = (const char *)bx_intern(key);
+                error_guard_pop(&ig);
+            }
+            env->states[ins] = ENV_STATE_LIVE;
+            env->keys[ins] = (char *)ik;
+            env->values[ins] = *val;
+            val->type = VAL_NONE;          /* env owns it from here on */
+            env->bloom |= 1ULL << (h & 63u);
+            env->count++;
+
+            if (env->count * 4 >= env->capacity * 3) {
+                env_resize(env, env->capacity * 2);
+                ins = env_find_local(env, key);
+            }
+
+            if (env->order_count >= env->order_cap) {
+                int new_cap = env->order_cap == 0 ? 8 : env->order_cap * 2;
+                env->order = (int *)bx_realloc(env->order,
+                                               (size_t)new_cap * sizeof(int));
+                env->order_cap = new_cap;
+            }
+            env->order[env->order_count++] = ins;
+            return;
+        }
+
+        idx = (idx + 1) & mask;
+    }
+}
+
 void env_set_local(Env *env, const char *key, BloomValue val) {
-    env_set_local_impl(env, key, val, 0);
+    env_set_local_impl(env, key, val);
 }
 
 void env_set_local_move(Env *env, const char *key, BloomValue *val) {
-    if (!val) return;
-    BloomValue v = *val;
-    env_set_local_impl(env, key, v, 1);
-    val->type = VAL_NONE;
+    env_set_local_take(env, key, val);
 }
 
 int env_assign_move(Env *env, const char *key, BloomValue *val) {

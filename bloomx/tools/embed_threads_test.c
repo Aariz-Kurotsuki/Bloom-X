@@ -69,6 +69,10 @@ static void *thread_worker(void *p) {
     ThreadArg *a = (ThreadArg *)p;
     BloomXInstance *in = bloomx_create(NULL);
     if (!in) { a->st = -1; return NULL; }
+    /* D1: SRC_MOD resonates the math module. */
+    if (bloomx_set_capabilities(in, BX_CAP_IMPORT) != BX_OK) {
+        a->st = -3; bloomx_destroy(in); return NULL;
+    }
     if (bloomx_load_source(in, SRC_MOD, "threads") != BX_OK) {
         a->st = -2;
         snprintf(a->err, sizeof a->err, "%s", bloomx_last_error(in, NULL, NULL));
@@ -147,6 +151,9 @@ static int t_interleave(void) {
     BloomXInstance *B = bloomx_create(NULL);
     CHECK(A && B);
     if (!A || !B) { bloomx_destroy(A); bloomx_destroy(B); return 0; }
+    /* D1: SRC_MOD resonates the math module. */
+    CHECK(bloomx_set_capabilities(A, BX_CAP_IMPORT) == BX_OK);
+    CHECK(bloomx_set_capabilities(B, BX_CAP_IMPORT) == BX_OK);
     CHECK(bloomx_load_source(A, SRC_MOD, "A") == BX_OK);
     CHECK(bloomx_load_source(B, SRC_MOD, "B") == BX_OK);
     CHECK(bloomx_register(A, "relay", host_relay, NULL) == BX_OK);
@@ -165,6 +172,10 @@ static int t_interleave(void) {
             BxValue bad;
             int se = bloomx_call(A, "no_such_function", 0, NULL, &bad);
             if (se != BX_ERR_ARGUMENT) { ok = 0; printf("    A bad call st=%d\n", se); break; }
+            /* the failure is recorded on A (and only A) right away */
+            if (strstr(bloomx_last_error(A, NULL, NULL), "no_such_function") == NULL) {
+                ok = 0; printf("    A bad call: error text missing (iter %ld)\n", i); break;
+            }
         }
         int sb = bloomx_call(B, "work", 1, &x, &r);
         if (sb != BX_OK || r.v.i != 2000 + i / 2) { ok = 0; printf("    B iter %ld: st=%d got=%lld\n", i, sb, (long long)r.v.i); break; }
@@ -180,9 +191,11 @@ static int t_interleave(void) {
     BxValue g;
     CHECK(bloomx_get(A, "base", &g) == BX_OK && g.v.i == 1000);
     CHECK(bloomx_get(B, "base", &g) == BX_OK && g.v.i == 2000);
-    /* A's last failed call was its own bad call; B never failed. */
-    CHECK(strstr(bloomx_last_error(A, NULL, NULL), "no_such_function") != NULL);
+    /* A's failures stayed on A (checked right after each bad call above); B
+       never failed.  A successful call clears the previous failure (D11), so
+       after the loop and the successful gets both slates are empty. */
     CHECK(strcmp(bloomx_last_error(B, NULL, NULL), "") == 0);
+    CHECK(strcmp(bloomx_last_error(A, NULL, NULL), "") == 0);
 
     /* nested: A's host function calls into B (enter/leave inside enter/leave) */
     g_relay_b = B;
@@ -219,6 +232,8 @@ static int t_handoff(void) {
     BloomXInstance *in = bloomx_create(NULL);
     CHECK(in != NULL);
     if (!in) return 0;
+    /* D1: SRC_MOD resonates the math module. */
+    CHECK(bloomx_set_capabilities(in, BX_CAP_IMPORT) == BX_OK);
     CHECK(bloomx_load_source(in, SRC_MOD, "handoff") == BX_OK);
     BxValue bv = bxv_int(500), r;
     CHECK(bloomx_call(in, "setbase", 1, &bv, &r) == BX_OK);
@@ -337,6 +352,10 @@ static void *cb_conc_worker(void *p) {
     CbConcArg *a = (CbConcArg *)p;
     BloomXInstance *in = bloomx_create(NULL);
     if (!in) { a->st = -1; return NULL; }
+    /* D1: the script imports a foreign module. */
+    if (bloomx_set_capabilities(in, BX_CAP_IMPORT | BX_CAP_FFI) != BX_OK) {
+        a->st = -3; bloomx_destroy(in); return NULL;
+    }
     char src[1200];
     snprintf(src, sizeof src,
         "resonate \"%s\" as fx\n"
@@ -420,6 +439,10 @@ static void *cb_err_worker(void *p) {
     CbErrArg *a = (CbErrArg *)p;
     BloomXInstance *in = bloomx_create(NULL);
     if (!in) { a->st = -1; return NULL; }
+    /* D1: the script imports a foreign module. */
+    if (bloomx_set_capabilities(in, BX_CAP_IMPORT | BX_CAP_FFI) != BX_OK) {
+        a->st = -3; bloomx_destroy(in); return NULL;
+    }
     char src[1800];
     snprintf(src, sizeof src,
         "resonate \"%s\" as fx\n"
@@ -570,6 +593,11 @@ static void *ffi_handoff_worker(void *p) {
         "func val(p) -> any: [ <~ fx.fx_hval(p) ]\n", g_thr_ffi_mod);
     BloomXInstance *C = bloomx_create(NULL);
     if (!C) { g_ho_st = -7; snprintf(g_ho_err, sizeof g_ho_err, "create C failed"); return NULL; }
+    /* D1: C imports the same foreign module. */
+    if (bloomx_set_capabilities(C, BX_CAP_IMPORT | BX_CAP_FFI) != BX_OK) {
+        g_ho_st = -11; snprintf(g_ho_err, sizeof g_ho_err, "caps C failed");
+        bloomx_destroy(C); return NULL;
+    }
     if (bloomx_load_source(C, src, "handoff_C") != BX_OK) {
         g_ho_st = -8;
         snprintf(g_ho_err, sizeof g_ho_err, "load C: %s", bloomx_last_error(C, NULL, NULL));
@@ -605,6 +633,9 @@ static int t_handles_handoff(void) {
     BloomXInstance *B = bloomx_create(NULL);
     CHECK(A != NULL && B != NULL);
     if (!A || !B) { bloomx_destroy(A); bloomx_destroy(B); return 0; }
+    /* D1: the script imports a foreign module. */
+    CHECK(bloomx_set_capabilities(A, BX_CAP_IMPORT | BX_CAP_FFI) == BX_OK);
+    CHECK(bloomx_set_capabilities(B, BX_CAP_IMPORT | BX_CAP_FFI) == BX_OK);
     CHECK(bloomx_load_source(A, src, "ho_A") == BX_OK);
     CHECK(bloomx_load_source(B, src, "ho_B") == BX_OK);
     BxValue v = bxv_int(111), ha = bxv_none(), r;
@@ -720,6 +751,8 @@ static int t_jit_handle_handoff(void) {
     BloomXInstance *B = bloomx_create(NULL);
     CHECK(B != NULL);
     if (!B) return 0;
+    /* D1: the script imports a foreign module. */
+    CHECK(bloomx_set_capabilities(B, BX_CAP_IMPORT | BX_CAP_FFI) == BX_OK);
     CHECK(bloomx_load_source(B, src, "jh_B") == BX_OK);
     BxValue v = bxv_int(222), hb = bxv_none(), r;
     CHECK(bloomx_call(B, "mk", 1, &v, &hb) == BX_OK && hb.type == BX_HANDLE);
@@ -727,6 +760,8 @@ static int t_jit_handle_handoff(void) {
     BloomXInstance *A = bloomx_create(NULL);
     CHECK(A != NULL);
     if (!A) { bloomx_destroy(B); return 0; }
+    /* D1: the script imports a foreign module. */
+    CHECK(bloomx_set_capabilities(A, BX_CAP_IMPORT | BX_CAP_FFI) == BX_OK);
     CHECK(bloomx_load_source(A, src, "jh_A") == BX_OK);
     v = bxv_int(111);
     BxValue ha = bxv_none();

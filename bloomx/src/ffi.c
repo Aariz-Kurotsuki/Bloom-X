@@ -96,7 +96,9 @@ typedef struct FfiFunc {
 static void *ffi_callback_resolve(FfiFunc *f, int cb_type, BloomValue *fn,
                                   VM *vm, int line, int col);
 static void  ffi_callback_clear_error(void);
-static int   ffi_callback_take_error(char *buf, size_t cap);
+static int   ffi_callback_take_error(char *buf, size_t cap, int *fatal);
+/* F5: message captured by ffi_jit_call (status 3) for the JIT cold block. */
+static BX_TLS char ffi_jit_cb_err[512];
 __attribute__((used, noinline))
 void bx_ffi_callback_dispatch(void *slot_hdr, const uint64_t *gpr,
                               const double *xmm, uint64_t *out_rax,
@@ -284,18 +286,32 @@ typedef char bx_fh_live_check[(offsetof(BxFfiHandleSlot, live) == 12) ? 1 : -1];
    the entered instance's table in and the thread's own table back out. */
 BX_TLS BxFfiHandleSlot *bx_ffi_handles = NULL;   /* index 0 is never a handle */
 BX_TLS uint32_t         bx_ffi_handle_cap = 0;
+/* Next slot to try in ffi_handle_register (wraps 1..cap-1).  A pure hint:
+   a stale value only costs one wrap, never a wrong result.  Reset to 1 by
+   bx_ffi_handle_hint_reset() whenever the active table is swapped. */
+static BX_TLS uint32_t  ffi_handle_hint = 1;
+
+void bx_ffi_handle_hint_reset(void) { ffi_handle_hint = 1; }
+
+/* D7: hard per-instance cap on the handle table.  The table is host memory
+   outside the script memory budget, so its growth is bounded here: at most
+   BX_FFI_MAX_HANDLES live slots (16384 x 24 bytes = 384 KiB) per instance.
+   A script that keeps creating handles past the cap gets an ordinary runtime
+   error instead of unbounded host memory. */
+#define BX_FFI_MAX_HANDLES 16384u
 
 /* Make sure at least `extra` free slots exist without calling C.  Returns 0
-   on success, -1 on allocation failure. */
+   on success, -1 on allocation failure or when growth would pass
+   BX_FFI_MAX_HANDLES. */
 static int ffi_handle_reserve(size_t extra) {
     size_t free_slots = 0;
-    for (uint32_t i = 1; i < bx_ffi_handle_cap; i++)
+    for (uint32_t i = 1; i < bx_ffi_handle_cap && free_slots < extra; i++)
         if (!bx_ffi_handles[i].live) free_slots++;
     if (free_slots >= extra) return 0;
     size_t need = extra - free_slots;
     uint64_t newcap = bx_ffi_handle_cap ? (uint64_t)bx_ffi_handle_cap : 64u;
     while ((uint64_t)newcap - bx_ffi_handle_cap < need) newcap *= 2;
-    if (newcap > 0x7FFFFFFFu) return -1;
+    if (newcap > BX_FFI_MAX_HANDLES) return -1;
     BxFfiHandleSlot *nh = (BxFfiHandleSlot *)realloc(bx_ffi_handles,
                                                  (size_t)newcap * sizeof(*nh));
     if (!nh) return -1;
@@ -318,12 +334,21 @@ void bx_ffi_thread_cleanup(void) {
     free(bx_ffi_handles);
     bx_ffi_handles = NULL;
     bx_ffi_handle_cap = 0;
+    bx_ffi_handle_hint_reset();
 }
 
 /* Register a non-NULL C pointer.  Capacity must have been reserved with
-   ffi_handle_reserve(); returns the new token. */
+   ffi_handle_reserve(); returns the new token.  The scan starts at a
+   rotating hint (pure optimisation: token slot order is not part of the
+   contract), so creating N live handles in a row is O(N) instead of O(N^2). */
 static unsigned long long ffi_handle_register(void *ptr) {
-    for (uint32_t i = 1; i < bx_ffi_handle_cap; i++) {
+    uint32_t cap = bx_ffi_handle_cap;
+    if (cap < 2) return 0;
+    uint32_t start = ffi_handle_hint;
+    if (start < 1 || start >= cap) start = 1;
+    for (uint32_t k = 0; k < cap - 1; k++) {
+        uint32_t i = start + k;
+        if (i >= cap) i -= cap - 1;     /* wrap back into 1..cap-1 */
         BxFfiHandleSlot *s = &bx_ffi_handles[i];
         if (s->live) continue;
         s->ptr = ptr;
@@ -332,6 +357,7 @@ static unsigned long long ffi_handle_register(void *ptr) {
         s->live = 1;
         free(s->destroyed_by);
         s->destroyed_by = NULL;
+        ffi_handle_hint = (i + 1 < cap) ? i + 1 : 1;
         return ((unsigned long long)s->gen << 32) | (unsigned long long)i;
     }
     return 0;   /* unreachable when capacity was reserved */
@@ -1084,10 +1110,30 @@ static void ffi_struct_store_map(const FfiStruct *st, const unsigned char *buf,
 
 /* Only the temporaries that may live on the heap: out-string copies and
    copy-in list arrays over the stack-buffer threshold. */
+/* F3: copy-in buffers are allocated with bx_malloc so they are charged to the
+   entered instance's memory budget (and uncharged by bx_free).  The helper is
+   idempotent (each slot is NULLed after release), so it is safe to call both
+   on an explicit error path and again from an ErrorGuard unwind. */
 static void ffi_free_temps(char **copies, unsigned char **in_bufs, int argc) {
     for (int i = 0; i < argc; i++) {
-        if (copies && copies[i]) free(copies[i]);
-        if (in_bufs && in_bufs[i]) free(in_bufs[i]);
+        if (copies && copies[i]) {
+            bx_free(copies[i]);
+            copies[i] = NULL;
+        }
+        if (in_bufs && in_bufs[i]) {
+            bx_free(in_bufs[i]);
+            in_bufs[i] = NULL;
+        }
+    }
+}
+
+/* Same for ffi_jit_call's string copy-in buffers (charged via bx_malloc). */
+static void ffi_free_jit_copies(char **copies, int argc) {
+    for (int i = 0; i < argc; i++) {
+        if (copies[i]) {
+            bx_free(copies[i]);
+            copies[i] = NULL;
+        }
     }
 }
 
@@ -1174,6 +1220,7 @@ struct FfiCbRegistry {
     size_t           code_len;
     int              count;
     int              has_error;
+    int              fatal;      /* F2: error was an uncatchable limit abort   */
     char             error[512];
 };
 
@@ -1237,16 +1284,23 @@ static void ffi_callback_clear_error(void) {
     FfiCbRegistry *r = ffi_cb_current();
     if (!r) return;
     r->has_error = 0;
+    r->fatal = 0;
     r->error[0] = '\0';
 }
 
-static int ffi_callback_take_error(char *buf, size_t cap) {
+/* F2: `fatal` receives the fatal marker (the callback was aborted by an
+   uncatchable limit error rather than an ordinary script error).  The caller
+   re-raises it as uncatchable after the foreign call returns. */
+static int ffi_callback_take_error(char *buf, size_t cap, int *fatal) {
     FfiCbRegistry *r = ffi_cb_current();
+    if (fatal) *fatal = 0;
     if (!r || !r->has_error) return 0;
     if (buf && cap) {
         snprintf(buf, cap, "%s", r->error[0] ? r->error : "callback failed");
     }
+    if (fatal) *fatal = r->fatal;
     r->has_error = 0;
+    r->fatal = 0;
     r->error[0] = '\0';
     return 1;
 }
@@ -1476,7 +1530,9 @@ void bx_ffi_callback_dispatch(void *slot_hdr, const uint64_t *gpr,
     FfiCallbackSlot *sl = &r->slots[id];
     if (!sl->used) return;
     if (sl->stub != (void *)(r->code + id * FFI_CB_STUB_BYTES)) return;
-    if (r->has_error) return;   /* first error wins; return zero defaults */
+    /* First error wins; after a fatal (uncatchable limit) abort no further
+       callback runs in this foreign call: return zero defaults. */
+    if (r->has_error || r->fatal) return;
 
     BloomValue args[FFI_MAX_ARGS];
     int gi = 0, xi = 0;
@@ -1539,7 +1595,19 @@ void bx_ffi_callback_dispatch(void *slot_hdr, const uint64_t *gpr,
         error_guard_pop(&guard);
     } else {
         error_guard_pop(&guard);
-        ffi_cb_set_error(r, "%s", g_bx_last_error[0] ? g_bx_last_error : "callback raised an error");
+        /* F2: an uncatchable limit abort (E901) must not become a catchable
+           script error.  Mark the registry fatal so later callbacks in this
+           foreign call are no-ops; the foreign call site re-raises it as
+           uncatchable once C returns.  (C code already running cannot be
+           interrupted in-process.) */
+        if (error_uncatchable_take()) {
+            r->fatal = 1;
+            ffi_cb_set_error(r, "%s",
+                             g_bx_last_error[0] ? g_bx_last_error
+                                                : "callback aborted by a limit error");
+        } else {
+            ffi_cb_set_error(r, "%s", g_bx_last_error[0] ? g_bx_last_error : "callback raised an error");
+        }
         result = val_none();
     }
 
@@ -1880,10 +1948,23 @@ void ffi_invoke(VM *vm, Env *env, BloomValue *fn, BloomValue *args, int argc,
     if (f->ret_type == FFI_HANDLE) need_handles++;
     if (need_handles > 0 && ffi_handle_reserve((size_t)need_handles) != 0) {
         error_runtime(vm, line, col,
-            "foreign '%s': out of memory tracking handle", f->name);
+            "foreign '%s': cannot track handle (out of memory or the %u-handle limit)",
+            f->name, (unsigned)BX_FFI_MAX_HANDLES);
     }
 
     /* ── Marshalling (allocations here can still fail cleanly; C not called yet) */
+    /* F3: the copy-in buffers are charged to the instance budget (bx_malloc),
+       so one of them crossing the budget raises E901 partway through
+       marshalling.  This guard releases any copies already made before the
+       error unwinds (ffi_free_temps is idempotent).  It is popped before the
+       C call: a longjmp must never cross foreign C frames. */
+    ErrorGuard marshal_guard;
+    error_guard_push(&marshal_guard);
+    if (setjmp(marshal_guard.jmp) != 0) {
+        error_guard_pop(&marshal_guard);
+        ffi_free_temps(copies, in_bufs, argc);
+        error_rethrow();
+    }
     uint64_t gpr[6] = {0, 0, 0, 0, 0, 0};
     uint64_t xmm[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     uint32_t single_mask = 0;
@@ -1940,7 +2021,7 @@ void ffi_invoke(VM *vm, Env *env, BloomValue *fn, BloomValue *args, int argc,
                 if (bytes <= sizeof(small_in_list[0])) {
                     buf = small_in_list[i];
                 } else {
-                    buf = (unsigned char *)malloc(bytes);
+                    buf = (unsigned char *)bx_malloc(bytes);
                     if (!buf) {
                         ffi_free_temps(copies, in_bufs, argc);
                         error_runtime(vm, line, col,
@@ -1999,15 +2080,16 @@ void ffi_invoke(VM *vm, Env *env, BloomValue *fn, BloomValue *args, int argc,
                 gpr[gi++] = args[i].b ? 1u : 0u;
                 break;
             case FFI_STR: {
-                /* Copy-in: C gets a private malloc'd buffer, never a
-                   BloomX string pointer. */
+                /* Copy-in: C gets a private buffer, never a BloomX string
+                   pointer.  Long strings (>127 B) are charged to the
+                   instance budget (bx_malloc, F3). */
                 const char *s = args[i].s ? args[i].s : "";
                 size_t len = (size_t)bx_str_byte_len(args[i].s);
                 char *copy;
                 if (len + 1 <= sizeof(small_copy[i])) {
                     copy = small_copy[i];
                 } else {
-                    copy = (char *)malloc(len + 1);
+                    copy = (char *)bx_malloc(len + 1);
                     if (!copy) {
                         ffi_free_temps(copies, in_bufs, argc);
                         error_runtime(vm, line, col,
@@ -2029,6 +2111,7 @@ void ffi_invoke(VM *vm, Env *env, BloomValue *fn, BloomValue *args, int argc,
                 break;
         }
     }
+    error_guard_pop(&marshal_guard);
 
     FfiCallResult cres;
     memset(&cres, 0, sizeof(cres));
@@ -2057,14 +2140,36 @@ void ffi_invoke(VM *vm, Env *env, BloomValue *fn, BloomValue *args, int argc,
        result or writing back out-parameters, so no partial update leaks. */
     {
         char cberr[512];
-        if (ffi_callback_take_error(cberr, sizeof(cberr))) {
+        int cb_fatal = 0;
+        if (ffi_callback_take_error(cberr, sizeof(cberr), &cb_fatal)) {
             ffi_free_temps(copies, in_bufs, argc);
+            /* F2: callback stopped by an uncatchable limit error: re-raise it
+               as uncatchable so script try/catch cannot swallow it.  The
+               original message and code are still in g_bx_last_error*. */
+            if (cb_fatal) error_rethrow_uncatchable();
             error_runtime(vm, line, col, "%s", cberr);
         }
     }
     rax = cres.rax;
     xmm0 = cres.xmm0;
-    /* Everything below runs after C returned: no error can be raised here. */
+    /* Everything below runs after C returned, but it is NOT error-free:
+       converting a `-> str` result calls val_str / bx_str_alloc, which can
+       raise the uncatchable memory-limit error (E901). */
+
+    /* F1: steps 1-3 below can still raise — val_str()/ffi_struct_to_map()
+       allocate counted memory and can hit the memory limit (E901), and
+       out-parameter writeback can raise too.  Without this guard such a
+       longjmp skips ffi_free_temps() and leaks every long string copy
+       (copies[]) and list copy-in buffer (in_bufs[]) of this call.  Both
+       arrays are filled before the guard is pushed, so they are still valid
+       after the longjmp. */
+    ErrorGuard conv_guard;
+    error_guard_push(&conv_guard);
+    if (setjmp(conv_guard.jmp) != 0) {
+        error_guard_pop(&conv_guard);
+        ffi_free_temps(copies, in_bufs, argc);
+        error_rethrow();
+    }
 
     /* 1. Convert the result BEFORE freeing the argument copies: a C function
           declared `-> str` may return a pointer into one of its input buffers
@@ -2215,6 +2320,7 @@ void ffi_invoke(VM *vm, Env *env, BloomValue *fn, BloomValue *args, int argc,
     }
 
     ffi_free_temps(copies, in_bufs, argc);
+    error_guard_pop(&conv_guard);
     (void)any_in; (void)any_copies;
 }
 
@@ -2322,8 +2428,14 @@ int ffi_try_fast_call(VM *vm, const void *ffi_ptr, BloomValue *args, int argc,
 
     {
         char cberr[512];
-        if (ffi_callback_take_error(cberr, sizeof(cberr)))
+        int cb_fatal = 0;
+        /* F2: no callback-typed arguments pass this fast path, but C can
+           still invoke a callback registered by an earlier call; a fatal
+           (uncatchable limit) abort is re-raised as uncatchable. */
+        if (ffi_callback_take_error(cberr, sizeof(cberr), &cb_fatal)) {
+            if (cb_fatal) error_rethrow_uncatchable();
             error_runtime(vm, line, col, "%s", cberr);
+        }
     }
 
     uint64_t rax = cres.rax;
@@ -2392,6 +2504,18 @@ int ffi_jit_call(const void *ffi_ptr, const uint64_t *argbits,
     int any_copies = 0;
     int gi = 0, xi = 0;
 
+    /* F3: copy-in buffers are charged to the instance budget (bx_malloc), so
+       a copy-in that would cross the budget raises E901 here, before C runs.
+       This guard releases the copies already made on that unwind; it is
+       popped before the C call (longjmp must not cross foreign C frames). */
+    ErrorGuard ci_guard;
+    error_guard_push(&ci_guard);
+    if (setjmp(ci_guard.jmp) != 0) {
+        error_guard_pop(&ci_guard);
+        ffi_free_jit_copies(copies, (int)f->argc);
+        error_rethrow();
+    }
+
     for (int i = 0; i < f->argc; i++) {
         switch (f->arg_types[i]) {
             case FFI_INT32:
@@ -2434,12 +2558,9 @@ int ffi_jit_call(const void *ffi_ptr, const uint64_t *argbits,
                 if (len + 1 <= sizeof(small_copy[i])) {
                     copy = small_copy[i];
                 } else {
-                    copy = (char *)malloc(len + 1);
+                    copy = (char *)bx_malloc(len + 1);
                     if (!copy) {
-                        for (int k = 0; k < i; k++) {
-                            free(copies[k]);
-                            copies[k] = NULL;
-                        }
+                        ffi_free_jit_copies(copies, (int)f->argc);
                         return 1;
                     }
                     copies[i] = copy;
@@ -2454,11 +2575,14 @@ int ffi_jit_call(const void *ffi_ptr, const uint64_t *argbits,
         }
     }
 
+    error_guard_pop(&ci_guard);
+
     uint64_t rax = 0;
     double xmm0 = 0.0;
 #if defined(__x86_64__) && !defined(_WIN32)
     int *errno_cell = f->errno_cell ? f->errno_cell : &errno;
     *errno_cell = 0;
+    ffi_callback_clear_error();
     if (xi > 0) single_mask |= 0x80000000u;
     FfiCallResult jres;
     memset(&jres, 0, sizeof(jres));
@@ -2469,9 +2593,39 @@ int ffi_jit_call(const void *ffi_ptr, const uint64_t *argbits,
 #else
     (void)single_mask; (void)gpr; (void)xmm;
     if (any_copies)
-        for (int i = 0; i < f->argc; i++) free(copies[i]);
+        ffi_free_jit_copies(copies, (int)f->argc);
     return 2;
 #endif
+    /* F5: a BloomX callback invoked by C may have raised while the foreign
+       call ran.  ffi_invoke and ffi_try_fast_call re-raise it; this helper
+       has no source location of its own, so the message is stashed for the
+       JIT cold block (kind 5) and status 3 is returned. */
+    {
+        char cberr[512];
+        int cb_fatal = 0;
+        if (ffi_callback_take_error(cberr, sizeof(cberr), &cb_fatal)) {
+            if (any_copies)
+                ffi_free_jit_copies(copies, (int)f->argc);
+            /* F2: an uncatchable limit abort inside the callback unwinds out
+               of native code like any other E901 raised by a helper (the
+               native runner's guard releases owned slots); it is never
+               reported as the catchable status 3. */
+            if (cb_fatal) error_rethrow_uncatchable();
+            snprintf(ffi_jit_cb_err, sizeof(ffi_jit_cb_err), "%s", cberr);
+            return 3;
+        }
+    }
+    /* F4: converting a `-> str` result calls bx_str_alloc (counted memory),
+       which can raise the memory-limit error (E901).  The guard releases the
+       string-argument copies on that path instead of leaking them. */
+    ErrorGuard jit_guard;
+    error_guard_push(&jit_guard);
+    if (setjmp(jit_guard.jmp) != 0) {
+        error_guard_pop(&jit_guard);
+        if (any_copies)
+            ffi_free_jit_copies(copies, (int)f->argc);
+        error_rethrow();
+    }
     /* Convert before freeing the argument copies: a str return may point
        into one of the C-owned input buffers (e.g. strchr). */
     switch (f->ret_type) {
@@ -2513,9 +2667,15 @@ int ffi_jit_call(const void *ffi_ptr, const uint64_t *argbits,
             break;
     }
     if (any_copies)
-        for (int i = 0; i < f->argc; i++) free(copies[i]);
+        ffi_free_jit_copies(copies, (int)f->argc);
+    error_guard_pop(&jit_guard);
     return 0;
 }
+
+/* F5: message captured by ffi_jit_call for the JIT cold block.  Static
+   buffer valid until the next ffi_jit_call, like the other JIT FFI error
+   formatters. */
+const char *bx_jit_ffi_callback_error(void) { return ffi_jit_cb_err; }
 
 int ffi_native_signature(const void *ffi_ptr, int allow_handles, int *argc,
                          uint8_t *arg_types, uint8_t *ret_type, void **sym) {
@@ -2642,8 +2802,8 @@ unsigned long long bx_jit_ffi_handle_register(void *ptr) {
 const char *bx_jit_ffi_handle_oom_error(const char *name) {
     static BX_TLS char buf[256];
     snprintf(buf, sizeof(buf),
-             "foreign '%s': out of memory tracking handle",
-             name ? name : "?");
+             "foreign '%s': cannot track handle (out of memory or the %u-handle limit)",
+             name ? name : "?", (unsigned)BX_FFI_MAX_HANDLES);
     return buf;
 }
 

@@ -156,6 +156,16 @@ typedef struct BxNativeCtx {
        index 0).  The runner fills and type-guards it before native code
        runs; function bodies receive it in rcx, loops read it here. */
     const uint64_t *captures; /* offset 48 */
+    /* D5: owned NSTR slots live in native frames.  Generated function
+       bodies register each slot address once at entry (the first call
+       returns the frame's mark) and the epilogue copies the mark back into
+       cleanup_count on every normal return.  If a budget abort longjmps out
+       of native code, skipping the frame's own release sweep, the runner
+       walks cleanup[0..cleanup_count) and releases every still-owned
+       string.  The runner owns the array; it is zeroed per call. */
+    char ***cleanup;          /* offset 56: array of char** slot addresses  */
+    long long cleanup_count;  /* offset 64: entries currently registered    */
+    long long cleanup_cap;    /* offset 72: allocated entries in cleanup    */
 } BxNativeCtx;
 
 typedef struct JitFunc {

@@ -15,8 +15,8 @@
 #   REPS         best-of count for Gate 2 workloads (default: 5)
 #   STRESS_REPS  best-of count for the stress benchmark (default: 5)
 #   SKIP_STRESS  1 to skip the full stress benchmark scan
-#   OUT_HTML     report path (default: ../../docs/GATE2_BENCH_REPORT.html)
-#   OUT_JSON     raw results (default: ../../docs/gate2_bench_results.json)
+#   OUT_HTML     report path (default: <repo>/docs/archive/ffi/GATE2_BENCH_REPORT.html)
+#   OUT_JSON     raw results (default: <repo>/docs/archive/ffi/gate2_bench_results.json)
 set -u
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -25,8 +25,8 @@ BIN="${BLOOMX_BIN:-$ROOT/bloomx}"
 G2_N="${G2_N:-500000}"
 REPS="${REPS:-5}"
 STRESS_REPS="${STRESS_REPS:-5}"
-OUT_HTML="${OUT_HTML:-$ROOT/docs/GATE2_BENCH_REPORT.html}"
-OUT_JSON="${OUT_JSON:-$ROOT/docs/gate2_bench_results.json}"
+OUT_HTML="${OUT_HTML:-$ROOT/../docs/archive/ffi/GATE2_BENCH_REPORT.html}"
+OUT_JSON="${OUT_JSON:-$ROOT/../docs/archive/ffi/gate2_bench_results.json}"
 
 WORKLOADS="str_arg str_return_static str_return_offset str_return_null none_return errno_set errno_clean native_int3 native_float edge_i64 edge_f64"
 

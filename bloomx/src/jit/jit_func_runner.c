@@ -19,7 +19,9 @@
 #include "jit_config.h"
 #include "jit_diag.h"
 #include "../vm.h"
+#include "../error.h"
 
+#include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -280,6 +282,22 @@ static void func_runner_record_shape(JitFuncRunner *r) {
     jit_decline_record(JIT_SITE_FUNC, line, col, JIT_DECLINE_SHAPE);
 }
 
+/* Same for a specialization the native subset cannot compile: report it at
+   the function's definition position rather than 0:0. */
+static void func_runner_record_spec(JitFuncRunner *r) {
+    const ASTNode *fn = (const ASTNode *)r->fn_ast;
+    jit_decline_record(JIT_SITE_FUNC, fn ? fn->line : 0, fn ? fn->col : 0,
+                       JIT_DECLINE_SPEC);
+}
+
+/* Runtime decline of a function call: record the reason at the body's
+   definition position (the call site's line is not carried by the runner). */
+static void func_runner_record_at(JitFuncRunner *r, int reason) {
+    const ASTNode *fn = (const ASTNode *)r->fn_ast;
+    jit_decline_record(JIT_SITE_FUNC, fn ? fn->line : 0, fn ? fn->col : 0,
+                       reason);
+}
+
 /* ── Specialization lookup ─────────────────────────────────────────────────── */
 
 /* Compile one specialization.  Leaf bodies use the runner's site directly;
@@ -323,7 +341,7 @@ static FuncSpec *get_func_spec(JitFuncRunner *r, uint64_t sig, uint32_t listf,
                                Env *closure_env, Env *caller_env) {
     if (r->last_valid && spec_matches(r->last_spec, sig, listf, strf, capsig)) {
         if (!r->last_spec->func)
-            jit_decline_record(JIT_SITE_FUNC, 0, 0, JIT_DECLINE_SPEC);
+            func_runner_record_spec(r);
         return r->last_spec;                     /* NULL func = fallback */
     }
     for (int i = 0; i < r->spec_count; i++)
@@ -333,14 +351,14 @@ static FuncSpec *get_func_spec(JitFuncRunner *r, uint64_t sig, uint32_t listf,
             r->last_sig = sig;
             r->last_spec = &r->specs[i];
             if (!r->last_spec->func)
-                jit_decline_record(JIT_SITE_FUNC, 0, 0, JIT_DECLINE_SPEC);
+                func_runner_record_spec(r);
             return r->last_spec;
         }
 
     BxCallGraph *graph = NULL;
     JitFunc *f = compile_func_spec(r, params, closure_env, caller_env, &graph);
     if (f) g_func_compiled++;
-    else jit_decline_record(JIT_SITE_FUNC, 0, 0, JIT_DECLINE_SPEC);
+    else func_runner_record_spec(r);
     int slot;
     if (r->spec_count < FUNC_RUNNER_MAX_SPECS) {
         slot = r->spec_count++;
@@ -506,7 +524,7 @@ int jit_func_runner_eval(JitFuncRunner *r, int frame_count,
     g_func_entries++;
     if (!g_bx_jit_fastpath) {
         if (r->site)
-            jit_decline_record(JIT_SITE_FUNC, 0, 0, JIT_DECLINE_FASTPATH_OFF);
+            func_runner_record_at(r, JIT_DECLINE_FASTPATH_OFF);
         g_func_fallback++;
         return JIT_RUN_FALLBACK;
     }
@@ -517,7 +535,7 @@ int jit_func_runner_eval(JitFuncRunner *r, int frame_count,
     }
     if (argc != r->pcount || r->pcount < 0 || r->pcount > JIT_SIG_PARAMS) {
         if (r->site)
-            jit_decline_record(JIT_SITE_FUNC, 0, 0, JIT_DECLINE_SHAPE);
+            func_runner_record_at(r, JIT_DECLINE_SHAPE);
         g_func_fallback++;
         return JIT_RUN_FALLBACK;
     }
@@ -525,7 +543,7 @@ int jit_func_runner_eval(JitFuncRunner *r, int frame_count,
        the frame.  At the limit the VM must raise "call stack overflow" at
        this call site, so the hook declines and lets it. */
     if (frame_count < 0 || frame_count >= FRAMES_MAX) {
-        jit_decline_record(JIT_SITE_FUNC, 0, 0, JIT_DECLINE_SHAPE);
+        func_runner_record_at(r, JIT_DECLINE_SHAPE);
         g_func_fallback++;
         return JIT_RUN_FALLBACK;
     }
@@ -534,7 +552,7 @@ int jit_func_runner_eval(JitFuncRunner *r, int frame_count,
        resolve in the lookup env; a body with captures or calls needs one. */
     Env *lookup = closure_env ? closure_env : caller_env;
     if (!lookup && (r->has_calls || r->cap_count > 0)) {
-        jit_decline_record(JIT_SITE_FUNC, 0, 0, JIT_DECLINE_SHAPE);
+        func_runner_record_at(r, JIT_DECLINE_SHAPE);
         g_func_fallback++;
         return JIT_RUN_FALLBACK;
     }
@@ -548,7 +566,7 @@ int jit_func_runner_eval(JitFuncRunner *r, int frame_count,
     int bad = JIT_DECLINE_NONE;
     if (!classify_args(r->site, args, argc, params, abits,
                        &sig, &listf, &strf, &bad)) {
-        jit_decline_record(JIT_SITE_FUNC, 0, 0, bad);
+        func_runner_record_at(r, bad);
         g_func_fallback++;
         return JIT_RUN_FALLBACK;
     }
@@ -563,7 +581,7 @@ int jit_func_runner_eval(JitFuncRunner *r, int frame_count,
         if (cap_total > 0 &&
             !classify_captures(r->site, lookup, params, capbits, &capsig,
                                &bad)) {
-            jit_decline_record(JIT_SITE_FUNC, 0, 0, bad);
+            func_runner_record_at(r, bad);
             g_func_fallback++;
             return JIT_RUN_FALLBACK;
         }
@@ -583,7 +601,7 @@ int jit_func_runner_eval(JitFuncRunner *r, int frame_count,
        type-guarded against what each node was compiled for. */
     if (sp->graph) {
         if (!lookup || !bx_call_graph_valid(sp->graph, lookup)) {
-            jit_decline_record(JIT_SITE_FUNC, 0, 0, JIT_DECLINE_SHAPE);
+            func_runner_record_at(r, JIT_DECLINE_SHAPE);
             g_func_fallback++;
             return JIT_RUN_FALLBACK;
         }
@@ -591,7 +609,7 @@ int jit_func_runner_eval(JitFuncRunner *r, int frame_count,
         if (cap_total > 0) {
             memset(capbits, 0, sizeof(capbits));
             if (!bx_call_graph_fill_captures(sp->graph, capbits, &bad)) {
-                jit_decline_record(JIT_SITE_FUNC, 0, 0, bad);
+                func_runner_record_at(r, bad);
                 g_func_fallback++;
                 return JIT_RUN_FALLBACK;
             }
@@ -607,8 +625,41 @@ int jit_func_runner_eval(JitFuncRunner *r, int frame_count,
     ctx.callees = sp->graph ? bx_call_graph_root_table(sp->graph) : NULL;
     ctx.captures = cap_total > 0 ? capbits : NULL;
     /* Fast ABI: the root's own edge table goes in rdx and the capture
-       snapshot in rcx; the result bits come back in rdx. */
+       snapshot in rcx; the result bits come back in rdx.  D5: a memory
+       limit abort inside native code (or a native callee) longjmps past
+       the frames' own release sweeps, so the generated function bodies
+       register their owned NSTR slots in ctx->cleanup.  The guard walks and
+       releases every slot still registered, frees the list, and re-raises
+       the same error.  Normal returns trim the list in their epilogue. */
+    ErrorGuard cg;
+    error_guard_push(&cg);
+    if (setjmp(cg.jmp) != 0) {
+        /* longjmp restored our stack pointer, so the native frames are dead
+           and the calls below will reuse their stack memory.  Copy every
+           live slot value out of the dead frames first, without calling
+           anything, then release the copies.  (The array element holds the
+           slot address before the copy and the string pointer after it.) */
+        for (long long i = 0; i < ctx.cleanup_count; i++) {
+            char **slot = ctx.cleanup[i];
+            ctx.cleanup[i] = slot ? (char **)(void *)*slot : NULL;
+        }
+        for (long long i = 0; i < ctx.cleanup_count; i++) {
+            char *str = (char *)(void *)ctx.cleanup[i];
+            if (str) bx_str_release(str);
+        }
+        free(ctx.cleanup);
+        ctx.cleanup = NULL;
+        ctx.cleanup_count = 0;
+        ctx.cleanup_cap = 0;
+        error_guard_pop(&cg);
+        error_rethrow();
+    }
     BxNativeResult nr = f->fn(&ctx, abits, ctx.callees, ctx.captures);
+    error_guard_pop(&cg);
+    free(ctx.cleanup);
+    ctx.cleanup = NULL;
+    ctx.cleanup_count = 0;
+    ctx.cleanup_cap = 0;
     long long rc = nr.status;
     if (rc == 0) {
         if (f->ret_type == JIT_MATH_FLOAT) {
@@ -680,7 +731,7 @@ void jit_func_runner_probe(JitFuncRunner *r, Env *closure_env,
     if (!r || !args) return;
     if (!g_bx_jit_fastpath) {
         if (r->site)
-            jit_decline_record(JIT_SITE_FUNC, 0, 0, JIT_DECLINE_FASTPATH_OFF);
+            func_runner_record_at(r, JIT_DECLINE_FASTPATH_OFF);
         return;
     }
     if (r->shape_declined || !r->site) {
@@ -688,12 +739,12 @@ void jit_func_runner_probe(JitFuncRunner *r, Env *closure_env,
         return;
     }
     if (argc != r->pcount || r->pcount < 0 || r->pcount > JIT_SIG_PARAMS) {
-        jit_decline_record(JIT_SITE_FUNC, 0, 0, JIT_DECLINE_SHAPE);
+        func_runner_record_at(r, JIT_DECLINE_SHAPE);
         return;
     }
     Env *lookup = closure_env ? closure_env : caller_env;
     if (!lookup && (r->has_calls || r->cap_count > 0)) {
-        jit_decline_record(JIT_SITE_FUNC, 0, 0, JIT_DECLINE_SHAPE);
+        func_runner_record_at(r, JIT_DECLINE_SHAPE);
         return;
     }
     JitMathParam params[JIT_MAX_PARAMS];
@@ -705,7 +756,7 @@ void jit_func_runner_probe(JitFuncRunner *r, Env *closure_env,
     int bad = JIT_DECLINE_NONE;
     if (!classify_args(r->site, args, argc, params, abits,
                        &sig, &listf, &strf, &bad)) {
-        jit_decline_record(JIT_SITE_FUNC, 0, 0, bad);
+        func_runner_record_at(r, bad);
         return;
     }
     uint64_t capsig = 0;
@@ -713,7 +764,7 @@ void jit_func_runner_probe(JitFuncRunner *r, Env *closure_env,
         uint64_t capbits[JIT_MAX_CAPTURES];
         if (!classify_captures(r->site, lookup, params, capbits, &capsig,
                                &bad)) {
-            jit_decline_record(JIT_SITE_FUNC, 0, 0, bad);
+            func_runner_record_at(r, bad);
             return;
         }
     }

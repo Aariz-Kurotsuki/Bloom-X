@@ -1,0 +1,10 @@
+int function main() {
+    var string_owned s = "" + "";
+    var int i = 0;
+    while (i < 40000) {
+        s = s + "ab";
+        i = i + 1;
+    }
+    print(s.length);
+    return 0;
+}

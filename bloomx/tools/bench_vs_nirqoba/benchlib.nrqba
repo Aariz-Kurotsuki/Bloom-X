@@ -1,0 +1,5 @@
+module benchlib;
+
+public int function mix_step(int h, int i) {
+    return (h * 131 + i) % 1000000007;
+}

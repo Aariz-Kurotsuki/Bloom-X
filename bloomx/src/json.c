@@ -102,6 +102,19 @@ static int jb_putmem(JBytes *b, const char *s, size_t n, JErr *e) {
 
 /* ─── parser ───────────────────────────────────────────────────────────────── */
 
+/* R1 abort-cleanup registry: a memory-limit abort inside bx_malloc/bx_realloc
+   longjmps out of the parser.  So that it cannot abandon partial work, every
+   in-progress container, pending child value, transient owned char* and
+   in-flight string buffer lives in one of these fixed pools (inside a plain
+   malloc'd JParseCtx owned by bx_json_parse, never charged to the budget)
+   instead of a C stack local.  Each pool is used as a stack (push/pop) and
+   sized from BX_MAX_PARSE_DEPTH; on abort the guard in bx_json_parse frees
+   every entry still live.  The ctx is heap-allocated so its contents stay
+   well-defined after the longjmp. */
+#define J_VSLOT_MAX (2 * BX_MAX_PARSE_DEPTH + 8)
+#define J_PSLOT_MAX (3 * BX_MAX_PARSE_DEPTH + 16)
+#define J_BSLOT_MAX (BX_MAX_PARSE_DEPTH + 4)
+
 typedef struct {
     const char *s;
     size_t      len;
@@ -109,7 +122,66 @@ typedef struct {
     int         strict;
     JErr        err;
     void      (*warn)(const char *msg);
+    BloomValue *vslot;   int nvslot;   /* in-progress containers / pending values */
+    char      **pslot;   int npslot;   /* owned plain char* buffers               */
+    JBytes     *bslot;   int nbslot;   /* in-flight jparse_string buffers         */
 } JParser;
+
+typedef struct {
+    JParser    j;
+    BloomValue vslot[J_VSLOT_MAX];
+    char      *pslot[J_PSLOT_MAX];
+    JBytes     bslot[J_BSLOT_MAX];
+} JParseCtx;
+
+static BloomValue *j_vpush(JParser *j) {
+    if (j->nvslot >= J_VSLOT_MAX) {
+        jerr_set(&j->err, "JSON nesting too deep: max %d", BX_MAX_PARSE_DEPTH);
+        return NULL;
+    }
+    BloomValue *v = &j->vslot[j->nvslot++];
+    *v = val_none();
+    return v;
+}
+
+/* Pop the top value slot WITHOUT dropping it: callers either move the value
+   to its destination first or call value_drop() themselves. */
+static void j_vpop(JParser *j) {
+    if (j->nvslot > 0) j->nvslot--;
+}
+
+static char **j_ppush(JParser *j) {
+    if (j->npslot >= J_PSLOT_MAX) {
+        jerr_set(&j->err, "JSON nesting too deep: max %d", BX_MAX_PARSE_DEPTH);
+        return NULL;
+    }
+    char **p = &j->pslot[j->npslot++];
+    *p = NULL;
+    return p;
+}
+
+static JBytes *j_bpush(JParser *j) {
+    if (j->nbslot >= J_BSLOT_MAX) {
+        jerr_set(&j->err, "JSON nesting too deep: max %d", BX_MAX_PARSE_DEPTH);
+        return NULL;
+    }
+    JBytes *b = &j->bslot[j->nbslot++];
+    b->buf = NULL;
+    b->len = 0;
+    b->cap = 0;
+    return b;
+}
+
+/* Abort path only: release every still-live registry entry.  The entries are
+   disjoint (a pending child value is registered in its parent only until it
+   is moved into the parent's container, and value_drop/bx_free do not
+   allocate), and they live in the heap ctx, not in frames the longjmp
+   unwound. */
+static void j_registry_release(JParser *j) {
+    while (j->nvslot > 0) value_drop(&j->vslot[--j->nvslot]);
+    while (j->npslot > 0) bx_free(j->pslot[--j->npslot]);
+    while (j->nbslot > 0) bx_free(j->bslot[--j->nbslot].buf);
+}
 
 static int j_isdigit(char c) {
     return c >= '0' && c <= '9';
@@ -161,13 +233,16 @@ static void j_utf8_encode(unsigned cp, char *out, size_t *n) {
 }
 
 /* Parse a JSON string at j->pos (which must be '"').  Returns a malloc'd
-   NUL-terminated string in *out.  Fast path copies runs with no escapes. */
+   NUL-terminated string in *out.  Fast path copies runs with no escapes.
+   The in-flight buffer lives in a registry bslot, so a memory-limit abort
+   inside jb_reserve/jb_putmem is released by bx_json_parse's guard. */
 static int jparse_string(JParser *j, char **out) {
-    JBytes b = { NULL, 0, 0 };
     if (j->pos >= j->len || j->s[j->pos] != '"') {
         jerr_set(&j->err, "expected string in JSON");
         return 0;
     }
+    JBytes *b = j_bpush(j);
+    if (!b) return 0;
     j->pos++;
 
     while (j->pos < j->len) {
@@ -178,39 +253,34 @@ static int jparse_string(JParser *j, char **out) {
             run++;
         }
         if (run > 0) {
-            if (!jb_putmem(&b, j->s + j->pos, run, &j->err)) {
-                bx_free(b.buf);
-                return 0;
-            }
+            if (!jb_putmem(b, j->s + j->pos, run, &j->err))
+                goto fail;
             j->pos += run;
         }
         if (j->pos >= j->len) {
             jerr_set(&j->err, "unterminated JSON string");
-            bx_free(b.buf);
-            return 0;
+            goto fail;
         }
         char c = j->s[j->pos];
         if (c == '"') {
             j->pos++;
-            if (!jb_reserve(&b, 0, &j->err)) {
-                bx_free(b.buf);
-                return 0;
-            }
-            b.buf[b.len] = '\0';
-            *out = b.buf;
+            if (!jb_reserve(b, 0, &j->err))
+                goto fail;
+            b->buf[b->len] = '\0';
+            *out = b->buf;
+            b->buf = NULL;               /* ownership passed to the caller */
+            j->nbslot--;
             return 1;
         }
         if ((unsigned char)c < 0x20) {
             jerr_set(&j->err, "unescaped control character in JSON string");
-            bx_free(b.buf);
-            return 0;
+            goto fail;
         }
         /* backslash escape */
         j->pos++;
         if (j->pos >= j->len) {
             jerr_set(&j->err, "unterminated escape in JSON string");
-            bx_free(b.buf);
-            return 0;
+            goto fail;
         }
         char e = j->s[j->pos++];
         char chbuf[4];
@@ -228,8 +298,7 @@ static int jparse_string(JParser *j, char **out) {
                 unsigned cp = 0;
                 if (!j_hex4(j, &cp)) {
                     jerr_set(&j->err, "invalid \\u escape in JSON string");
-                    bx_free(b.buf);
-                    return 0;
+                    goto fail;
                 }
                 if (cp >= 0xD800u && cp <= 0xDBFFu) {
                     /* high surrogate — must be followed by a low surrogate */
@@ -237,30 +306,26 @@ static int jparse_string(JParser *j, char **out) {
                         j->s[j->pos + 1] != 'u') {
                         jerr_set(&j->err,
                                  "invalid surrogate pair in JSON string");
-                        bx_free(b.buf);
-                        return 0;
+                        goto fail;
                     }
                     j->pos += 2;
                     unsigned lo = 0;
                     if (!j_hex4(j, &lo) || lo < 0xDC00u || lo > 0xDFFFu) {
                         jerr_set(&j->err,
                                  "invalid surrogate pair in JSON string");
-                        bx_free(b.buf);
-                        return 0;
+                        goto fail;
                     }
                     cp = 0x10000u + ((cp - 0xD800u) << 10) + (lo - 0xDC00u);
                 } else if (cp >= 0xDC00u && cp <= 0xDFFFu) {
                     jerr_set(&j->err,
                              "invalid lone low surrogate in JSON string");
-                    bx_free(b.buf);
-                    return 0;
+                    goto fail;
                 }
                 if (cp == 0) {
                     /* BloomX strings are NUL-terminated C strings. */
                     jerr_set(&j->err,
                              "\\u0000 is not supported in BloomX JSON strings");
-                    bx_free(b.buf);
-                    return 0;
+                    goto fail;
                 }
                 j_utf8_encode(cp, chbuf, &chn);
                 break;
@@ -268,17 +333,17 @@ static int jparse_string(JParser *j, char **out) {
             default:
                 jerr_set(&j->err, "invalid escape sequence '\\%c' in JSON string",
                          e);
-                bx_free(b.buf);
-                return 0;
+                goto fail;
         }
-        if (!jb_putmem(&b, chbuf, chn, &j->err)) {
-            bx_free(b.buf);
-            return 0;
-        }
+        if (!jb_putmem(b, chbuf, chn, &j->err))
+            goto fail;
     }
 
     jerr_set(&j->err, "unterminated JSON string");
-    bx_free(b.buf);
+fail:
+    bx_free(b->buf);
+    b->buf = NULL;
+    j->nbslot--;
     return 0;
 }
 
@@ -367,72 +432,100 @@ static int jparse_number(JParser *j, BloomValue *out) {
 
 static int jparse_value(JParser *j, BloomValue *out, int depth);
 
+static int jparse_value(JParser *j, BloomValue *out, int depth);
+
 /* Store one object key in *map, handling reserved-prefix escaping and
-   duplicate keys.  Returns a malloc'd stored key, or NULL on strict error. */
+   duplicate keys.  Returns a malloc'd stored key (ownership passes to the
+   caller, which keeps it in a registry pslot until map_set_take frees it), or
+   NULL on strict error / slot exhaustion.  The in-flight copies live in
+   registry pslots so a memory-limit abort cannot abandon them. */
 static char *jstore_key(JParser *j, BloomValue *map, const char *key) {
     size_t klen = strlen(key);
     size_t esc_len = strlen(BX_JSON_ESC_PREFIX);
     size_t pre_len = strlen(BX_JSON_PREFIX);
 
-    char *base = NULL;
+    char **base = j_ppush(j);
+    if (!base) return NULL;
     if (strncmp(key, BX_JSON_PREFIX, pre_len) == 0) {
-        base = (char *)bx_malloc(esc_len + klen + 1);
-        if (!base) {
+        *base = (char *)bx_malloc(esc_len + klen + 1);
+        if (!*base) {
             jerr_set(&j->err, "out of memory while parsing JSON");
+            j->npslot--;
             return NULL;
         }
-        memcpy(base, BX_JSON_ESC_PREFIX, esc_len);
-        memcpy(base + esc_len, key, klen + 1);
+        memcpy(*base, BX_JSON_ESC_PREFIX, esc_len);
+        memcpy(*base + esc_len, key, klen + 1);
     } else {
-        base = (char *)bx_malloc(klen + 1);
-        if (!base) {
+        *base = (char *)bx_malloc(klen + 1);
+        if (!*base) {
             jerr_set(&j->err, "out of memory while parsing JSON");
+            j->npslot--;
             return NULL;
         }
-        memcpy(base, key, klen + 1);
+        memcpy(*base, key, klen + 1);
     }
 
-    if (!map_has(map, base)) return base;
+    if (!map_has(map, *base)) {
+        char *r = *base;
+        j->npslot--;
+        return r;
+    }
 
     if (j->strict) {
         jerr_set(&j->err, "duplicate key '%s' in JSON object", key);
-        bx_free(base);
+        bx_free(*base);
+        j->npslot--;
         return NULL;
     }
 
-    size_t base_len = strlen(base);
+    size_t base_len = strlen(*base);
     size_t dup_len = strlen(BX_JSON_DUP_PREFIX);
+    char **tag = j_ppush(j);
+    if (!tag) {
+        bx_free(*base);
+        j->npslot--;
+        return NULL;
+    }
     for (int n = 2; ; n++) {
         size_t need = dup_len + 24 + base_len + 1;
-        char *tag = (char *)bx_malloc(need);
-        if (!tag) {
+        *tag = (char *)bx_malloc(need);
+        if (!*tag) {
             jerr_set(&j->err, "out of memory while parsing JSON");
-            bx_free(base);
+            bx_free(*base);
+            j->npslot--;
+            j->npslot--;
             return NULL;
         }
-        snprintf(tag, need, "%s%d_%s", BX_JSON_DUP_PREFIX, n, base);
-        if (!map_has(map, tag)) {
+        snprintf(*tag, need, "%s%d_%s", BX_JSON_DUP_PREFIX, n, *base);
+        if (!map_has(map, *tag)) {
             if (j->warn) {
                 char msg[512];
                 snprintf(msg, sizeof(msg),
                          "duplicate key '%s' in object, stored separately as '%s'",
-                         key, tag);
+                         key, *tag);
                 j->warn(msg);
             }
-            bx_free(base);
-            return tag;
+            char *r = *tag;
+            bx_free(*base);
+            j->npslot--;                 /* tag */
+            j->npslot--;                 /* base */
+            return r;
         }
-        bx_free(tag);
+        bx_free(*tag);
+        *tag = NULL;
     }
 }
 
 static int jparse_object(JParser *j, BloomValue *out, int depth) {
-    BloomValue map = val_map_empty();
+    BloomValue *map = j_vpush(j);
+    if (!map) return 0;
+    *map = val_map_empty();
     j->pos++; /* '{' */
     j_skip_ws(j);
     if (j->pos < j->len && j->s[j->pos] == '}') {
         j->pos++;
-        *out = map;
+        *out = *map;
+        j_vpop(j);
         return 1;
     }
 
@@ -442,29 +535,52 @@ static int jparse_object(JParser *j, BloomValue *out, int depth) {
             jerr_set(&j->err, "expected string key in JSON object");
             goto fail;
         }
-        char *key = NULL;
-        if (!jparse_string(j, &key)) goto fail;
+        char **key = j_ppush(j);
+        if (!key) goto fail;
+        if (!jparse_string(j, key)) { j->npslot--; goto fail; }
         j_skip_ws(j);
         if (j->pos >= j->len || j->s[j->pos] != ':') {
             jerr_set(&j->err, "expected ':' after JSON object key");
-            bx_free(key);
+            bx_free(*key);
+            j->npslot--;
             goto fail;
         }
         j->pos++;
 
-        BloomValue val = val_none();
-        if (!jparse_value(j, &val, depth + 1)) {
-            bx_free(key);
+        BloomValue *val = j_vpush(j);
+        if (!val) { bx_free(*key); j->npslot--; goto fail; }
+        if (!jparse_value(j, val, depth + 1)) {
+            j_vpop(j);
+            bx_free(*key);
+            j->npslot--;
             goto fail;
         }
-        char *stored = jstore_key(j, &map, key);
+        /* stored is NULL while jstore_key runs (a registered NULL is
+           harmless); jstore_key registers its own in-flight copies. */
+        char **stored = j_ppush(j);
         if (!stored) {
-            bx_free(key);
-            value_drop(&val);
+            value_drop(val);
+            j_vpop(j);
+            bx_free(*key);
+            j->npslot--;
             goto fail;
         }
-        map_set_take(&map, stored, &val);
-        bx_free(key);
+        *stored = jstore_key(j, map, *key);
+        bx_free(*key);
+        j->npslot--;                     /* key */
+        if (!*stored) {
+            value_drop(val);
+            j_vpop(j);
+            j->npslot--;                 /* stored (NULL) */
+            goto fail;
+        }
+        /* val moves into map.  map_set_take grows the map first and only then
+           allocates the refcounted key, so an abort inside it leaves *stored
+           (registered) and val (registered) to the guard, and nothing
+           allocates after the plain key is freed. */
+        map_set_take(map, *stored, val);
+        j->npslot--;                     /* stored */
+        j_vpop(j);                       /* val, now none */
 
         j_skip_ws(j);
         if (j->pos >= j->len) {
@@ -483,43 +599,49 @@ static int jparse_object(JParser *j, BloomValue *out, int depth) {
         goto fail;
     }
 
-    *out = map;
+    *out = *map;
+    j_vpop(j);
     return 1;
 
 fail:
-    value_drop(&map);
+    value_drop(map);
+    j_vpop(j);
     return 0;
 }
 
 static int jparse_array(JParser *j, BloomValue *out, int depth) {
-    BloomValue list;
-    list.type = VAL_LIST;
-    list.list.items = NULL;
-    list.list.len = 0;
+    BloomValue *list = j_vpush(j);
+    if (!list) return 0;
+    list->type = VAL_LIST;
+    list->list.items = NULL;
+    list->list.len = 0;
     size_t len = 0, cap = 0;
     j->pos++; /* '[' */
     j_skip_ws(j);
     if (j->pos < j->len && j->s[j->pos] == ']') {
         j->pos++;
-        *out = list;
+        *out = *list;
+        j_vpop(j);
         return 1;
     }
 
     for (;;) {
-        BloomValue val = val_none();
-        if (!jparse_value(j, &val, depth + 1)) goto fail;
+        BloomValue *val = j_vpush(j);
+        if (!val) goto fail;
+        if (!jparse_value(j, val, depth + 1)) goto fail;
 
         if (len >= cap) {
             size_t nc = cap ? cap * 2 : 8;
             if (nc > BX_JSON_MAX_BYTES / sizeof(BloomValue)) {
                 jerr_set(&j->err, "JSON array too large");
-                value_drop(&val);
                 goto fail;
             }
-            bx_list_grow(&list, (int)nc);   /* refcounted buffer, slots VAL_NONE */
+            bx_list_grow(list, (int)nc);   /* refcounted buffer, slots VAL_NONE */
             cap = nc;
         }
-        list.list.items[len++] = val; /* ownership moved into items */
+        list->list.items[len++] = *val; /* ownership moved into items */
+        *val = val_none();
+        j_vpop(j);
 
         j_skip_ws(j);
         if (j->pos >= j->len) {
@@ -539,15 +661,21 @@ static int jparse_array(JParser *j, BloomValue *out, int depth) {
     }
 
     {
-        list.list.len = (int)len;
-        ((BxListHdr *)list.list.items)[-1].len = (int)len;
-        *out = list;
+        list->list.len = (int)len;
+        ((BxListHdr *)list->list.items)[-1].len = (int)len;
+        *out = *list;
     }
+    j_vpop(j);
     return 1;
 
 fail:
-    value_drop(&list);
-    (void)len;
+    if (&j->vslot[j->nvslot - 1] != list) {
+        /* a registered pending value above `list`: drop it before the list
+           (it is not one of the list's items) */
+        value_drop(&j->vslot[--j->nvslot]);
+    }
+    value_drop(list);
+    j_vpop(j);
     return 0;
 }
 
@@ -570,9 +698,14 @@ static int jparse_value(JParser *j, BloomValue *out, int depth) {
     }
 
     if (c == '"') {
-        char *s = NULL;
-        if (!jparse_string(j, &s)) return 0;
-        *out = val_str_take(s); /* copies into a refcounted string, frees s */
+        char **sp = j_ppush(j);
+        if (!sp) return 0;
+        if (!jparse_string(j, sp)) { j->npslot--; return 0; }
+        char *plain = *sp;
+        *sp = NULL;                      /* val_str_take owns it (and frees it
+                                            itself if its allocation aborts) */
+        j->npslot--;
+        *out = val_str_take(plain);
         return 1;
     }
 
@@ -624,30 +757,62 @@ int bx_json_parse(const char *text, size_t len, int strict,
         return 0;
     }
 
-    JParser j;
-    j.s = text;
-    j.len = len;
-    j.pos = 0;
-    j.strict = strict;
-    j.err.buf = err;
-    j.err.cap = err_cap;
-    j.warn = warn;
+    /* R1: the parser state and its abort-cleanup pools live in one plain
+       malloc'd ctx (not charged to the memory budget, so the pools cannot
+       abort).  On a memory-limit abort the guard releases every in-progress
+       container, pending value and buffer the registry still holds, frees the
+       ctx and rethrows. */
+    JParseCtx *cx = (JParseCtx *)calloc(1, sizeof(JParseCtx));
+    if (!cx) {
+        if (err) snprintf(err, err_cap, "out of memory while parsing JSON");
+        return 0;
+    }
+    JParser *j = &cx->j;
+    j->s = text;
+    j->len = len;
+    j->pos = 0;
+    j->strict = strict;
+    j->err.buf = err;
+    j->err.cap = err_cap;
+    j->warn = warn;
+    j->vslot = cx->vslot;
+    j->pslot = cx->pslot;
+    j->bslot = cx->bslot;
 
-    j_skip_ws(&j);
-    if (j.pos >= j.len) {
-        jerr_set(&j.err, "empty JSON input");
+    ErrorGuard pg;
+    error_guard_push(&pg);
+    if (setjmp(pg.jmp) != 0) {
+        error_guard_pop(&pg);
+        j_registry_release(j);
+        free(cx);
+        error_rethrow();
+    }
+
+    j_skip_ws(j);
+    if (j->pos >= j->len) {
+        jerr_set(&j->err, "empty JSON input");
+        error_guard_pop(&pg);
+        free(cx);
         return 0;
     }
 
     BloomValue v = val_none();
-    if (!jparse_value(&j, &v, 0)) return 0;
-
-    j_skip_ws(&j);
-    if (j.pos != j.len) {
-        jerr_set(&j.err, "trailing characters after JSON value");
-        value_drop(&v);
+    if (!jparse_value(j, &v, 0)) {
+        error_guard_pop(&pg);
+        free(cx);
         return 0;
     }
+
+    j_skip_ws(j);
+    if (j->pos != j->len) {
+        jerr_set(&j->err, "trailing characters after JSON value");
+        value_drop(&v);
+        error_guard_pop(&pg);
+        free(cx);
+        return 0;
+    }
+    error_guard_pop(&pg);
+    free(cx);
     *out = v;
     return 1;
 }
@@ -814,19 +979,32 @@ int bx_json_stringify(BloomValue value, char **out,
     e.buf = err;
     e.cap = err_cap;
 
-    JBytes o;
+    /* Round 4, item E: `o` is volatile so the cleanup below sees the buffer
+       actually allocated when a memory-limit abort fires inside jb_reserve()
+       (bx_realloc). */
+    volatile JBytes o;
     o.buf = NULL;
     o.len = 0;
     o.cap = 0;
 
-    if (!jout_value(&o, value, 0, &e) || !jb_reserve(&o, 0, &e)) {
-        bx_free(o.buf);
+    ErrorGuard sg;
+    error_guard_push(&sg);
+    if (setjmp(sg.jmp) != 0) {
+        error_guard_pop(&sg);
+        bx_free((void *)o.buf);
+        error_rethrow();
+    }
+    int ok = jout_value((JBytes *)&o, value, 0, &e) &&
+             jb_reserve((JBytes *)&o, 0, &e);
+    error_guard_pop(&sg);
+    if (!ok) {
+        bx_free((void *)o.buf);
         return 0;
     }
     if (out) {
-        *out = o.buf;
+        *out = (char *)o.buf;
     } else {
-        bx_free(o.buf);
+        bx_free((void *)o.buf);
     }
     return 1;
 }

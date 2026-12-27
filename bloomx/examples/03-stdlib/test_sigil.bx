@@ -1,212 +1,115 @@
-// test_sigil.bx — pure-BloomX SHA-256, HMAC, HKDF, ChaCha20, Poly1305 and
-// XChaCha20-Poly1305 (stdlib/sigil.bx).
-//
-// Run from the repository root:
-//   BLOOMX_STDLIB=bloomx/stdlib bloomx --no-cache bloomx/examples/03-stdlib/test_sigil.bx
-//
-// Vectors: FIPS 180-4 SHA-256 examples; RFC 4231 HMAC-SHA256 cases 1-4, 6, 7;
-// RFC 5869 HKDF-SHA256 cases 1-3; RFC 8439 §2.3.2, §2.4.2, §2.5.2, §2.8.2;
-// draft-irtf-cfrg-xchacha-03 §2.2.1 and A.1. Patterned SHA-256 inputs match
-// the independent Python-cross-checked vectors in atlas-sigil's test_sha2.c.
-// sigil.bx is an educational pure-language implementation: not constant-time,
-// not audited, not for protecting real secrets.
-
-resonate "sigil.bx"
-
-func _t_rep(n: int, v: int) -> list: [
-    letx out: /[]
-    letx i: 0
-    cycle while i <| n: [
-        list.push(out, v)
-        i = i + 1
-    ]
-    <~ out
+// sigil crypto module — standard test vectors (stdlib/sigil.bx)
+// SHA-256/HMAC/HKDF (FIPS 180-4, RFC 4231, RFC 5869), ChaCha20/Poly1305/AEAD
+// (RFC 8439) and XChaCha20-Poly1305 (draft-irtf-cfrg-xchacha).
+resonate "stdlib/sigil.bx"
+func _tb(s: str) -> list: [
+    letx b: sigil_text_bytes(s)
+    if b == none: [ <~ /[999] ]
+    <~ b
 ]
-
-func _t_seq(n: int, start: int, step: int) -> list: [
-    letx out: /[]
-    letx i: 0
-    cycle while i <| n: [
-        list.push(out, start + i * step)
-        i = i + 1
-    ]
-    <~ out
-]
-
-func _t_pattern(n: int, mul: int, add: int, mod: int) -> list: [
-    letx out: /[]
-    letx i: 0
-    cycle while i <| n: [
-        list.push(out, (i * mul + add) % mod)
-        i = i + 1
-    ]
-    <~ out
-]
-
-// ── Encoding / UTF-8 helpers ──────────────────────────────────────────────
-assert(sigil_hex(/[0, 15, 16, 255]) == "000f10ff")
-assert(sigil_hex(/[]) == "")
-assert(sigil_unhex("000f10FF") == /[0, 15, 16, 255])
-assert(sigil_unhex("") == /[])
-assert(sigil_unhex("0") == none)
-assert(sigil_unhex("gg") == none)
-assert(sigil_unhex("0g") == none)
-assert(sigil_unhex("00zz") == none)
-assert(sigil_unhex("é") == none)
-assert(sigil_text_bytes("abc") == /[97, 98, 99])
-assert(sigil_text_bytes("") == /[])
-assert(sigil_hex(sigil_text_bytes("hé€")) == "68c3a9e282ac")
-assert(sigil_hex(sigil_text_bytes("Hi There")) == "4869205468657265")
-
-// ── SHA-256 (FIPS 180-4) ──────────────────────────────────────────────────
-letx sha_sub: "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
-assert(sigil_hex(sigil_sha256(/[])) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
-assert(sigil_hex(sigil_sha256(sigil_text_bytes("abc"))) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
-assert(sigil_hex(sigil_sha256(sigil_text_bytes(sha_sub))) == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1")
-assert(sigil_hex(sigil_sha256(_t_pattern(130, 1, 0, 251))) == "8d39b60b9c767c58975b270c1d6b13c9b4507e5aee7ad496a3528e4c7f880721")
-assert(sigil_hex(sigil_sha256(_t_pattern(1000, 1, 0, 251))) == "4e4c294b331f7a2099a379bec34b9f9fc03dc46ab465d998f4d683da53487e6d")
-assert(sigil_sha256(/[256]) == /[])
-assert(sigil_sha256(/["a"]) == /[])
-
-// ── HMAC-SHA256 (RFC 4231) ────────────────────────────────────────────────
-letx hm_k1: _t_rep(20, 11)
-assert(sigil_hex(sigil_hmac_sha256(hm_k1, sigil_text_bytes("Hi There"))) == "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7")
-assert(sigil_hex(sigil_hmac_sha256(sigil_text_bytes("Jefe"), sigil_text_bytes("what do ya want for nothing?"))) == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843")
-assert(sigil_hex(sigil_hmac_sha256(_t_rep(20, 170), _t_rep(50, 221))) == "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe")
-assert(sigil_hex(sigil_hmac_sha256(_t_seq(25, 1, 1), _t_rep(50, 205))) == "82558a389a443c0ea4cc819899f2083a85f0faa3e578f8077a2e3ff46729665b")
-letx hm_k6: _t_rep(131, 170)
-assert(sigil_hex(sigil_hmac_sha256(hm_k6, sigil_text_bytes("Test Using Larger Than Block-Size Key - Hash Key First"))) == "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54")
-letx hm_long: "This is a test using a larger than block-size key and a larger than block-size data. The key needs to be hashed before being used by the HMAC algorithm."
-assert(sigil_hex(sigil_hmac_sha256(hm_k6, sigil_text_bytes(hm_long))) == "9b09ffa71b942fcb27635fbcd5b0e944bfdc63644f0713938a7f51535c3a35e2")
-assert(sigil_hmac_sha256(/[256], /[]) == /[])
-
-// ── HKDF-SHA256 (RFC 5869) ────────────────────────────────────────────────
-letx hk_salt1: _t_seq(13, 0, 1)
-letx hk_ikm1: _t_rep(22, 11)
-letx hk_info1: _t_seq(10, 240, 1)
-assert(sigil_hex(sigil_hkdf_sha256(hk_salt1, hk_ikm1, hk_info1, 42)) == "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865")
-assert(sigil_hex(sigil_hkdf_sha256(_t_seq(80, 96, 1), _t_seq(80, 0, 1), _t_seq(80, 176, 1), 82)) == "b11e398dc80327a1c8e7f78c596a49344f012eda2d4efad8a050cc4c19afa97c59045a99cac7827271cb41c65e590e09da3275600c2f09b8367793a9aca3db71cc30c58179ec3e87c14c01d5c1f3434f1d87")
-assert(sigil_hex(sigil_hkdf_sha256(/[], hk_ikm1, /[], 42)) == "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8")
-assert(sigil_hkdf_sha256(hk_salt1, hk_ikm1, hk_info1, 0) == /[])
-assert(sigil_hkdf_sha256(hk_salt1, hk_ikm1, hk_info1, 8161) == none)
-assert(sigil_hkdf_sha256(hk_salt1, hk_ikm1, hk_info1, -1) == none)
-assert(sigil_hkdf_sha256(hk_salt1, /[256], /[], 32) == none)
-
-// ── HChaCha20 / ChaCha20 (RFC 8439, draft-irtf-cfrg-xchacha) ──────────────
-letx cc_key: _t_seq(32, 0, 1)
-letx cc_nonce: sigil_unhex("000000090000004a00000000")
-assert(sigil_hex(sigil_hchacha20(cc_key, sigil_unhex("000000090000004a0000000031415927"))) == "82413b4227b27bfed30e42508a877d73a0f9e4d58a74a853c12ec41326d3ecdc")
-assert(sigil_hchacha20(cc_key, sigil_unhex("00")) == none)
-assert(sigil_hex(sigil_chacha20_block(cc_key, 1, cc_nonce)) == "10f1e7e4d13b5915500fdd1fa32071c4c7d1f4c733c068030422aa9ac3d46c4ed2826446079faa0914c2d705d98b02a2b5129cd1de164eb9cbd083e8a2503c4e")
-assert(sigil_chacha20_block(cc_key, -1, cc_nonce) == none)
-assert(sigil_chacha20_block(cc_key, 4294967296, cc_nonce) == none)
-assert(sigil_chacha20_block(cc_key, 0, sigil_unhex("0000000000")) == none)
-
-letx cc_pt: "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it."
-letx cc_ptb: sigil_text_bytes(cc_pt)
-letx cc_nc: sigil_unhex("000000000000004a00000000")
-assert(sigil_hex(sigil_chacha20_xor(cc_key, 1, cc_nc, cc_ptb)) == "6e2e359a2568f98041ba0728dd0d6981e97e7aec1d4360c20a27afccfd9fae0bf91b65c5524733ab8f593dabcd62b3571639d624e65152ab8f530c359f0861d807ca0dbf500d6a6156a38e088a22b65e52bc514d16ccf806818ce91ab77937365af90bbf74a35be6b40b8eedf2785e42874d")
-
-letx cc_b1: sigil_chacha20_block(cc_key, 1, cc_nc)
-letx cc_b2: sigil_chacha20_block(cc_key, 2, cc_nc)
-assert(sigil_chacha20_xor(cc_key, 1, cc_nc, _t_rep(100, 0)) == list.merge(cc_b1, list.slice(cc_b2, 0, 36)))
-assert(sigil_chacha20_xor(cc_key, 4294967295, cc_nc, _t_rep(64, 0)) != none)
-assert(sigil_chacha20_xor(cc_key, 4294967295, cc_nc, _t_rep(65, 0)) == none)
-assert(sigil_chacha20_xor(cc_key, 0, cc_nc, /[]) == /[])
-
-// ── Poly1305 (RFC 8439 §2.5.2) ────────────────────────────────────────────
-letx pl_key: sigil_unhex("85d6be7857556d337f4452fe42d506a80103808afb0db2fd4abff6af4149f51b")
-letx pl_msg: sigil_text_bytes("Cryptographic Forum Research Group")
-letx pl_tag: sigil_poly1305(pl_key, pl_msg)
-assert(sigil_hex(pl_tag) == "a8061dc1305136c6c22b8baf0c0127a9")
-assert(sigil_poly1305_verify(pl_key, pl_msg, pl_tag) == true)
-letx pl_bad: pl_tag
-pl_bad[0] = (pl_bad[0] + 1) % 256
-assert(sigil_poly1305_verify(pl_key, pl_msg, pl_bad) == false)
-assert(sigil_poly1305_verify(pl_key, pl_msg, list.slice(pl_tag, 0, 15)) == false)
-assert(sigil_poly1305_verify(sigil_unhex("00"), pl_msg, pl_tag) == false)
-assert(sigil_hex(sigil_poly1305(pl_key, /[])) == "0103808afb0db2fd4abff6af4149f51b")
-assert(sigil_poly1305(sigil_unhex("00"), pl_msg) == none)
-letx pl_badkey: pl_key
-pl_badkey[0] = (pl_badkey[0] + 1) % 256
-assert(sigil_poly1305_verify(pl_badkey, pl_msg, pl_tag) == false)
-
-// ── ChaCha20-Poly1305 AEAD (RFC 8439 §2.8.2) ──────────────────────────────
-letx ae_key: _t_seq(32, 128, 1)
-letx ae_nonce: sigil_unhex("070000004041424344454647")
-letx ae_aad: sigil_unhex("50515253c0c1c2c3c4c5c6c7")
-letx ae_seal: sigil_chacha20_poly1305_seal(ae_key, ae_nonce, ae_aad, cc_ptb)
-assert(type(ae_seal) == "map")
-assert(sigil_hex(ae_seal["ciphertext"]) == "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b6116")
-assert(sigil_hex(ae_seal["tag"]) == "1ae10b594f09e26a7e902ecbd0600691")
-assert(sigil_chacha20_poly1305_open(ae_key, ae_nonce, ae_aad, ae_seal["ciphertext"], ae_seal["tag"]) == cc_ptb)
-
-letx ae_badtag: ae_seal["tag"]
-ae_badtag[15] = (ae_badtag[15] + 1) % 256
-assert(sigil_chacha20_poly1305_open(ae_key, ae_nonce, ae_aad, ae_seal["ciphertext"], ae_badtag) == none)
-letx ae_badct: ae_seal["ciphertext"]
-ae_badct[5] = (ae_badct[5] + 1) % 256
-assert(sigil_chacha20_poly1305_open(ae_key, ae_nonce, ae_aad, ae_badct, ae_seal["tag"]) == none)
-letx ae_badaad: ae_aad
-ae_badaad[0] = (ae_badaad[0] + 1) % 256
-assert(sigil_chacha20_poly1305_open(ae_key, ae_nonce, ae_badaad, ae_seal["ciphertext"], ae_seal["tag"]) == none)
-letx ae_badnonce: ae_nonce
-ae_badnonce[11] = (ae_badnonce[11] + 1) % 256
-assert(sigil_chacha20_poly1305_open(ae_key, ae_badnonce, ae_aad, ae_seal["ciphertext"], ae_seal["tag"]) == none)
-letx ae_badkey: ae_key
-ae_badkey[0] = (ae_badkey[0] + 1) % 256
-assert(sigil_chacha20_poly1305_open(ae_badkey, ae_nonce, ae_aad, ae_seal["ciphertext"], ae_seal["tag"]) == none)
-assert(sigil_chacha20_poly1305_open(ae_key, ae_nonce, ae_aad, list.slice(ae_seal["ciphertext"], 0, 113), ae_seal["tag"]) == none)
-assert(sigil_chacha20_poly1305_open(ae_key, ae_nonce, ae_aad, ae_seal["ciphertext"], list.slice(ae_seal["tag"], 0, 15)) == none)
-assert(sigil_chacha20_poly1305_seal(sigil_unhex("00"), ae_nonce, ae_aad, cc_ptb) == none)
-assert(sigil_chacha20_poly1305_seal(ae_key, list.slice(ae_nonce, 0, 11), ae_aad, cc_ptb) == none)
-assert(sigil_chacha20_poly1305_seal(ae_key, ae_nonce, /[256], cc_ptb) == none)
-assert(sigil_chacha20_poly1305_seal(ae_key, ae_nonce, ae_aad, /[-1]) == none)
-
-// ── XChaCha20-Poly1305 (draft A.1) ────────────────────────────────────────
-letx xc_nonce: sigil_unhex("404142434445464748494a4b4c4d4e4f5051525354555657")
-letx xc_seal: sigil_xchacha20_poly1305_seal(ae_key, xc_nonce, ae_aad, cc_ptb)
-assert(type(xc_seal) == "map")
-assert(sigil_hex(xc_seal["ciphertext"]) == "bd6d179d3e83d43b9576579493c0e939572a1700252bfaccbed2902c21396cbb731c7f1b0b4aa6440bf3a82f4eda7e39ae64c6708c54c216cb96b72e1213b4522f8c9ba40db5d945b11b69b982c1bb9e3f3fac2bc369488f76b2383565d3fff921f9664c97637da9768812f615c68b13b52e")
-assert(sigil_hex(xc_seal["tag"]) == "c0875924c1c7987947deafd8780acf49")
-assert(sigil_xchacha20_poly1305_open(ae_key, xc_nonce, ae_aad, xc_seal["ciphertext"], xc_seal["tag"]) == cc_ptb)
-
-letx xc_badtag: xc_seal["tag"]
-xc_badtag[3] = (xc_badtag[3] + 16) % 256
-assert(sigil_xchacha20_poly1305_open(ae_key, xc_nonce, ae_aad, xc_seal["ciphertext"], xc_badtag) == none)
-letx xc_badct: xc_seal["ciphertext"]
-xc_badct[0] = (xc_badct[0] + 1) % 256
-assert(sigil_xchacha20_poly1305_open(ae_key, xc_nonce, ae_aad, xc_badct, xc_seal["tag"]) == none)
-letx xc_badaad: ae_aad
-xc_badaad[3] = (xc_badaad[3] + 1) % 256
-assert(sigil_xchacha20_poly1305_open(ae_key, xc_nonce, xc_badaad, xc_seal["ciphertext"], xc_seal["tag"]) == none)
-letx xc_badkey: ae_key
-xc_badkey[31] = (xc_badkey[31] + 1) % 256
-assert(sigil_xchacha20_poly1305_open(xc_badkey, xc_nonce, ae_aad, xc_seal["ciphertext"], xc_seal["tag"]) == none)
-letx xc_badnonce: xc_nonce
-xc_badnonce[23] = (xc_badnonce[23] + 1) % 256
-assert(sigil_xchacha20_poly1305_open(ae_key, xc_badnonce, ae_aad, xc_seal["ciphertext"], xc_seal["tag"]) == none)
-assert(sigil_xchacha20_poly1305_open(ae_key, xc_nonce, ae_aad, list.slice(xc_seal["ciphertext"], 0, 113), xc_seal["tag"]) == none)
-letx xc_longer: xc_seal["ciphertext"]
-list.push(xc_longer, 0)
-assert(sigil_xchacha20_poly1305_open(ae_key, xc_nonce, ae_aad, xc_longer, xc_seal["tag"]) == none)
-assert(sigil_xchacha20_poly1305_open(ae_key, xc_nonce, ae_aad, xc_seal["ciphertext"], list.slice(xc_seal["tag"], 0, 15)) == none)
-assert(sigil_xchacha20_poly1305_seal(ae_key, list.slice(xc_nonce, 0, 23), ae_aad, cc_ptb) == none)
-assert(sigil_xchacha20_poly1305_open(ae_key, list.slice(xc_nonce, 0, 23), ae_aad, xc_seal["ciphertext"], xc_seal["tag"]) == none)
-assert(sigil_xchacha20_poly1305_open(sigil_unhex("00"), xc_nonce, ae_aad, xc_seal["ciphertext"], xc_seal["tag"]) == none)
-
-// ── Round-trips: empty, 1, 64, 65 and 1000 bytes with AAD ────────────────
-letx rt_key: _t_pattern(32, 13, 5, 256)
-letx rt_nonce: _t_pattern(24, 7, 1, 256)
-letx rt_aad: _t_pattern(37, 3, 0, 256)
-cycle each rt_n in /[0, 1, 64, 65, 1000]: [
-    letx rt_pt: _t_pattern(rt_n, 29, 11, 256)
-    letx rt_sealed: sigil_xchacha20_poly1305_seal(rt_key, rt_nonce, rt_aad, rt_pt)
-    assert(type(rt_sealed) == "map")
-    assert(list.len(rt_sealed["ciphertext"]) == rt_n)
-    assert(list.len(rt_sealed["tag"]) == 16)
-    letx rt_open: sigil_xchacha20_poly1305_open(rt_key, rt_nonce, rt_aad, rt_sealed["ciphertext"], rt_sealed["tag"])
-    assert(rt_open == rt_pt)
-]
-
-write("sigil tests: all passed")
+letx _empty: sigil_chacha20_poly1305_open(sigil_unhex("0000000000000000000000000000000000000000000000000000000000000000"), sigil_unhex("000000000000000000000000"), /[], sigil_unhex("0000000000"), sigil_unhex("00000000000000000000000000000000"))
+assert(_empty == none)
+assert(sigil_hex(sigil_sha256(sigil_unhex(""))) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+assert(sigil_hex(sigil_sha256(sigil_unhex("616263"))) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+assert(sigil_hex(sigil_sha256(sigil_unhex("61616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161"))) == "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318")
+assert(sigil_hex(sigil_sha256(sigil_unhex("6161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161"))) == "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a")
+assert(sigil_hex(sigil_sha256(sigil_unhex("616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161"))) == "7d3e74a05d7db15bce4ad9ec0658ea98e3f06eeecf16b4c6fff2da457ddc2f34")
+assert(sigil_hex(sigil_sha256(sigil_unhex("61616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161"))) == "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb")
+assert(sigil_hex(sigil_sha256(sigil_unhex("6161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161"))) == "635361c48bb9eab14198e76ea8ab7f1a41685d6ad62aa9146d301d4f17eb0ae0")
+assert(sigil_hex(sigil_sha256(sigil_unhex("6161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161"))) == "31eba51c313a5c08226adf18d4a359cfdfd8d2e816b13f4af952f7ea6584dcfb")
+assert(sigil_hex(sigil_sha256(sigil_unhex("616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161"))) == "2f3d335432c70b580af0e8e1b3674a7c020d683aa5f73aaaedfdc55af904c21c")
+assert(sigil_hex(sigil_sha256(sigil_unhex("61616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161"))) == "41edece42d63e8d9bf515a9ba6932e1c20cbc9f5a5d134645adb5db1b9737ea3")
+assert(sigil_hex(sigil_sha256(sigil_unhex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff"))) == "40aff2e9d2d8922e47afd4648e6967497158785fbd1da870e7110266bf944880")
+assert(sigil_hex(sigil_sha256(sigil_unhex("616263"))) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+assert(sigil_hex(sigil_hmac_sha256(sigil_unhex("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b"), sigil_unhex("4869205468657265"))) == "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7")
+assert(sigil_hex(sigil_hmac_sha256(sigil_unhex("4a656665"), sigil_unhex("7768617420646f2079612077616e7420666f72206e6f7468696e673f"))) == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843")
+assert(sigil_hex(sigil_hmac_sha256(sigil_unhex("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), sigil_unhex("dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"))) == "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe")
+assert(sigil_hex(sigil_hmac_sha256(sigil_unhex("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), sigil_unhex("54657374205573696e67204c6172676572205468616e20426c6f636b2d53697a65204b6579202d2048617368204b6579204669727374"))) == "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54")
+assert(sigil_hex(sigil_hmac_sha256(sigil_unhex("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), sigil_unhex("5468697320697320612074657374207573696e672061206c6172676572207468616e20626c6f636b2d73697a65206b657920616e642061206c6172676572207468616e20626c6f636b2d73697a6520646174612e20546865206b6579206e6565647320746f20626520686173686564206265666f7265206265696e6720757365642062792074686520484d414320616c676f726974686d2e"))) == "9b09ffa71b942fcb27635fbcd5b0e944bfdc63644f0713938a7f51535c3a35e2")
+assert(sigil_hex(sigil_hmac_sha256(/[], /[])) == "b613679a0814d9ec772f95d778c35fc5ff1697c493715653c6c712144292c5ad")
+assert(sigil_hex(sigil_hkdf_sha256(sigil_unhex("000102030405060708090a0b0c"), sigil_unhex("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b"), sigil_unhex("f0f1f2f3f4f5f6f7f8f9"), 42)) == "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865")
+assert(sigil_hex(sigil_hkdf_sha256(/[], sigil_unhex("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b"), /[], 42)) == "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8")
+assert(sigil_hex(sigil_hkdf_sha256(/[], sigil_unhex("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b"), /[], 0)) == "")
+assert(sigil_hex(sigil_hkdf_sha256(sigil_unhex("000102030405060708090a0b0c"), sigil_unhex("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b"), sigil_unhex("f0f1f2f3f4f5f6f7f8f9"), 82)) == "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865b4b0a85a993b89b9b65683d60f0106d28fff039d0b6f3408900c0f2a9d4463de83622056be50a881")
+assert(sigil_hkdf_sha256(/[], sigil_unhex("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b"), /[], 8161) == none)
+assert(sigil_hkdf_sha256(/[], sigil_unhex("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b"), /[], -1) == none)
+assert(sigil_hex(sigil_chacha20_block(sigil_unhex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"), 1, sigil_unhex("000000090000004a00000000"))) == "10f1e7e4d13b5915500fdd1fa32071c4c7d1f4c733c068030422aa9ac3d46c4ed2826446079faa0914c2d705d98b02a2b5129cd1de164eb9cbd083e8a2503c4e")
+assert(sigil_hex(sigil_chacha20_block(sigil_unhex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"), 0, sigil_unhex("000000000000000000000000"))) == "39fd2b7dd9c5196a8dbd0377b8dc4a498a35d86fbcde6accb2cc7d4cd8ea24922b23cce7a26023ab3f0eef693ac87f64258235eab1f7a32dc22762a0485b410c")
+assert(sigil_hex(sigil_chacha20_block(sigil_unhex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"), 4294967295, sigil_unhex("000000000000000000000000"))) == "1ce0deb8925fccea2d5587e850054559edcbbeb1a6c8e1c02c1e89abba08b01cad6048fe5ab5242ed6befbef6b4040fcb666a5f3858d942a912c4e8800301a42")
+assert(sigil_hex(sigil_hchacha20(sigil_unhex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"), sigil_unhex("000102030405060708090a0b0c0d0e0f"))) == "51e3ff45a895675c4b33b46c64f4a9ace110d34df6a2ceab486372bacbd3eff6")
+assert(sigil_hex(sigil_chacha20_xor(sigil_unhex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"), 1, sigil_unhex("000000000000004a00000000"), sigil_unhex("4c616469657320616e642047656e746c656d656e206f662074686520636c617373206f66202739393a204966204920636f756c64206f6666657220796f75206f6e6c79206f6e652074697020666f7220746865206675747572652c2073756e73637265656e20776f756c642062652069742e"))) == "6e2e359a2568f98041ba0728dd0d6981e97e7aec1d4360c20a27afccfd9fae0bf91b65c5524733ab8f593dabcd62b3571639d624e65152ab8f530c359f0861d807ca0dbf500d6a6156a38e088a22b65e52bc514d16ccf806818ce91ab77937365af90bbf74a35be6b40b8eedf2785e42874d")
+assert(sigil_hex(sigil_chacha20_xor(sigil_unhex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"), 7, sigil_unhex("0102030405060708090a0b0c"), sigil_unhex(""))) == "")
+assert(sigil_hex(sigil_chacha20_xor(sigil_unhex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"), 7, sigil_unhex("0102030405060708090a0b0c"), sigil_unhex("03"))) == "8b")
+assert(sigil_hex(sigil_chacha20_xor(sigil_unhex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"), 7, sigil_unhex("0102030405060708090a0b0c"), sigil_unhex("030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c535a61686f767d848b9299a0a7aeb5"))) == "8b8d5d6b7a0463294a7426707cd91024bb2879c0970fac300e1735f5b04b9c4313fbaf9386008fe193885037d6f959249f562e01952aa1c2189be558be8edf")
+assert(sigil_hex(sigil_chacha20_xor(sigil_unhex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"), 7, sigil_unhex("0102030405060708090a0b0c"), sigil_unhex("030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c535a61686f767d848b9299a0a7aeb5bc"))) == "8b8d5d6b7a0463294a7426707cd91024bb2879c0970fac300e1735f5b04b9c4313fbaf9386008fe193885037d6f959249f562e01952aa1c2189be558be8edf49")
+assert(sigil_hex(sigil_chacha20_xor(sigil_unhex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"), 7, sigil_unhex("0102030405060708090a0b0c"), sigil_unhex("030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c535a61686f767d848b9299a0a7aeb5bcc3"))) == "8b8d5d6b7a0463294a7426707cd91024bb2879c0970fac300e1735f5b04b9c4313fbaf9386008fe193885037d6f959249f562e01952aa1c2189be558be8edf49b3")
+assert(sigil_hex(sigil_chacha20_xor(sigil_unhex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"), 7, sigil_unhex("0102030405060708090a0b0c"), sigil_unhex("030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c535a61686f767d848b9299a0a7aeb5bcc3cad1d8dfe6edf4fb020910171e252c333a41484f565d646b727980878e959ca3aab1b8bfc6cdd4dbe2e9f0f7fe050c131a21282f363d444b525960676e757c"))) == "8b8d5d6b7a0463294a7426707cd91024bb2879c0970fac300e1735f5b04b9c4313fbaf9386008fe193885037d6f959249f562e01952aa1c2189be558be8edf49b3ee7b6183c8b03bbbb26ac6966c6b9ce18fa92ffdf2ff818ac2f56d8d2126bcee58b94e08ede4c079acf3229f1453efa4c962ae4ac97868cdba8ec00c52279c")
+assert(sigil_hex(sigil_chacha20_xor(sigil_unhex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"), 7, sigil_unhex("0102030405060708090a0b0c"), sigil_unhex("030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c535a61686f767d848b9299a0a7aeb5bcc3cad1d8dfe6edf4fb020910171e252c333a41484f565d646b727980878e959ca3aab1b8bfc6cdd4dbe2e9f0f7fe050c131a21282f363d444b525960676e757c838a91989fa6adb4bbc2c9d0d7dee5ecf3fa01080f161d242b323940474e555c636a71787f868d949ba2a9b0b7bec5ccd3dae1e8eff6fd040b121920272e35"))) == "8b8d5d6b7a0463294a7426707cd91024bb2879c0970fac300e1735f5b04b9c4313fbaf9386008fe193885037d6f959249f562e01952aa1c2189be558be8edf49b3ee7b6183c8b03bbbb26ac6966c6b9ce18fa92ffdf2ff818ac2f56d8d2126bcee58b94e08ede4c079acf3229f1453efa4c962ae4ac97868cdba8ec00c52279cc9509d097fbe305038b8b2f848a02347fa48d5803d8e3d012a3d9d34ae52320fdc0cdf2552072b3439d4d2482964d9eb420472b98df248396c402e7a1d90de")
+assert(sigil_hex(sigil_chacha20_xor(sigil_unhex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"), 7, sigil_unhex("0102030405060708090a0b0c"), sigil_unhex("030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c535a61686f767d848b9299a0a7aeb5bcc3cad1d8dfe6edf4fb020910171e252c333a41484f565d646b727980878e959ca3aab1b8bfc6cdd4dbe2e9f0f7fe050c131a21282f363d444b525960676e757c838a91989fa6adb4bbc2c9d0d7dee5ecf3fa01080f161d242b323940474e555c636a71787f868d949ba2a9b0b7bec5ccd3dae1e8eff6fd040b121920272e353c"))) == "8b8d5d6b7a0463294a7426707cd91024bb2879c0970fac300e1735f5b04b9c4313fbaf9386008fe193885037d6f959249f562e01952aa1c2189be558be8edf49b3ee7b6183c8b03bbbb26ac6966c6b9ce18fa92ffdf2ff818ac2f56d8d2126bcee58b94e08ede4c079acf3229f1453efa4c962ae4ac97868cdba8ec00c52279cc9509d097fbe305038b8b2f848a02347fa48d5803d8e3d012a3d9d34ae52320fdc0cdf2552072b3439d4d2482964d9eb420472b98df248396c402e7a1d90def2")
+assert(sigil_chacha20_xor(sigil_unhex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"), 4294967295, sigil_unhex("0102030405060708090a0b0c"), sigil_unhex("ababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab")) == none)
+assert(sigil_hex(sigil_chacha20_xor(sigil_unhex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"), 4294967295, sigil_unhex("0102030405060708090a0b0c"), sigil_unhex("abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab"))) == "6f42173e2ef057d4fffd4c3088fdef890dc94a3e8b24630c79e07d68f19dced8c324406ee5064d20687848f936656e216c9febbbd452a9b64461dcb17829f796")
+assert(sigil_hex(sigil_poly1305(sigil_unhex("85d6be7857556d337f4452fe42d506a80103808afb0db2fd4abff6af4149f51b"), sigil_unhex("43727970746f6772617068696320466f72756d2052657365617263682047726f7570"))) == "a8061dc1305136c6c22b8baf0c0127a9")
+assert(sigil_hex(sigil_poly1305(sigil_unhex("85d6be7857556d337f4452fe42d506a80103808afb0db2fd4abff6af4149f51b"), sigil_unhex(""))) == "0103808afb0db2fd4abff6af4149f51b")
+assert(sigil_hex(sigil_poly1305(sigil_unhex("85d6be7857556d337f4452fe42d506a80103808afb0db2fd4abff6af4149f51b"), sigil_unhex("01"))) == "905e155258b7746eca7f8d10905ed12a")
+assert(sigil_hex(sigil_poly1305(sigil_unhex("85d6be7857556d337f4452fe42d506a80103808afb0db2fd4abff6af4149f51b"), sigil_unhex("010e1b2835424f5c697683909daab7"))) == "cd9f9b052422e7b20e738ade59278f95")
+assert(sigil_hex(sigil_poly1305(sigil_unhex("85d6be7857556d337f4452fe42d506a80103808afb0db2fd4abff6af4149f51b"), sigil_unhex("010e1b2835424f5c697683909daab7c4"))) == "b4e0ddd3cb2673cb5e1d14ae75333cf6")
+assert(sigil_hex(sigil_poly1305(sigil_unhex("85d6be7857556d337f4452fe42d506a80103808afb0db2fd4abff6af4149f51b"), sigil_unhex("010e1b2835424f5c697683909daab7c4d1"))) == "a20638ec3591c9b71d453609eefec3cb")
+assert(sigil_hex(sigil_poly1305(sigil_unhex("85d6be7857556d337f4452fe42d506a80103808afb0db2fd4abff6af4149f51b"), sigil_unhex("010e1b2835424f5c697683909daab7c4d1deebf805121f2c394653606d7a87"))) == "e38bd069dc38c4abde6b11239ed77254")
+assert(sigil_hex(sigil_poly1305(sigil_unhex("85d6be7857556d337f4452fe42d506a80103808afb0db2fd4abff6af4149f51b"), sigil_unhex("010e1b2835424f5c697683909daab7c4d1deebf805121f2c394653606d7a8794"))) == "84120686849d82b321ce3fefbe493ec3")
+assert(sigil_hex(sigil_poly1305(sigil_unhex("85d6be7857556d337f4452fe42d506a80103808afb0db2fd4abff6af4149f51b"), sigil_unhex("010e1b2835424f5c697683909daab7c4d1deebf805121f2c394653606d7a8794a1"))) == "7c3b5c70ff00e60286a70f5dab87ab21")
+assert(sigil_hex(sigil_poly1305(sigil_unhex("85d6be7857556d337f4452fe42d506a80103808afb0db2fd4abff6af4149f51b"), sigil_unhex("010e1b2835424f5c697683909daab7c4d1deebf805121f2c394653606d7a8794a1aebbc8d5e2effc091623303d4a5764717e8b98a5b2bfccd9e6f3000d1a2734"))) == "62eb104b9345e69eb16b5c08401ba0b5")
+assert(sigil_poly1305(sigil_unhex("00000000000000000000000000000000000000000000000000000000000000"), /[]) == none)
+letx r: sigil_chacha20_poly1305_seal(sigil_unhex("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f"), sigil_unhex("070000004041424344454647"), sigil_unhex("50515253c0c1c2c3c4c5c6c7"), sigil_unhex("4c616469657320616e642047656e746c656d656e206f662074686520636c617373206f66202739393a204966204920636f756c64206f6666657220796f75206f6e6c79206f6e652074697020666f7220746865206675747572652c2073756e73637265656e20776f756c642062652069742e"))
+assert(sigil_hex(r["ciphertext"]) == "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b6116")
+letx r: sigil_chacha20_poly1305_seal(sigil_unhex("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f"), sigil_unhex("070000004041424344454647"), sigil_unhex("50515253c0c1c2c3c4c5c6c7"), sigil_unhex("4c616469657320616e642047656e746c656d656e206f662074686520636c617373206f66202739393a204966204920636f756c64206f6666657220796f75206f6e6c79206f6e652074697020666f7220746865206675747572652c2073756e73637265656e20776f756c642062652069742e"))
+assert(sigil_hex(r["tag"]) == "1ae10b594f09e26a7e902ecbd0600691")
+assert(sigil_hex(sigil_chacha20_poly1305_open(sigil_unhex("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f"), sigil_unhex("070000004041424344454647"), sigil_unhex("50515253c0c1c2c3c4c5c6c7"), sigil_unhex("d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b6116"), sigil_unhex("1ae10b594f09e26a7e902ecbd0600691"))) == "4c616469657320616e642047656e746c656d656e206f662074686520636c617373206f66202739393a204966204920636f756c64206f6666657220796f75206f6e6c79206f6e652074697020666f7220746865206675747572652c2073756e73637265656e20776f756c642062652069742e")
+assert(sigil_chacha20_poly1305_open(sigil_unhex("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f"), sigil_unhex("070000004041424344454647"), sigil_unhex("50515253c0c1c2c3c4c5c6c7"), sigil_unhex("d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b6116"), sigil_unhex("1ae10b594f09e26a7e902ecbd0600692")) == none)
+assert(sigil_chacha20_poly1305_open(sigil_unhex("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f"), sigil_unhex("070000004041424344454647"), sigil_unhex("50515253c0c1c2c3c4c5c6c700"), sigil_unhex("d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b6116"), sigil_unhex("1ae10b594f09e26a7e902ecbd0600691")) == none)
+assert(sigil_chacha20_poly1305_open(sigil_unhex("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f"), sigil_unhex("070000004041424344454647"), sigil_unhex("50515253c0c1c2c3c4c5c6c7"), sigil_unhex("d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b6117"), sigil_unhex("1ae10b594f09e26a7e902ecbd0600691")) == none)
+letx r: sigil_chacha20_poly1305_seal(sigil_unhex("010c17222d38434e59646f7a85909ba6b1bcc7d2dde8f3fe09141f2a35404b56"), sigil_unhex("0415263748596a7b8c9daebf"), sigil_unhex(""), sigil_unhex(""))
+assert(sigil_hex(sigil_chacha20_poly1305_open(sigil_unhex("010c17222d38434e59646f7a85909ba6b1bcc7d2dde8f3fe09141f2a35404b56"), sigil_unhex("0415263748596a7b8c9daebf"), sigil_unhex(""), r["ciphertext"], r["tag"])) == "")
+letx r: sigil_chacha20_poly1305_seal(sigil_unhex("010c17222d38434e59646f7a85909ba6b1bcc7d2dde8f3fe09141f2a35404b56"), sigil_unhex("0415263748596a7b8c9daebf"), sigil_unhex(""), sigil_unhex("09"))
+assert(sigil_hex(sigil_chacha20_poly1305_open(sigil_unhex("010c17222d38434e59646f7a85909ba6b1bcc7d2dde8f3fe09141f2a35404b56"), sigil_unhex("0415263748596a7b8c9daebf"), sigil_unhex(""), r["ciphertext"], r["tag"])) == "09")
+letx r: sigil_chacha20_poly1305_seal(sigil_unhex("010c17222d38434e59646f7a85909ba6b1bcc7d2dde8f3fe09141f2a35404b56"), sigil_unhex("0415263748596a7b8c9daebf"), sigil_unhex("0205080b0e1114171a1d202326292c2f"), sigil_unhex("090e13181d22272c31363b40454a4f54"))
+assert(sigil_hex(sigil_chacha20_poly1305_open(sigil_unhex("010c17222d38434e59646f7a85909ba6b1bcc7d2dde8f3fe09141f2a35404b56"), sigil_unhex("0415263748596a7b8c9daebf"), sigil_unhex("0205080b0e1114171a1d202326292c2f"), r["ciphertext"], r["tag"])) == "090e13181d22272c31363b40454a4f54")
+letx r: sigil_chacha20_poly1305_seal(sigil_unhex("010c17222d38434e59646f7a85909ba6b1bcc7d2dde8f3fe09141f2a35404b56"), sigil_unhex("0415263748596a7b8c9daebf"), sigil_unhex("0205080b0e1114171a1d202326292c"), sigil_unhex("090e13181d22272c31363b40454a4f5459"))
+assert(sigil_hex(sigil_chacha20_poly1305_open(sigil_unhex("010c17222d38434e59646f7a85909ba6b1bcc7d2dde8f3fe09141f2a35404b56"), sigil_unhex("0415263748596a7b8c9daebf"), sigil_unhex("0205080b0e1114171a1d202326292c"), r["ciphertext"], r["tag"])) == "090e13181d22272c31363b40454a4f5459")
+letx r: sigil_chacha20_poly1305_seal(sigil_unhex("010c17222d38434e59646f7a85909ba6b1bcc7d2dde8f3fe09141f2a35404b56"), sigil_unhex("0415263748596a7b8c9daebf"), sigil_unhex(""), sigil_unhex("090e13181d22272c31363b40454a4f54595e63686d72777c81868b90959a9fa4a9aeb3b8bdc2c7ccd1d6dbe0e5eaeff4f9fe03080d12171c21262b30353a3f44"))
+assert(sigil_hex(sigil_chacha20_poly1305_open(sigil_unhex("010c17222d38434e59646f7a85909ba6b1bcc7d2dde8f3fe09141f2a35404b56"), sigil_unhex("0415263748596a7b8c9daebf"), sigil_unhex(""), r["ciphertext"], r["tag"])) == "090e13181d22272c31363b40454a4f54595e63686d72777c81868b90959a9fa4a9aeb3b8bdc2c7ccd1d6dbe0e5eaeff4f9fe03080d12171c21262b30353a3f44")
+letx r: sigil_chacha20_poly1305_seal(sigil_unhex("010c17222d38434e59646f7a85909ba6b1bcc7d2dde8f3fe09141f2a35404b56"), sigil_unhex("0415263748596a7b8c9daebf"), sigil_unhex("0205080b0e1114"), sigil_unhex("090e13181d22272c31363b40454a4f54595e63686d72777c81868b90959a9fa4a9"))
+assert(sigil_hex(sigil_chacha20_poly1305_open(sigil_unhex("010c17222d38434e59646f7a85909ba6b1bcc7d2dde8f3fe09141f2a35404b56"), sigil_unhex("0415263748596a7b8c9daebf"), sigil_unhex("0205080b0e1114"), r["ciphertext"], r["tag"])) == "090e13181d22272c31363b40454a4f54595e63686d72777c81868b90959a9fa4a9")
+letx r: sigil_xchacha20_poly1305_seal(sigil_unhex("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f"), sigil_unhex("404142434445464748494a4b4c4d4e4f5051525354555657"), sigil_unhex("50515253c0c1c2c3c4c5c6c7"), sigil_unhex("4c616469657320616e642047656e746c656d656e206f662074686520636c617373206f66202739393a204966204920636f756c64206f6666657220796f75206f6e6c79206f6e652074697020666f7220746865206675747572652c2073756e73637265656e20776f756c642062652069742e"))
+assert(sigil_hex(r["ciphertext"]) == "bd6d179d3e83d43b9576579493c0e939572a1700252bfaccbed2902c21396cbb731c7f1b0b4aa6440bf3a82f4eda7e39ae64c6708c54c216cb96b72e1213b4522f8c9ba40db5d945b11b69b982c1bb9e3f3fac2bc369488f76b2383565d3fff921f9664c97637da9768812f615c68b13b52e")
+letx r: sigil_xchacha20_poly1305_seal(sigil_unhex("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f"), sigil_unhex("404142434445464748494a4b4c4d4e4f5051525354555657"), sigil_unhex("50515253c0c1c2c3c4c5c6c7"), sigil_unhex("4c616469657320616e642047656e746c656d656e206f662074686520636c617373206f66202739393a204966204920636f756c64206f6666657220796f75206f6e6c79206f6e652074697020666f7220746865206675747572652c2073756e73637265656e20776f756c642062652069742e"))
+assert(sigil_hex(r["tag"]) == "c0875924c1c7987947deafd8780acf49")
+letx r: sigil_xchacha20_poly1305_seal(sigil_unhex("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f"), sigil_unhex("404142434445464748494a4b4c4d4e4f5051525354555657"), sigil_unhex("50515253c0c1c2c3c4c5c6c7"), sigil_unhex("4c616469657320616e642047656e746c656d656e206f662074686520636c617373206f66202739393a204966204920636f756c64206f6666657220796f75206f6e6c79206f6e652074697020666f7220746865206675747572652c2073756e73637265656e20776f756c642062652069742e"))
+assert(sigil_hex(sigil_xchacha20_poly1305_open(sigil_unhex("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f"), sigil_unhex("404142434445464748494a4b4c4d4e4f5051525354555657"), sigil_unhex("50515253c0c1c2c3c4c5c6c7"), r["ciphertext"], r["tag"])) == "4c616469657320616e642047656e746c656d656e206f662074686520636c617373206f66202739393a204966204920636f756c64206f6666657220796f75206f6e6c79206f6e652074697020666f7220746865206675747572652c2073756e73637265656e20776f756c642062652069742e")
+letx r: sigil_xchacha20_poly1305_seal(sigil_unhex("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f"), sigil_unhex("404142434445464748494a4b4c4d4e4f5051525354555657"), sigil_unhex("50515253c0c1c2c3c4c5c6c7"), sigil_unhex("4c616469657320616e642047656e746c656d656e206f662074686520636c617373206f66202739393a204966204920636f756c64206f6666657220796f75206f6e6c79206f6e652074697020666f7220746865206675747572652c2073756e73637265656e20776f756c642062652069742e"))
+assert(sigil_xchacha20_poly1305_open(sigil_unhex("0000000000000000000000000000000000000000000000000000000000000000"), sigil_unhex("404142434445464748494a4b4c4d4e4f5051525354555657"), sigil_unhex("50515253c0c1c2c3c4c5c6c7"), r["ciphertext"], r["tag"]) == none)
+assert(sigil_hex(sigil_unhex(sigil_hex(sigil_unhex("00ff10ab7f80")))) == "00ff10ab7f80")
+assert(sigil_hex(sigil_unhex("ABcd")) == "abcd")
+assert(sigil_unhex("zz") == none)
+assert(sigil_unhex("abc") == none)
+assert(sigil_hex(sigil_unhex("")) == "")
+assert(sigil_hex(_tb("Hi")) == "4869")
+assert(sigil_hex(_tb("héllo €😀")) == "68c3a96c6c6f20e282acf09f9880")
+assert(sigil_hex(sigil_unhex("000102030405060708090a0b0c0d0e0f")) == "000102030405060708090a0b0c0d0e0f")
+assert(sigil_hex(sigil_sha256(/[256])) == "")
+assert(sigil_hex(sigil_sha256(/[-1])) == "")
+assert(sigil_hex(sigil_sha256("abc")) == "")
+assert(sigil_hex(sigil_sha256(/[1.5])) == "")
+assert(sigil_chacha20_block(sigil_unhex("00000000000000000000000000000000000000000000000000000000000000"), 1, sigil_unhex("000000000000000000000000")) == none)
+assert(sigil_chacha20_block(sigil_unhex("0000000000000000000000000000000000000000000000000000000000000000"), 1, sigil_unhex("0000000000000000000000")) == none)
+assert(sigil_chacha20_block(sigil_unhex("0000000000000000000000000000000000000000000000000000000000000000"), -1, sigil_unhex("000000000000000000000000")) == none)
+assert(sigil_chacha20_block(sigil_unhex("0000000000000000000000000000000000000000000000000000000000000000"), 4294967296, sigil_unhex("000000000000000000000000")) == none)
+assert(sigil_hchacha20(sigil_unhex("0000000000000000000000000000000000000000000000000000000000000000"), sigil_unhex("000000000000000000000000000000")) == none)
+assert(sigil_chacha20_poly1305_seal(sigil_unhex("00000000000000000000000000000000000000000000000000000000000000"), sigil_unhex("000000000000000000000000"), /[], /[]) == none)
+assert(sigil_chacha20_poly1305_seal(sigil_unhex("0000000000000000000000000000000000000000000000000000000000000000"), sigil_unhex("000000000000000000000000000000000000000000000000"), /[], /[]) == none)
+assert(sigil_xchacha20_poly1305_seal(sigil_unhex("0000000000000000000000000000000000000000000000000000000000000000"), sigil_unhex("000000000000000000000000"), /[], /[]) == none)
+assert(sigil_xchacha20_poly1305_open(sigil_unhex("0000000000000000000000000000000000000000000000000000000000000000"), sigil_unhex("000000000000000000000000000000000000000000000000"), /[], /[], sigil_unhex("000000000000000000000000000000")) == none)
+assert(sigil_poly1305_verify(sigil_unhex("85d6be7857556d337f4452fe42d506a80103808afb0db2fd4abff6af4149f51b"), sigil_unhex("43727970746f6772617068696320466f72756d2052657365617263682047726f7570"), sigil_unhex("a8061dc1305136c6c22b8baf0c0127a9")) == true)
+assert(sigil_poly1305_verify(sigil_unhex("85d6be7857556d337f4452fe42d506a80103808afb0db2fd4abff6af4149f51b"), sigil_unhex("43727970746f6772617068696320466f72756d2052657365617263682047726f7570"), sigil_unhex("a8061dc1305136c6c22b8baf0c0127a8")) == false)
+assert(sigil_poly1305_verify(sigil_unhex("85d6be7857556d337f4452fe42d506a80103808afb0db2fd4abff6af4149f51b"), /[], sigil_unhex("000000000000000000000000000000")) == false)
+assert(sigil_poly1305_verify(sigil_unhex("85d6be7857556d337f4452fe42d506a80103808afb0db2fd4abff6af4149f51b"), /[], /[1,2]) == false)
+write("ok")

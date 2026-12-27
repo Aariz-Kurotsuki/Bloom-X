@@ -6,16 +6,16 @@
 # HTML report with inline SVG charts.
 #
 # Environment: BLOOMX_BIN, BENCH_N (default 200000), REPS (default 5),
-#              OUT_HTML (docs/FFI_GATE3_BENCH_REPORT.html),
-#              OUT_JSON (docs/ffi_gate3_bench_results.json)
+#              OUT_HTML (docs/archive/ffi/FFI_GATE3_BENCH_REPORT.html),
+#              OUT_JSON (docs/archive/ffi/ffi_gate3_bench_results.json)
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
 BIN="${BLOOMX_BIN:-$ROOT/bloomx}"
 N="${BENCH_N:-200000}"
 REPS="${REPS:-5}"
-OUT_HTML="${OUT_HTML:-$ROOT/docs/FFI_GATE3_BENCH_REPORT.html}"
-OUT_JSON="${OUT_JSON:-$ROOT/docs/ffi_gate3_bench_results.json}"
+OUT_HTML="${OUT_HTML:-$ROOT/../docs/archive/ffi/FFI_GATE3_BENCH_REPORT.html}"
+OUT_JSON="${OUT_JSON:-$ROOT/../docs/archive/ffi/ffi_gate3_bench_results.json}"
 
 [ -x "$BIN" ] || { echo "bloomx binary not found at $BIN (run make first)" >&2; exit 1; }
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/bx_g3bench.XXXXXX")"

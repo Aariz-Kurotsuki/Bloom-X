@@ -1,4 +1,4 @@
-# BloomX v1.5.1.0
+# BloomX v1.6.2.5
 
 A fast, minimal, and expressive scripting language built from scratch in C.
 BloomX has its own syntax identity — structured, symbol-driven, and purposeful.
@@ -54,7 +54,7 @@ write("Hello " + name)
 
 ---
 
-## Syntax (v1.5.1.0)
+## Syntax (v1.6.2.5)
 
 ### Variables — declare with `letx`
 
@@ -326,7 +326,7 @@ Load with `resonate`. All libs live in `stdlib/`.
 | net  | `resonate net`  | `net_send_all`, `net_recv_exact`, `net_recv_until_eof`, `net_send_file`, `net_recv_file`, `net_server` |
 | os   | `resonate os`   | `join`, `basename`, `dirname`, `exists`, `args` |
 | time | `resonate time` | `now`, `elapsed`, `bench`, `fmt`, `sleep` |
-| sigil | `resonate sigil` | pure-language SHA-256, HMAC-SHA256, HKDF-SHA256, HChaCha20, ChaCha20, Poly1305 and XChaCha20-Poly1305 (experimental, not constant-time; see docs) |
+| sigil | `resonate sigil` | pure-BloomX crypto: `sigil_sha256`, `sigil_hmac_sha256`, `sigil_hkdf_sha256`, `sigil_chacha20_poly1305_seal`/`_open`, `sigil_xchacha20_poly1305_seal`/`_open`, `sigil_poly1305`, `sigil_hex`/`sigil_unhex`, `sigil_text_bytes` (see `docs/bloomx_docs.md` §15 for security notes) |
 
 Both `resonate math` and the quoted path form `resonate "stdlib/math.bx"`
 load a module.
@@ -493,7 +493,10 @@ including any neighbour project that publishes a `status.json` next to it.
 
 ## Architecture
 
-See [`docs/handbook/`](docs/handbook/) for the full technical documentation and language reference.
+Documentation is split by audience:
+
+- **User docs** — [`docs/user/`](docs/user/README.md): language reference, syntax, stdlib, FFI usage.
+- **Embedding** — [`docs/EMBEDDING.md`](docs/EMBEDDING.md): using `libbloomx.a` from a C/C++ host (the API contract is [`src/embed.h`](src/embed.h)).
 ---
 
 ## Status
@@ -519,9 +522,4 @@ v1.3.0.0 adds the whole-loop native JIT for `cycle while` (native int/float math
 
 ## License
 
-Bloom-X is source-available under the [Bloom-X Community License (BXL-1.0)](LICENSE).
-Personal, educational and research use, internal business use, and building or selling
-applications and services with Bloom-X (including commercial ones) are permitted without
-charge. Selling or commercially redistributing Bloom-X itself as a standalone language,
-runtime, package or developer tool requires the Copyright Holder's prior written permission.
-See `LICENSE` for the full terms.
+Source-available under the Bloom-X Community License (BXL-1.0). See `LICENSE`.

@@ -4,6 +4,7 @@
  * exactly.  A differential test against the VM-only build guards every one.
  */
 #include "sjit_rt.h"
+#include "sjit_internal.h"
 #include "sjit_x64.h"
 #include "../error.h"
 
@@ -367,6 +368,50 @@ void sjit_rt_cap_export_box(BloomValue *dst, const BloomValue *src) {
     value_drop(&old);
 }
 
+/* U1b: settle the owned cells copied out of a dead native frame after a
+   helper longjmp.  Mirrors what the native epilogue plus run_spec_finish
+   would have done: capture cells are exported (written) or released (not
+   written), owned locals/temps are released.  Values arrive in snaps[] (copied
+   by run_spec before any call could reuse the dead frame's stack). */
+void sjit_rt_abort_settle(const struct SjitSlot *ds, union SjitSnap *snaps,
+                          int count, BloomValue *const *env_slots,
+                          const struct SjitCap *caps, int nc) {
+    for (int i = 0; i < count; i++) {
+        const SjitSlot *d = &ds[i];
+        int ci = d->cap;
+        int is_cap_written = (ci >= 0 && ci < nc && env_slots[ci] &&
+                              caps[ci].written);
+        if (d->kind == SJIT_SLOT_BOX) {
+            BloomValue *v = &snaps[i].box;
+            if (is_cap_written) {
+                value_drop(env_slots[ci]);
+                *env_slots[ci] = *v;
+                v->type = VAL_NONE;
+            } else {
+                value_drop(v);
+            }
+        } else if (d->kind == SJIT_SLOT_STR) {
+            char *str = snaps[i].str;
+            if (!str) continue;
+            snaps[i].str = NULL;
+            if (is_cap_written) {
+                value_drop(env_slots[ci]);
+                env_slots[ci]->type = VAL_STR;
+                env_slots[ci]->s = str;
+            } else {
+                bx_str_release(str);
+            }
+        } else { /* SJIT_SLOT_SCALAR: capture cell only, no owned payload */
+            if (ci < 0 || ci >= nc || !env_slots[ci]) continue;
+            if (caps[ci].written) {
+                BloomValue old = *env_slots[ci];
+                *env_slots[ci] = mk_scalar(d->type, snaps[i].bits);
+                value_drop(&old);
+            }
+        }
+    }
+}
+
 /* ── List runtime helpers (Stage 3) ─────────────────────────────────────────
  * Each mirrors the VM's list opcode (or the VM's COW primitive) exactly:
  * the same bx_list_cow / bx_list_grow / value_clone / value_drop /
@@ -499,6 +544,40 @@ int sjit_rt_str_get(const char *s, long long idx, BloomValue *out,
     return 0;
 }
 
+/* P4: str.bytes(s) — byte length from the string header (vm.c OP_STR_BYTES). */
+long long sjit_rt_str_bytes(const char *s) {
+    return (long long)bx_str_byte_len(s);
+}
+
+/* P4: str.char(s, idx) — UTF-8 code point at idx (negative counts from the
+   end), same decoding rules as sjit_rt_str_get / vm.c bx_utf8_char_at; the
+   range error carries the VM's str.char() message.  Writes an owned VAL_STR
+   into *out on success and returns 0, or sets ex->err and returns 1. */
+int sjit_rt_str_char(const char *s, long long idx, BloomValue *out,
+                     SjitExec *ex) {
+    if (!s) { rt_set_err(ex, "str.char() index out of range"); return 1; }
+    const BxStrHdr *h = ((const BxStrHdr *)s) - 1;
+    size_t n = (size_t)bx_str_chars(s);
+    long long i = idx < 0 ? idx + (long long)n : idx;
+    if (i < 0 || i >= (long long)n) {
+        rt_set_err(ex, "str.char() index out of range");
+        return 1;
+    }
+    const unsigned char *p = (const unsigned char *)s;
+    if ((size_t)h->len == n) {
+        p += i;
+    } else {
+        for (long long c = 0; c < i; c++) p += rt_utf8_seq_len(p);
+    }
+    size_t len = rt_utf8_seq_len(p);
+    char *buf = bx_str_alloc(len);
+    memcpy(buf, p, len);
+    buf[len] = '\0';
+    out->type = VAL_STR;
+    out->s = buf;
+    return 0;
+}
+
 int sjit_rt_list_write(BloomValue *lst, long long idx, long long type,
                        unsigned long long payload, SjitExec *ex) {
     if (lst->type != VAL_LIST) { rt_set_err(ex, "index assign: not a list"); return 1; }
@@ -597,6 +676,24 @@ int sjit_rt_list_slice(const BloomValue *lst, long long start, long long end,
     return 0;
 }
 
+int sjit_rt_list_merge(const BloomValue *a, const BloomValue *b,
+                       BloomValue *out, SjitExec *ex) {
+    if (a->type != VAL_LIST || b->type != VAL_LIST) {
+        rt_set_err(ex, "list.merge() requires two lists");
+        return 1;
+    }
+    int total = a->list.len + b->list.len;
+    BloomValue *items = bx_list_alloc(total);
+    for (int i = 0; i < a->list.len; i++)
+        items[i] = value_clone(a->list.items[i]);
+    for (int i = 0; i < b->list.len; i++)
+        items[a->list.len + i] = value_clone(b->list.items[i]);
+    out->type = VAL_LIST;
+    out->list.items = items;
+    out->list.len = total;
+    return 0;
+}
+
 /* ── Map runtime helpers (Stage 4) ──────────────────────────────────────────
  * Thin wrappers around value.c's map primitives (val_map_empty / map_set /
  * map_get / map_has / map_del) and the same insertion-order loops the VM's
@@ -658,6 +755,26 @@ int sjit_rt_map_vals(const BloomValue *m, BloomValue *out, SjitExec *ex) {
     for (int oi = 0; oi < m->map.order_len; oi++) {
         int slot = m->map.order[oi];
         out->list.items[oi] = value_clone(m->map.vals[slot]);
+    }
+    return 0;
+}
+
+int sjit_rt_map_merge(const BloomValue *a, const BloomValue *b,
+                      BloomValue *out, SjitExec *ex) {
+    if (a->type != VAL_MAP || b->type != VAL_MAP) {
+        rt_set_err(ex, "map.merge() requires (map, map)");
+        return 1;
+    }
+    *out = val_map_empty();
+    for (int oi = 0; oi < a->map.order_len; oi++) {
+        int slot = a->map.order[oi];
+        map_set(out, a->map.keys[slot], a->map.vals[slot]);
+    }
+    for (int oi = 0; oi < b->map.order_len; oi++) {
+        int slot = b->map.order[oi];
+        const char *key = b->map.keys[slot];
+        if (map_has(out, key)) map_del(out, key);
+        map_set(out, key, b->map.vals[slot]);
     }
     return 0;
 }

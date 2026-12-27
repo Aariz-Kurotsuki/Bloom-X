@@ -4,7 +4,10 @@
 // with the BloomX framed packet layer).  `resonate net` merges these helpers
 // into the caller's scope.
 //
-// Built-ins (always available, no resonate needed):
+// Built-ins (always available in the CLI; an embedded instance needs
+// BX_CAP_NET before calling them, and net.send_file / net.recv_file also
+// need BX_CAP_IO because they open a caller-supplied path; no resonate
+// needed):
 //   net.tcp()                          -> handle
 //   net.bind(host, port)               -> bound handle (new socket)
 //   net.bind(sock, host, port)         -> same handle

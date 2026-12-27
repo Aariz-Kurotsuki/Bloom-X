@@ -1,0 +1,5 @@
+func fib(n) -> int: [
+    if n <| 2: [ <~ n ]
+    <~ fib(n - 1) + fib(n - 2)
+]
+write(str.from(fib(35)) + "\n")

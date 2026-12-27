@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-BLOOMX_VERSION="1.5.1.0"
+BLOOMX_VERSION="1.6.2.5"
 BLOOMX_BINARY="bloomx"
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -219,7 +219,7 @@ fi
 echo ""
 echo "→ Installing VSCode/VSCodium extension..."
 
-VSIX_FILE="$REPO_DIR/bloomx-extension/bloomx-language-0.0.7.vsix"
+VSIX_FILE="$REPO_DIR/bloomx-extension/bloomx-language-0.0.5.vsix"
 EDITOR_FOUND=""
 
 for editor in codium code code-oss; do
