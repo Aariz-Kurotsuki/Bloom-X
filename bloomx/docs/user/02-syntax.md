@@ -173,19 +173,6 @@ resonate "stdlib/math.bx" as math          // namespace map: math.PI, math.sq(5)
 resonate sq, dot from "stdlib/math.bx"     // selected names only
 ```
 
-## Foreign functions (FFI)
-
-Top level of a script or module only:
-
-```bloomx
-foreign "libm.so": [
-    func cos(x: float64) -> float64
-]
-write(cos(0.0))    // 1.0
-```
-
-See section 20 of the [Language Reference](../bloomx_docs.md) for types,
-`struct`, `out`/`in` parameters, `consumes`, and callbacks.
 
 ## Keywords
 
@@ -201,7 +188,7 @@ int  float  str  bool  void
 `from` is not reserved — it is recognised only inside a `resonate` line. `match`
 is not a keyword either. `write`, `read`, `assert`, `swap`, `exit`, `eval`, `len`,
 `type`, `help` and the `num.` / `str.` / `list.` / `map.` / `io.` / `sys.` / `net.`
-/ `proc.` / `json.` / `ffi.` names are built-ins, not keywords.
+/ `proc.` / `json.` names are built-ins, not keywords.
 
 ---
 

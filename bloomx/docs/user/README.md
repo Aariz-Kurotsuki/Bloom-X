@@ -14,7 +14,6 @@ are documented separately and are not part of this release package.
 | [Introduction](01-introduction.md) | What BloomX is and why it exists |
 | [Syntax quick sheet](02-syntax.md) | Every statement, operator, literal and keyword on one page |
 | [Language Reference](../../LANGUAGE.md) | Types, variables, operators, strings, lists, maps, control flow, functions, errors, built-ins, stdlib, modules, runtime limits, REPL |
-| [Complete guide](../bloomx_docs.md) | The long-form user guide: quick start, syntax rules, standard library, performance guide, FFI usage |
 
 ## By topic
 
@@ -28,11 +27,9 @@ are documented separately and are not part of this release package.
 - **Runtime limits** — [Complete guide §Runtime Limits](../bloomx_docs.md) and [Language Reference](../../LANGUAGE.md)
 - **REPL** — [Complete guide §17](../bloomx_docs.md), [Language Reference](../../LANGUAGE.md)
 - **Performance tips** — [Complete guide §18](../bloomx_docs.md)
-- **Calling C libraries (FFI)** — [Complete guide §20](../bloomx_docs.md)
 - **Embedding BloomX in a C program** — [Embedding guide](../EMBEDDING.md)
 - **Examples** — `../../examples/` (run any file with `./bloomx examples/<path>.bx`)
 - **CLI status / constellation hook** — [Project README](../../README.md)
-- **Optional graphics shim** — [Graphics limits](../GFX_LIMITS.md) and [FFI gfx shim](../FFI_GFX_SHIM.md)
 
 ## Not here
 

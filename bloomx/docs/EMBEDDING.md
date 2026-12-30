@@ -190,7 +190,6 @@ A new instance starts with **no capabilities** (`BX_CAP_NONE`). Grant bits with
 | `BX_CAP_IO` | `io.read_file`, `io.write_file`, `io.exists`, `io.delete_file`, `io.append_file` |
 | `BX_CAP_PROC` | `proc.run` |
 | `BX_CAP_NET` | every `net.*` builtin (`net.send_file`/`net.recv_file` also need `BX_CAP_IO`) |
-| `BX_CAP_FFI` | top-level `foreign` blocks |
 | `BX_CAP_IMPORT` | `resonate` / `import` of script files, including stdlib modules |
 
 `BX_CAP_ALL` grants everything. A denied operation raises a catchable runtime
@@ -198,7 +197,7 @@ error (code `E300`, message `capability denied: <what> (BX_CAP_X)`); a denied
 `foreign` declaration fails at load. The instance stays usable.
 
 **A capability mask is a policy gate inside the VM, not an OS sandbox.** Code
-you allow — a granted host function, a granted FFI library, a script with
+you allow — a granted host function, a script with
 `BX_CAP_IMPORT` reading arbitrary paths — runs with the full rights of the host
 process. There is no import root jail and no seccomp or namespace separation.
 Treat a script that has capabilities as a program running with your process's
@@ -209,7 +208,7 @@ security boundary.** Call `bloomx_set_limits()` before the first load or call:
 
 - `time_ms`: wall-clock budget per outermost load/call (`0` = none). Enforced by
   a process-wide watchdog thread started on the first limited call. Blocking
-  calls (`sys.sleep`, `proc.run`, file and net I/O, host functions, FFI) are
+  calls (`sys.sleep`, `proc.run`, file and net I/O, host functions) are
   bounded when they return: `sys.sleep` is clamped, `proc.run`'s child process
   group is killed, and a slow call ends the invocation with `BX_ERR_LIMIT` as
   soon as it returns. A single blocking call can still overrun by its own
@@ -217,7 +216,7 @@ security boundary.** Call `bloomx_set_limits()` before the first load or call:
 - `mem_bytes`: script memory budget (`0` = automatic 64 MiB, `BX_MEM_UNLIMITED`
   = none, otherwise a byte count). A fresh instance already has the 64 MiB
   limit. The budget covers live script values, strings, lists, maps, closures,
-  compile output, and net buffers; it does not cover host memory, the FFI
+  compile output, and net buffers; it does not cover host memory, the foreign-call layer
   handle table, JIT code buffers or embed scratch. `bloomx_set_limits` refuses
   to switch to a limited budget after unlimited values were stored.
 
